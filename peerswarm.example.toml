@@ -44,6 +44,17 @@ screen_check = true
 # Let `peerswarm server-watch` run. It does nothing until you start it, usually as its own service
 server_watch = true
 
+[alerts.storage]
+# Requires telemetry.external_gpu_db. Check all local disks and remote_hosts'
+# primary_disk_paths (default /). Mount overrides also add monitored paths.
+# Push on two fresh samples in a row, then on recovery. Limit repeat breaches.
+enabled = false
+default_gib = 400
+cooldown_secs = 900
+# host_gib = { worker = 500 }
+# [alerts.storage.mount_gib.raptor]
+# "/mnt/fast8t" = 600
+
 [budget]
 # Moderate vendor load only when its LAST available account drops <= 20% remaining
 moderate_below_pct = 20.0

@@ -596,6 +596,8 @@ fn default_session_rotate_warn_days() -> u64 {
 /// Item #153. None of these can turn off the first alert for an approval prompt.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AlertsConfig {
+    #[serde(default)]
+    pub storage: crate::storage::StorageConfig,
     /// Remind the operator about an open approval prompt until it's seen or gone
     #[serde(default = "default_true")]
     pub reminders: bool,
@@ -611,7 +613,7 @@ pub struct AlertsConfig {
 
 impl Default for AlertsConfig {
     fn default() -> Self {
-        Self { reminders: true, screen_check: true, server_watch: true }
+        Self { storage: Default::default(), reminders: true, screen_check: true, server_watch: true }
     }
 }
 

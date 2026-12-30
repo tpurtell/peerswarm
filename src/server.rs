@@ -625,6 +625,9 @@ fn collect_pass(
         let _ = usage::sample_gpus(ws, conn);
         let _ = usage::evaluate_gpu_idle_alert(ws, conn);
         let _ = crate::telemetry_cadence::evaluate(ws, conn);
+        if let Err(err) = crate::storage::evaluate(ws, conn) {
+            db::append_swarm_log(ws, "WARN", "storage", &format!("Storage check failed: {err}"));
+        }
         let _ = schedule::evaluate_pacing_poke(ws, conn);
         let _ = crate::audit::evaluate_board_audit_poke(ws, conn);
         if let Ok(eval) = crate::watch::evaluate_watches(ws, conn) {
@@ -2005,6 +2008,11 @@ fn handle_request(
     if path == "/api/operator/session-rotation" {
         let (status, body) = session_rotation::preview(&ws, &conn, parse_query_param(query, "notice").as_deref());
         return write_response_with_opt_cookie(&mut stream, status, status_reason(status), "application/json", body.to_string().as_bytes(), accept_gzip, renew_cookie.as_deref());
+    }
+
+    if path == "/api/storage-alerts" {
+        let body = crate::storage::status(&ws, &conn)?;
+        return write_response_with_opt_cookie(&mut stream, 200, "OK", "application/json", body.to_string().as_bytes(), accept_gzip, renew_cookie.as_deref());
     }
 
     if path == "/api/hosts" {
