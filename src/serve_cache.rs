@@ -11,13 +11,41 @@ use std::time::{Duration, Instant};
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_ENABLED_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+static TEST_SERVE_CACHE_LOCK: Mutex<()> = Mutex::new(());
+
 /// Turn the caches on for the rest of this process. Called by `server::run_server`.
 pub fn enable() {
     ENABLED.store(true, Ordering::SeqCst);
 }
 
 pub fn enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_ENABLED_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
     ENABLED.load(Ordering::Relaxed)
+}
+
+/// Enable `serve_cache` only on the current test thread (serialized across tests using this helper)
+/// so cache-reuse unit tests never leak process-global caching into sibling parallel tests.
+#[cfg(test)]
+pub(crate) fn with_enabled_for_test<R>(f: impl FnOnce() -> R) -> R {
+    let _serial = TEST_SERVE_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_ENABLED_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_ENABLED_OVERRIDE.with(|c| c.replace(Some(true)));
+    let _guard = Guard(prev);
+    f()
 }
 
 /// One cached value for one database file, reused for at most `ttl`, and never after [`TtlSlot::invalidate`].

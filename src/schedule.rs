@@ -2414,7 +2414,19 @@ pub fn build_scheduling_poke_plan(
     kind: SchedulingPokeKind,
     gpu_idle_mins: Option<i64>,
 ) -> Result<SchedulingPokePlan> {
-    build_scheduling_poke_plan_at(ws, conn, kind, Utc::now(), gpu_idle_mins)
+    build_scheduling_poke_plan_inner(ws, conn, kind, Utc::now(), gpu_idle_mins, true)
+}
+
+/// Cache-aware variant for live wall-clock callers that share a captured `Utc::now()` timestamp
+/// across planning and dispatch (e.g. `usage::evaluate_gpu_idle_alert`).
+pub(crate) fn build_scheduling_poke_plan_cached_at(
+    ws: &Workspace,
+    conn: &Connection,
+    kind: SchedulingPokeKind,
+    now: DateTime<Utc>,
+    gpu_idle_mins: Option<i64>,
+) -> Result<SchedulingPokePlan> {
+    build_scheduling_poke_plan_inner(ws, conn, kind, now, gpu_idle_mins, true)
 }
 
 pub fn build_scheduling_poke_plan_at(
@@ -2424,7 +2436,22 @@ pub fn build_scheduling_poke_plan_at(
     now: DateTime<Utc>,
     gpu_idle_mins: Option<i64>,
 ) -> Result<SchedulingPokePlan> {
-    let budget = usage::compute_budget_report_at(ws, conn, now)?;
+    build_scheduling_poke_plan_inner(ws, conn, kind, now, gpu_idle_mins, false)
+}
+
+fn build_scheduling_poke_plan_inner(
+    ws: &Workspace,
+    conn: &Connection,
+    kind: SchedulingPokeKind,
+    now: DateTime<Utc>,
+    gpu_idle_mins: Option<i64>,
+    use_budget_cache: bool,
+) -> Result<SchedulingPokePlan> {
+    let budget = if use_budget_cache {
+        usage::compute_budget_report_cached_at(ws, conn, now)?
+    } else {
+        usage::compute_budget_report_at(ws, conn, now)?
+    };
     let max_wip = ws.config.budget.max_concurrent_wip_per_peer.max(1);
     let min_surplus = ws.config.budget.pacing_poke_min_surplus_pct.max(1.0);
     let conserve_below = ws.config.budget.conserve_below_pct;
@@ -4295,7 +4322,7 @@ pub fn build_soft_pacing_hint(
     conn: &Connection,
     peer_id: &str,
 ) -> Result<Option<SoftPacingHint>> {
-    build_soft_pacing_hint_at(ws, conn, peer_id, Utc::now())
+    build_soft_pacing_hint_inner(ws, conn, peer_id, Utc::now(), false, true)
 }
 
 pub fn build_soft_pacing_hint_at(
@@ -4304,7 +4331,7 @@ pub fn build_soft_pacing_hint_at(
     peer_id: &str,
     now: DateTime<Utc>,
 ) -> Result<Option<SoftPacingHint>> {
-    build_soft_pacing_hint_inner(ws, conn, peer_id, now, false)
+    build_soft_pacing_hint_inner(ws, conn, peer_id, now, false, false)
 }
 
 fn build_soft_pacing_hint_inner(
@@ -4313,11 +4340,19 @@ fn build_soft_pacing_hint_inner(
     peer_id: &str,
     now: DateTime<Utc>,
     allow_full_with_free_slots: bool,
+    use_budget_cache: bool,
 ) -> Result<Option<SoftPacingHint>> {
     let Some(peer_cfg) = ws.config.peers.get(peer_id) else {
         return Ok(None);
     };
-    let plan = build_scheduling_poke_plan_at(ws, conn, SchedulingPokeKind::PacingSurplus, now, None)?;
+    let plan = build_scheduling_poke_plan_inner(
+        ws,
+        conn,
+        SchedulingPokeKind::PacingSurplus,
+        now,
+        None,
+        use_budget_cache,
+    )?;
     let Some(peer_snap) = plan.peers.iter().find(|p| p.peer_id == peer_id) else {
         return Ok(None);
     };
@@ -4723,6 +4758,17 @@ pub fn check_subagent_completion_wakeup_at(
     health: &tmux::PeerHealth,
     now: DateTime<Utc>,
 ) -> Result<Option<SubagentWakeupCandidate>> {
+    check_subagent_completion_wakeup_inner(ws, conn, peer_id, health, now, false)
+}
+
+fn check_subagent_completion_wakeup_inner(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    health: &tmux::PeerHealth,
+    now: DateTime<Utc>,
+    use_budget_cache: bool,
+) -> Result<Option<SubagentWakeupCandidate>> {
     let Some(peer_cfg) = ws.config.peers.get(peer_id) else {
         return Ok(None);
     };
@@ -4873,7 +4919,7 @@ pub fn check_subagent_completion_wakeup_at(
         completed_names.join(", ")
     };
 
-    let pacing_hint = build_soft_pacing_hint_inner(ws, conn, peer_id, now, true)
+    let pacing_hint = build_soft_pacing_hint_inner(ws, conn, peer_id, now, true, use_budget_cache)
         .ok()
         .flatten();
     let has_pacing_hint = pacing_hint.is_some();
@@ -4902,7 +4948,7 @@ pub fn evaluate_subagent_completion_wakeup(
     peer_id: &str,
     health: &tmux::PeerHealth,
 ) -> Result<bool> {
-    let Some(cand) = check_subagent_completion_wakeup_at(ws, conn, peer_id, health, Utc::now())? else {
+    let Some(cand) = check_subagent_completion_wakeup_inner(ws, conn, peer_id, health, Utc::now(), true)? else {
         return Ok(false);
     };
     let outcome = tmux::maybe_nudge_peer(ws, conn, peer_id, Some(&cand.nudge_text), false)?;
@@ -5086,6 +5132,17 @@ pub fn build_burst_poke_plan_at(
     goal: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<SchedulingPokePlan> {
+    build_burst_poke_plan_inner(ws, conn, target_peer, goal, now, false)
+}
+
+fn build_burst_poke_plan_inner(
+    ws: &Workspace,
+    conn: &Connection,
+    target_peer: &str,
+    goal: Option<&str>,
+    now: DateTime<Utc>,
+    use_budget_cache: bool,
+) -> Result<SchedulingPokePlan> {
     if !ws.config.peers.contains_key(target_peer) {
         anyhow::bail!("unknown peer '{target_peer}'");
     }
@@ -5098,7 +5155,14 @@ pub fn build_burst_poke_plan_at(
         );
     }
 
-    let mut plan = build_scheduling_poke_plan_at(ws, conn, SchedulingPokeKind::PacingSurplus, now, None)?;
+    let mut plan = build_scheduling_poke_plan_inner(
+        ws,
+        conn,
+        SchedulingPokeKind::PacingSurplus,
+        now,
+        None,
+        use_budget_cache,
+    )?;
     plan.kind = SchedulingPokeKind::Burst;
     plan.selector_peer = Some(target_peer.to_string());
 
@@ -5222,7 +5286,7 @@ pub fn dispatch_burst_poke(
         usage::set_throttle_override(ws, conn, target_peer, true, Some("burst mode"))?;
     }
     let now = Utc::now();
-    let plan = build_burst_poke_plan_at(ws, conn, target_peer, goal, now)?;
+    let plan = build_burst_poke_plan_inner(ws, conn, target_peer, goal, now, true)?;
     let sent = mail::send_mail(
         ws,
         conn,
@@ -5280,7 +5344,7 @@ pub fn dispatch_burst_poke(
 /// `budget.pacing_poke_idle_mins`, routing the batch selection digest to the peer with the largest
 /// pacing surplus. Skips cleanly if an unread poke already exists or merge rebase risk is high.
 pub fn evaluate_pacing_poke(ws: &Workspace, conn: &Connection) -> Result<Option<SchedulingPokePlan>> {
-    evaluate_pacing_poke_at(ws, conn, Utc::now())
+    evaluate_pacing_poke_inner(ws, conn, Utc::now(), true)
 }
 
 const MASTER_BACKLOG_STARVED_COOLDOWN_MINS: i64 = 120;
@@ -5502,12 +5566,28 @@ pub fn evaluate_pacing_poke_at(
     conn: &Connection,
     now: DateTime<Utc>,
 ) -> Result<Option<SchedulingPokePlan>> {
+    evaluate_pacing_poke_inner(ws, conn, now, false)
+}
+
+fn evaluate_pacing_poke_inner(
+    ws: &Workspace,
+    conn: &Connection,
+    now: DateTime<Utc>,
+    use_budget_cache: bool,
+) -> Result<Option<SchedulingPokePlan>> {
     let cfg = &ws.config.budget;
     if cfg.pacing_poke_cooldown_mins == 0 {
         return Ok(None);
     }
 
-    let mut plan = build_scheduling_poke_plan_at(ws, conn, SchedulingPokeKind::PacingSurplus, now, None)?;
+    let mut plan = build_scheduling_poke_plan_inner(
+        ws,
+        conn,
+        SchedulingPokeKind::PacingSurplus,
+        now,
+        None,
+        use_budget_cache,
+    )?;
     let has_work = !plan.candidates.is_empty()
         || !plan.blocked_items.is_empty()
         || !plan.stalled_in_progress.is_empty()
@@ -5857,7 +5937,14 @@ pub fn handle_item_completion_followups(
     }
 
     let now = Utc::now();
-    let plan = build_scheduling_poke_plan_at(ws, conn, SchedulingPokeKind::PacingSurplus, now, None)?;
+    let plan = build_scheduling_poke_plan_inner(
+        ws,
+        conn,
+        SchedulingPokeKind::PacingSurplus,
+        now,
+        None,
+        true,
+    )?;
     let mut dep_ids_seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
     let mut item_comments_map: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
 
@@ -9558,5 +9645,179 @@ plan_usd = 500
         let p3 = evaluate_pacing_poke_at(&ws, &conn, t3).unwrap().expect("poke #3");
         assert!(p3.body.contains("Escalation (empty-idle poke #3"), "{}", p3.body);
         assert_eq!(master_alerts(&conn), 1, "master must be alerted on poke #3 when peer stays stuck despite ready backlog");
+    }
+
+    #[test]
+    fn test_scheduling_budget_cache_reuse_and_fixed_clock_isolation() {
+        crate::tmux::enable_process_test_tmux_isolation();
+        crate::serve_cache::with_enabled_for_test(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let toml = r#"[project]
+name = "schedule-budget-cache"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[budget]
+pacing_poke_cooldown_mins = 30
+pacing_poke_idle_mins = 5
+pacing_poke_min_surplus_pct = 5.0
+
+[health]
+auto_nudge_on_mail = false
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+plan_usd = 200
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.3-astra"
+plan_usd = 200
+"#;
+            std::fs::write(dir.path().join("peerswarm.toml"), toml).unwrap();
+            let ws = crate::config::Workspace::load_from_root(dir.path().to_path_buf()).unwrap();
+            std::fs::create_dir_all(&ws.work_dir).unwrap();
+            let conn = crate::db::open_workspace_db(&ws).unwrap();
+            struct CacheResetGuard;
+            impl Drop for CacheResetGuard {
+                fn drop(&mut self) {
+                    crate::usage::invalidate_budget_cache();
+                }
+            }
+            let _cache_guard = CacheResetGuard;
+            crate::usage::invalidate_budget_cache();
+
+            let iso = |dt: DateTime<Utc>| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let live_now = Utc::now();
+            let live_reset = iso(live_now + chrono::Duration::hours(120));
+
+            conn.execute(
+                "UPDATE peers SET desired_state='running', schedule_state='active', status='idle', breaker_state='closed'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE accounts SET weekly_remaining_pct=15.0, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id='agy'",
+                params![live_reset, iso(live_now)],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE accounts SET weekly_remaining_pct=95.0, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id='codex'",
+                params![live_reset, iso(live_now)],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO items (id, title, kind, status, priority, tier, labels, created_at, updated_at)
+                 VALUES (101, 'Ready CPU task', 'task', 'open', 'p1', 'standard', 'cpu-only', ?1, ?1)",
+                params![iso(live_now - chrono::Duration::hours(2))],
+            )
+            .unwrap();
+
+            // 1. Production build_scheduling_poke_plan populates BUDGET_CACHE on first call.
+            let plan1 = build_scheduling_poke_plan(&ws, &conn, SchedulingPokeKind::PacingSurplus, None).unwrap();
+            assert_eq!(plan1.selector_peer.as_deref(), Some("codex"));
+            let codex1 = plan1.peers.iter().find(|p| p.peer_id == "codex").unwrap();
+            assert_eq!(codex1.weekly_remaining_pct, Some(95.0));
+
+            // 2. Mutate accounts directly in SQLite WITHOUT invalidating BUDGET_CACHE.
+            //    Consecutive production calls (`build_scheduling_poke_plan` and `evaluate_pacing_poke`)
+            //    must reuse the cached 8s report instead of running a fresh ~300ms DB scan.
+            conn.execute(
+                "UPDATE accounts SET weekly_remaining_pct=2.0 WHERE peer_id='codex'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE accounts SET weekly_remaining_pct=95.0 WHERE peer_id='agy'",
+                [],
+            )
+            .unwrap();
+
+            let plan2 = build_scheduling_poke_plan(&ws, &conn, SchedulingPokeKind::PacingSurplus, None).unwrap();
+            assert_eq!(
+                plan2.selector_peer.as_deref(),
+                Some("codex"),
+                "consecutive build_scheduling_poke_plan must reuse BUDGET_CACHE"
+            );
+            let codex2 = plan2.peers.iter().find(|p| p.peer_id == "codex").unwrap();
+            assert_eq!(codex2.weekly_remaining_pct, Some(95.0));
+
+            set_meta(
+                &conn,
+                &pacing_surplus_since_key("codex"),
+                &iso(live_now - chrono::Duration::minutes(10)),
+            )
+            .unwrap();
+            let live_poke = evaluate_pacing_poke(&ws, &conn)
+                .unwrap()
+                .expect("evaluate_pacing_poke must reuse BUDGET_CACHE and fire for cached codex surplus");
+            assert_eq!(live_poke.selector_peer.as_deref(), Some("codex"));
+            assert_eq!(
+                live_poke.peers.iter().find(|p| p.peer_id == "codex").unwrap().weekly_remaining_pct,
+                Some(95.0)
+            );
+
+            // 3. Invalidating BUDGET_CACHE forces the next production call to pick up the DB mutation.
+            crate::usage::invalidate_budget_cache();
+            let plan3 = build_scheduling_poke_plan(&ws, &conn, SchedulingPokeKind::PacingSurplus, None).unwrap();
+            assert_eq!(plan3.selector_peer.as_deref(), Some("agy"));
+            assert_eq!(
+                plan3.peers.iter().find(|p| p.peer_id == "codex").unwrap().weekly_remaining_pct,
+                Some(2.0)
+            );
+
+            // 4. Deterministic fixed-timestamp scheduling (`t0 = 2026-12-22T00:00:00Z`) bypasses
+            //    the warm wall-clock BUDGET_CACHE and evaluates cleanly against injected `t0` even
+            //    though `t0 + 120h` (`2026-12-27`) is already past wall clock.
+            let t0 = DateTime::parse_from_rfc3339("2026-12-22T00:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc);
+            let reset_t0 = iso(t0 + chrono::Duration::hours(120));
+            conn.execute("DELETE FROM messages", []).unwrap();
+            conn.execute(
+                "UPDATE peers SET desired_state='running', schedule_state='active', status='idle', breaker_state='closed'",
+                [],
+            )
+            .unwrap();
+            let _ = delete_meta(&conn, "scheduling_poke_last_sent_at");
+            let _ = delete_meta(&conn, &pacing_poke_last_sent_key("codex"));
+            conn.execute(
+                "UPDATE accounts SET weekly_remaining_pct=12.0, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id='agy'",
+                params![reset_t0, iso(t0)],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE accounts SET weekly_remaining_pct=74.0, weekly_resets_at=?1, last_checked_at=?2 WHERE peer_id='codex'",
+                params![reset_t0, iso(t0)],
+            )
+            .unwrap();
+
+            let fixed_plan = build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, t0, None).unwrap();
+            assert_eq!(fixed_plan.selector_peer.as_deref(), Some("codex"));
+            let fixed_codex = fixed_plan.peers.iter().find(|p| p.peer_id == "codex").unwrap();
+            assert_eq!(fixed_codex.weekly_remaining_pct, Some(74.0));
+            assert_eq!(fixed_codex.role, "surplus");
+            assert!(
+                fixed_codex.hours_to_reset.is_some_and(|h| (h - 120.0).abs() < 0.2),
+                "expected ~120h to reset at t0, got {:?}",
+                fixed_codex.hours_to_reset
+            );
+
+            set_meta(
+                &conn,
+                &pacing_surplus_since_key("codex"),
+                &iso(t0 - chrono::Duration::minutes(10)),
+            )
+            .unwrap();
+            let fixed_poke = evaluate_pacing_poke_at(&ws, &conn, t0)
+                .unwrap()
+                .expect("evaluate_pacing_poke_at must pass deterministically at t0 = 2026-12-22");
+            assert_eq!(fixed_poke.selector_peer.as_deref(), Some("codex"));
+
+            crate::usage::invalidate_budget_cache();
+        });
     }
 }
