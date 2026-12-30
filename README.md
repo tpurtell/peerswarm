@@ -42,11 +42,14 @@ Every board item has its own page: its status, what it waits on and blocks, its 
 
 Hardware > Hosts is a grid of host tiles, and a tile opens that host's page: Now (CPU, memory, disks, GPUs), Storage (how much each PeerSwarm folder holds, measured by a background job and kept), Clean up (one press runs `peerswarm gc` for the chosen kinds and age as a background job and the tab keeps its result; an optional preview shows what would go; with the removals log) and Jobs (running jobs, the queue, locks and containers). Storage and Clean up work for the dashboard's own host.
 
+When a disk on any host falls below its free-space limit, or btrfs metadata is nearly full, a storage alarm goes to the top of "Needs you" on the Now tab, and a tap opens that host's Storage tab (`[alerts.storage]` in `peerswarm.toml`; the picture shows example data).
+
 <p align="center">
   <img src="docs/screenshots/phone-item.png" width="19%" alt="Item page: the item's artifacts and its Discussion, with a Chat about this button">
   <img src="docs/screenshots/phone-chat-context.png" width="19%" alt="Messages: a draft with an item chip and a review chip attached above the message box">
   <img src="docs/screenshots/phone-github.png" width="19%" alt="GitHub Inbound: cached pull requests from the watched repositories, each tagged with who wrote it">
   <img src="docs/screenshots/phone-github-entry.png" width="19%" alt="GitHub Inbound entry: an owner comment shown as outside text, with Mark as read and Propose applying to swarm">
+  <img src="docs/screenshots/phone-storage-alarm.png" width="19%" alt="Now tab with a storage alarm (example data): the host and disk, free space, the limit and how long it has been low">
   <img src="docs/screenshots/phone-host-storage.png" width="19%" alt="Host page, Storage tab: disk use and the size of each PeerSwarm folder, with links to Clean up">
 </p>
 <p align="center">
