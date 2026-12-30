@@ -10968,6 +10968,46 @@ fn test_r2_summarizer_redaction_lazy_artifact_review_bullets_and_tags() {
 
 
 #[test]
+fn review_request_summary_redacted_in_every_snapshot_variant() {
+    use peerswarm::{push, server, snapshot_hub::Variant};
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let literal = push::ensure_operator_keys(&ws).unwrap().operator_token;
+    let patterned = ["glp", "at-AbCdEf1234567890_xyz"].concat();
+    conn.execute(
+        "INSERT INTO reviews (author_peer, reviewer_peer, request_summary, summary, created_at, updated_at)
+         VALUES ('claude', 'agy', ?1, ?2, '2026-12-27', '2026-12-27')",
+        rusqlite::params![
+            format!("Question {literal} {patterned}"),
+            format!("Answer {patterned} {literal}"),
+        ],
+    ).unwrap();
+    let id = conn.last_insert_rowid();
+    for (slim, series, bounded) in [
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+        (true, true, true),
+    ] {
+        let variant = Variant { slim, series, bounded };
+        let json = server::build_snapshot_json_variant(&ws, variant).unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let review = payload["reviews"].as_array().unwrap().iter()
+            .find(|row| row["id"] == id).unwrap();
+        for (field, prefix) in [("request_summary", "Question"), ("summary", "Answer")] {
+            let text = review[field].as_str().unwrap();
+            assert!(text.starts_with(prefix));
+            assert!(!text.contains(&literal));
+            assert!(!text.contains(&patterned));
+        }
+    }
+}
+
+#[test]
 fn test_r2_followups_missing_host_400_and_redacted_job_log_panes_snapshot() {
     use peerswarm::{push, server};
     use std::io::{Read, Write};
@@ -28736,6 +28776,8 @@ premium = {{ model = "openai/gpt-6.2-astra", reasoning_effort = "high", ocr_effo
     assert_eq!(r1_done.nits_count, 1);
     assert_eq!(r1_done.ocr_status.as_deref(), Some("completed"));
     assert_eq!(r1_done.ocr_tokens, Some(42000));
+    assert_eq!(r1_done.request_summary.as_deref(), Some("Audit demo helper"));
+    assert_ne!(r1_done.summary, "Audit demo helper");
     let report_rel = r1_done.report_path.as_deref().expect("OCR report artifact path");
     let report_txt = std::fs::read_to_string(ws.work_dir.join(report_rel)).unwrap();
     assert!(report_txt.contains("Unchecked overflow on i32::MAX"));
@@ -28743,7 +28785,9 @@ premium = {{ model = "openai/gpt-6.2-astra", reasoning_effort = "high", ocr_effo
     // Author codex should have received the review verdict mail
     let codex_mail = mail::inbox(&conn, "codex", false, 20).unwrap();
     assert!(
-        codex_mail.iter().any(|m| m.subject.contains("changes_requested")),
+        codex_mail.iter().any(|m| m.subject.contains("changes_requested")
+            && m.body.contains("Audit demo helper")
+            && m.body.contains(&r1_done.summary)),
         "author codex should receive OCR findings reply mail: {codex_mail:?}"
     );
 
@@ -28810,7 +28854,8 @@ premium = {{ model = "openai/gpt-6.2-astra", reasoning_effort = "high", ocr_effo
     assert!(
         claude_mail_after_partial
             .iter()
-            .any(|m| m.body.contains("OpenCodeReview fell back")),
+            .any(|m| m.body.contains("OpenCodeReview fell back")
+                && m.body.matches("Partial coverage guard test").count() == 1),
         "claude must receive fallback review mail on partial coverage"
     );
 
@@ -42345,7 +42390,7 @@ model = "sol"
         .unwrap();
     assert!(ocr2.status.success());
     let ocr2_rv: peerswarm::models::ReviewRecord = serde_json::from_slice(&ocr2.stdout).unwrap();
-    assert_eq!(ocr2_rv.ocr_status.as_deref(), Some("completed"));
+    assert_eq!(ocr2_rv.ocr_status.as_deref(), Some("completed"), "OCR fallback: {:?}", ocr2_rv.ocr_error);
     let argv2 = std::fs::read_to_string(&argv_log).unwrap();
     assert!(
         argv2.contains(&format!("--from\n{ps_base}\n--to\n{ps_p2}\n")),
@@ -43111,6 +43156,7 @@ model = "sol"
     assert!(
         show_after_txt.contains("1234567890 [unverified]")
             && show_after_txt.contains("Target not verified:")
+            && show_after_txt.contains("Request: Outage peer review")
             && show_after_txt.contains("Manually fetched and verified diff"),
         "R3-N1: review show after submit must preserve unverified marker + submitted summary: {show_after_txt}"
     );
@@ -43129,6 +43175,7 @@ model = "sol"
     assert!(show_after_json_out.status.success());
     let show_after_json: serde_json::Value =
         serde_json::from_slice(&show_after_json_out.stdout).unwrap();
+    assert_eq!(show_after_json["request_summary"], "Outage peer review");
     let submitted_summary_json = show_after_json["summary"].as_str().unwrap_or("");
     assert!(
         submitted_summary_json.starts_with("Target not verified:")

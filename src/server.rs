@@ -3762,10 +3762,11 @@ fn build_snapshot_variant(ws: &Workspace, variant: snapshot_hub::Variant) -> Res
     )?;
     let deps = load_all_deps(&conn)?;
     let mut merges = merge::list_merges(&conn, Some("all"))?;
-    let reviews = review::list_reviews_for_dashboard(&conn, 60)?;
+    let mut reviews = review::list_reviews_for_dashboard(&conn, 60)?;
     let history = bounded.then(|| bound_history(&mut items, &mut merges, &reviews));
     let resources = resource::resource_status(ws, &mut conn)?;
     let secret_literals = sessions::collect_known_secret_literals(ws);
+    review::redact_review_summaries(&mut reviews, &secret_literals);
     let mut recent_mail = mail::list_all_mail(&conn, None, None, 80)?;
     for m in &mut recent_mail {
         m.body = sessions::redact_secrets_with_literals(&m.body, &secret_literals);

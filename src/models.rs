@@ -356,6 +356,8 @@ pub struct ReviewRecord {
     pub blockers_count: i64,
     pub important_count: i64,
     pub nits_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_summary: Option<String>,
     pub summary: String,
     pub report_path: Option<String>,
     pub waived_by: Option<String>,

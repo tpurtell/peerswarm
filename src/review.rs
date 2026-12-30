@@ -86,20 +86,29 @@ struct PrecomputedGitPreflight {
 }
 
 const UNVERIFIED_TARGET_PREFIX: &str = "Target not verified: ";
+const UNVERIFIED_TARGET_SUFFIX: &str = "; fetch before reviewing.";
 
 fn format_unverified_target_line(reason: &str) -> String {
     let single_line = reason.split_whitespace().collect::<Vec<_>>().join(" ");
-    format!("{UNVERIFIED_TARGET_PREFIX}{single_line}; fetch before reviewing.")
+    format!("{UNVERIFIED_TARGET_PREFIX}{single_line}{UNVERIFIED_TARGET_SUFFIX}")
 }
 
 pub fn split_unverified_target_note(summary: &str) -> (Option<&str>, &str) {
-    if summary.starts_with(UNVERIFIED_TARGET_PREFIX) {
-        match summary.split_once('\n') {
-            Some((first, rest)) => (Some(first), rest.trim_start_matches('\n')),
-            None => (Some(summary), ""),
-        }
+    let (first, rest) = summary.split_once('\n').unwrap_or((summary, ""));
+    if first.starts_with(UNVERIFIED_TARGET_PREFIX) && first.ends_with(UNVERIFIED_TARGET_SUFFIX) {
+        (Some(first), rest)
     } else {
         (None, summary)
+    }
+}
+
+// Request text can itself contain a pasted preflight warning. Only a
+// separately prepended warning describes the current target.
+pub fn review_target_note(rec: &ReviewRecord) -> (Option<&str>, &str) {
+    if rec.request_summary.as_deref().map(str::trim) == Some(rec.summary.trim()) {
+        (None, &rec.summary)
+    } else {
+        split_unverified_target_note(&rec.summary)
     }
 }
 
@@ -184,7 +193,7 @@ fn find_reusable_merge_review(
                     summary, report_path, waived_by, waive_reason,
                     COALESCE(review_engine, 'peer'), ocr_status, ocr_model, ocr_effort,
                     ocr_error, ocr_started_at, ocr_finished_at, ocr_tokens,
-                    created_at, updated_at, base_sha
+                    created_at, updated_at, base_sha, request_summary
              FROM reviews
              WHERE kind = 'code'
                AND head_sha IS NOT NULL
@@ -223,7 +232,7 @@ fn find_reusable_merge_review(
                     summary, report_path, waived_by, waive_reason,
                     COALESCE(review_engine, 'peer'), ocr_status, ocr_model, ocr_effort,
                     ocr_error, ocr_started_at, ocr_finished_at, ocr_tokens,
-                    created_at, updated_at, base_sha
+                    created_at, updated_at, base_sha, request_summary
              FROM reviews
              WHERE kind = 'code'
                AND LOWER(head_sha) = LOWER(?1)
@@ -1279,8 +1288,8 @@ fn request_review_inner(
                 kind, merge_id, item_id, author_peer, reviewer_peer, requested_tier,
                 branch, head_sha, artifact_path, round, status, summary,
                 review_engine, ocr_status, ocr_model, ocr_effort, ocr_error,
-                created_at, updated_at, base_sha
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17, ?18)",
+                created_at, updated_at, base_sha, request_summary
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17, ?18, ?19)",
             params![
                 input.kind,
                 input.merge_id,
@@ -1300,6 +1309,7 @@ fn request_review_inner(
                 ocr_error,
                 now,
                 base_sha,
+                input.summary,
             ],
         )?;
         let id = conn.last_insert_rowid();
@@ -1449,6 +1459,33 @@ fn exact_review_scope_prefix(rec: &ReviewRecord) -> String {
     }).unwrap_or_default()
 }
 
+pub(crate) fn redact_review_summaries(reviews: &mut [ReviewRecord], literals: &[String]) {
+    for rv in reviews {
+        if let Some(request) = &mut rv.request_summary {
+            *request = crate::sessions::redact_secrets_with_literals(request, literals);
+        }
+        rv.summary = crate::sessions::redact_secrets_with_literals(&rv.summary, literals);
+    }
+}
+
+// The legacy summary mirrors the request until a verdict replaces it.
+// Keep the target warning separate so it appears only once.
+pub fn review_summaries(rec: &ReviewRecord) -> String {
+    let (warning, summary) = review_target_note(rec);
+    let mut lines = Vec::new();
+    if let Some(line) = warning {
+        lines.push(line.to_string());
+    }
+    let request = rec.request_summary.as_deref().unwrap_or("");
+    if !request.trim().is_empty() {
+        lines.push(format!("Request: {request}"));
+    }
+    if !summary.trim().is_empty() && summary.trim() != request.trim() {
+        lines.push(format!("Summary: {summary}"));
+    }
+    lines.join("\n")
+}
+
 pub fn dispatch_review_mail(
     ws: &Workspace,
     conn: &Connection,
@@ -1488,15 +1525,12 @@ pub fn dispatch_review_mail(
         .filter(|s| !s.is_empty())
         .map(|note| format!("Note: OpenCodeReview fell back to normal peer review ({note}).\n\n"))
         .unwrap_or_default();
-    let (unverified_line, clean_summary) = split_unverified_target_note(&rec.summary);
+    let (unverified_line, _) = review_target_note(rec);
     let sha_display = match (rec.head_sha.as_deref(), unverified_line.is_some()) {
         (Some(sha), true) => format!("{sha} [unverified]"),
         (Some(sha), false) => sha.to_string(),
         (None, _) => "-".to_string(),
     };
-    let unverified_banner = unverified_line
-        .map(|line| format!("{line}\n"))
-        .unwrap_or_default();
     let body = if rec.kind == "design" {
         format!(
             "Cross-vendor design review requested by {} (suggested tier: {}).\n{}{}\n\nGuidance: Delegate the core RFC critique to a fresh read-only subagent (tier at your discretion; {} suggested), then inspect/synthesize before replying in one pass: (1) top 1-3 risks/blind spots, (2) simpler/faster alternative if any, (3) verdict.\nSubmit via: `peerswarm review submit {} --peer {} --verdict approved|changes_requested|commented --blockers 0 --important <N> --nits <N> --summary \"...\"`",
@@ -1506,34 +1540,25 @@ pub fn dispatch_review_mail(
                 .as_deref()
                 .map(|a| format!("RFC artifact: {a}\n"))
                 .unwrap_or_default(),
-            if !rec.summary.is_empty() {
-                format!("Context: {}\n", rec.summary)
-            } else {
-                String::new()
-            },
+            review_summaries(rec),
             rec.requested_tier,
             rec.id,
             rec.reviewer_peer
         )
     } else {
         format!(
-            "{}Cross-vendor code review requested by {} (suggested tier: {}, round R{}).\nBranch: {} (sha: {})\n{}{}{}\nGuidance: Prioritize ahead of new feature work. Delegate the core diff audit to a fresh read-only subagent (choose fast/standard/premium at your discretion; {} suggested) to keep coordinator context clean; inspect code directly as needed when synthesizing findings.\nTag findings [BLOCKER], [IMPORTANT], or [NIT].\nSubmit via: `peerswarm review submit {} --peer {} --verdict approved|changes_requested --blockers <N> --important <N> --nits <N> --summary \"...\"`",
+            "{}Cross-vendor code review requested by {} (suggested tier: {}, round R{}).\nBranch: {} (sha: {})\n{}{}\n\nGuidance: Prioritize ahead of new feature work. Delegate the core diff audit to a fresh read-only subagent (choose fast/standard/premium at your discretion; {} suggested) to keep coordinator context clean; inspect code directly as needed when synthesizing findings.\nTag findings [BLOCKER], [IMPORTANT], or [NIT].\nSubmit via: `peerswarm review submit {} --peer {} --verdict approved|changes_requested --blockers <N> --important <N> --nits <N> --summary \"...\"`",
             fallback_banner,
             rec.author_peer,
             rec.requested_tier,
             rec.round,
             rec.branch.as_deref().unwrap_or("-"),
             sha_display,
-            unverified_banner,
             rec.artifact_path
                 .as_deref()
                 .map(|a| format!("Report/brief artifact: {a}\n"))
                 .unwrap_or_default(),
-            if !clean_summary.is_empty() {
-                format!("Summary: {clean_summary}\n")
-            } else {
-                String::new()
-            },
+            review_summaries(rec),
             rec.requested_tier,
             rec.id,
             rec.reviewer_peer
@@ -1619,13 +1644,16 @@ pub fn submit_review(
         );
     }
 
-    let (existing_unverified_line, _) = split_unverified_target_note(&existing.summary);
+    let (existing_unverified_line, _) = review_target_note(&existing);
     let submitted_summary = if input.summary.is_empty() {
         String::new()
     } else if let Some(unverified_line) = existing_unverified_line {
         // R3-N1: preserve request-time unverified-target provenance when submitting a verdict
         // summary, without duplicating the line if the caller echoed it.
-        let (_, incoming_body) = split_unverified_target_note(input.summary);
+        let incoming_body = match split_unverified_target_note(input.summary) {
+            (Some(line), rest) if line == unverified_line => rest,
+            _ => input.summary,
+        };
         let body = incoming_body.trim_start_matches('\n');
         if body.trim().is_empty() {
             unverified_line.to_string()
@@ -1811,11 +1839,7 @@ pub fn submit_review(
                 .as_deref()
                 .map(|r| format!("Report: {r}\n"))
                 .unwrap_or_default(),
-            if !updated.summary.is_empty() {
-                format!("Summary: {}", updated.summary)
-            } else {
-                String::new()
-            }
+            review_summaries(&updated)
         );
 
         // Notify author
@@ -2221,10 +2245,6 @@ pub fn reroute_review(
     )?;
 
     if updated.review_engine != "ocr" {
-        let (unverified_line, _) = split_unverified_target_note(&updated.summary);
-        let unverified_prefix = unverified_line
-            .map(|line| format!("{line}\n"))
-            .unwrap_or_default();
         let _ = mail::send_mail(
             ws,
             conn,
@@ -2245,15 +2265,15 @@ pub fn reroute_review(
                     updated.branch.as_deref().unwrap_or("design RFC")
                 ),
                 body: &format!(
-                    "{}{}Rerouted from {} to {} by {}{}.\nAuthor: {} | Tier: {}\nSubmit via: `peerswarm review submit {} --peer {} --verdict approved|changes_requested --blockers <N> --important <N> --nits <N> --summary \"...\"`",
+                    "{}Rerouted from {} to {} by {}{}.\nAuthor: {} | Tier: {}\n{}\nSubmit via: `peerswarm review submit {} --peer {} --verdict approved|changes_requested --blockers <N> --important <N> --nits <N> --summary \"...\"`",
                     exact_review_scope_prefix(&updated),
-                    unverified_prefix,
                     existing.reviewer_peer,
                     target,
                     actor,
                     reason.map(|r| format!(" ({r})")).unwrap_or_default(),
                     updated.author_peer,
                     updated.requested_tier,
+                    review_summaries(&updated),
                     updated.id,
                     target
                 ),
@@ -2309,7 +2329,7 @@ const REVIEW_SELECT_COLS: &str = "id, kind, merge_id, item_id, author_peer, revi
                 waived_by, waive_reason,
                 COALESCE(review_engine, 'peer'), ocr_status, ocr_model, ocr_effort,
                 ocr_error, ocr_started_at, ocr_finished_at, ocr_tokens,
-                created_at, updated_at, base_sha";
+                created_at, updated_at, base_sha, request_summary";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -3912,7 +3932,7 @@ pub fn get_review(conn: &Connection, id: i64) -> Result<ReviewRecord> {
                 waived_by, waive_reason,
                 COALESCE(review_engine, 'peer'), ocr_status, ocr_model, ocr_effort,
                 ocr_error, ocr_started_at, ocr_finished_at, ocr_tokens,
-                created_at, updated_at, base_sha
+                created_at, updated_at, base_sha, request_summary
          FROM reviews WHERE id = ?1",
         params![id],
         map_review,
@@ -3973,7 +3993,7 @@ pub fn list_reviews(conn: &Connection, filter: &ReviewFilter<'_>) -> Result<Vec<
                 waived_by, waive_reason,
                 COALESCE(review_engine, 'peer'), ocr_status, ocr_model, ocr_effort,
                 ocr_error, ocr_started_at, ocr_finished_at, ocr_tokens,
-                created_at, updated_at, base_sha
+                created_at, updated_at, base_sha, request_summary
          FROM reviews {where_sql} ORDER BY id DESC LIMIT ?{}",
         values.len() + 1
     );
@@ -4002,7 +4022,7 @@ pub fn list_reviews_for_dashboard(
                 waived_by, waive_reason,
                 COALESCE(review_engine, 'peer'), ocr_status, ocr_model, ocr_effort,
                 ocr_error, ocr_started_at, ocr_finished_at, ocr_tokens,
-                created_at, updated_at, base_sha
+                created_at, updated_at, base_sha, request_summary
          FROM reviews
          WHERE id IN (SELECT id FROM reviews ORDER BY id DESC LIMIT ?1)
             OR status IN ('pending', 'in_progress')
@@ -4137,7 +4157,7 @@ pub fn list_pending_peer_reviews_for_reviewer(
                 summary, report_path, waived_by, waive_reason,
                 review_engine, ocr_status, ocr_model, ocr_effort, ocr_error,
                 ocr_started_at, ocr_finished_at, ocr_tokens,
-                created_at, updated_at, base_sha
+                created_at, updated_at, base_sha, request_summary
          FROM reviews
          WHERE reviewer_peer = ?1
            AND status = 'pending'
@@ -4458,6 +4478,7 @@ fn map_review(r: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewRecord> {
         created_at: r.get(28)?,
         updated_at: r.get(29)?,
         base_sha: r.get(30)?,
+        request_summary: r.get(31)?,
     })
 }
 
@@ -5103,6 +5124,46 @@ model = "gpt-6.2-sol"
         claim_review(&conn, 101, "claude").unwrap();
         claim_review(&conn, 102, "claude").unwrap();
         assert!(list_pending_peer_reviews_for_reviewer(&conn, "claude").unwrap().is_empty());
+    }
+
+    #[test]
+    fn review_request_summary_distinguishes_pasted_and_generated_warnings() {
+        let (_tmp, ws, conn) = test_ws_and_db();
+        let request = format!("{}\n\nWhat caused this?", format_unverified_target_line("old log"));
+        conn.execute(
+            "INSERT INTO reviews (author_peer, reviewer_peer, summary, request_summary, created_at, updated_at)
+             VALUES ('claude', 'codex', ?1, ?1, ?2, ?2)",
+            params![request, now_iso()],
+        ).unwrap();
+        let mut rec = get_review(&conn, conn.last_insert_rowid()).unwrap();
+        assert_eq!(review_target_note(&rec).0, None);
+        assert_eq!(review_summaries(&rec), format!("Request: {request}"));
+        let submitted = submit_review(
+            &ws,
+            &conn,
+            SubmitReviewInput {
+                id: rec.id,
+                actor: "codex",
+                verdict: "approved",
+                actual_tier: None,
+                blockers_count: 0,
+                important_count: 0,
+                nits_count: 0,
+                summary: "Verified",
+                report_path: None,
+                send_mail: false,
+            },
+        ).unwrap();
+        assert_eq!(submitted.summary, "Verified");
+        assert_eq!(submitted.request_summary.as_deref(), Some(request.as_str()));
+
+        let warning = format_unverified_target_line("offline");
+        rec.request_summary = Some("\n\nQuestions  ".into());
+        rec.summary = format!("{warning}\nQuestions  ");
+        assert_eq!(review_summaries(&rec), format!("{warning}\nRequest: \n\nQuestions  "));
+        rec.request_summary = Some("Target not verified: pasted note".into());
+        rec.summary = "Target not verified: another pasted note".into();
+        assert_eq!(review_target_note(&rec).0, None);
     }
 
     #[test]

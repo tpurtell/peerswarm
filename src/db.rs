@@ -299,7 +299,7 @@ pub fn sleep_poll_loop_sqlite_busy(
 // Forward-only schema rule: every schema or column change (including any ensure_column) MUST bump SCHEMA_VERSION.
 // Keep migrations strictly additive while pre-guard v23 binaries may still open the DB: pre-guard v23 runs
 // CREATE/ALTER in autocommit before writing schema_meta.version, so destructive drops require retiring pre-guard binaries first.
-pub const SCHEMA_VERSION: &str = "30";
+pub const SCHEMA_VERSION: &str = "31";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -852,6 +852,7 @@ const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
     ("reviews", "ocr_effort", "TEXT"),
     ("reviews", "ocr_error", "TEXT"),
     ("reviews", "base_sha", "TEXT"),
+    ("reviews", "request_summary", "TEXT"),
     ("reviews", "ocr_worker_pid", "INTEGER"),
     ("reviews", "ocr_started_at", "TEXT"),
     ("reviews", "ocr_finished_at", "TEXT"),
@@ -1340,6 +1341,24 @@ fn run_schema_migrations(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::watch::SCHEMA)?;
     for &(table, column, col_def) in ENSURED_COLUMNS {
         ensure_column(conn, table, column, col_def)?;
+    }
+    // Only open reviews still reliably hold the request in the legacy summary.
+    // A completed review may already contain the verdict instead.
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, summary FROM reviews
+             WHERE request_summary IS NULL AND status IN ('pending', 'in_progress')",
+        )?;
+        let requests = stmt
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, summary) in requests {
+            let (_, request) = crate::review::split_unverified_target_note(&summary);
+            conn.execute(
+                "UPDATE reviews SET request_summary = ?1 WHERE id = ?2",
+                params![request, id],
+            )?;
+        }
     }
     conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_items_gh_issue ON items(gh_issue_number);
         CREATE INDEX IF NOT EXISTS idx_items_gh_pr ON items(gh_pr_number);
@@ -2984,6 +3003,31 @@ capacity = 1
         // Subsequent same-version open must pass verify_same_version_schema cleanly.
         let reopened = open_db(&path).unwrap();
         assert_eq!(get_meta(&reopened, "version").as_deref(), Some(SCHEMA_VERSION));
+    }
+
+    #[test]
+    fn review_request_summary_v31_only_recovers_open_requests() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("test.db");
+        let conn = open_db(&path).unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER trg_schema_meta_no_downgrade_insert;
+             DROP TRIGGER trg_schema_meta_no_downgrade_update;
+             ALTER TABLE reviews DROP COLUMN request_summary;
+             UPDATE schema_meta SET value = '30' WHERE key = 'version';
+             INSERT INTO reviews(id, author_peer, reviewer_peer, status, summary, created_at, updated_at)
+             VALUES (1, 'a', 'b', 'pending', 'First question', '', ''),
+                    (2, 'a', 'b', 'in_progress', 'Target not verified: offline; fetch before reviewing.' || char(10) || char(10) || 'Second question', '', ''),
+                    (3, 'a', 'b', 'approved', 'Verdict', '', '');",
+        ).unwrap();
+        drop(conn);
+
+        let conn = open_db(&path).unwrap();
+        let review = |id| crate::review::get_review(&conn, id).unwrap();
+        assert_eq!(review(1).request_summary.as_deref(), Some("First question"));
+        assert_eq!(review(2).request_summary.as_deref(), Some("\nSecond question"));
+        assert_eq!(review(3).request_summary, None);
+        assert_eq!(review(3).summary, "Verdict");
     }
 
     #[test]

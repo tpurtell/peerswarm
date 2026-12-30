@@ -865,9 +865,7 @@ pub fn build_item_detail(
             ..Default::default()
         },
     )?;
-    for rv in &mut reviews {
-        rv.summary = sessions::redact_secrets_with_literals(&rv.summary, &literals);
-    }
+    review::redact_review_summaries(&mut reviews, &literals);
 
     let mut merges = merge::list_merges_for_item(conn, item_id, 100)?;
     for m in &mut merges {

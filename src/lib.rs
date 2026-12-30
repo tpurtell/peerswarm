@@ -2652,8 +2652,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                             );
                         }
                         if let Some(b) = &rv.branch {
-                            let (unverified_line, _) =
-                                review::split_unverified_target_note(&rv.summary);
+                            let (unverified_line, _) = review::review_target_note(&rv);
                             let sha_disp = match (rv.head_sha.as_deref(), unverified_line.is_some())
                             {
                                 (Some(s), true) => format!("{s} [unverified]"),
@@ -2675,8 +2674,8 @@ pub fn run(cli: Cli) -> Result<i32> {
                         if let Some(r) = &rv.report_path {
                             println!("  report:   {r}");
                         }
-                        if !rv.summary.is_empty() {
-                            println!("  summary:  {}", rv.summary);
+                        for line in review::review_summaries(&rv).lines() {
+                            println!("  {line}");
                         }
                         if let Some(wb) = &rv.waived_by {
                             println!(
