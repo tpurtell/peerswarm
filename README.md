@@ -32,6 +32,7 @@ Rows read summary first. Reviews, mail, jobs, items and artifacts show a one-lin
 <p align="center">
   <img src="docs/screenshots/phone-reviews.png" width="19%" alt="Reviews: an expanded review with its AI summary line, main points, next step and tags">
   <img src="docs/screenshots/phone-document.png" width="19%" alt="Document viewer: a Markdown report rendered with its summary card on top">
+  <img src="docs/screenshots/phone-video.png" width="19%" alt="Artifact sheet: a video artifact playing in the page, with its type, length and picture size, and a Download button">
   <img src="docs/screenshots/phone-session.png" width="19%" alt="Session reader: a coordinator's transcript opened at a search hit, with the matches highlighted">
   <img src="docs/screenshots/phone-chat.png" width="19%" alt="Messages: a question from the operator and the coordinator's reply">
   <img src="docs/screenshots/phone-settings.png" width="19%" alt="Settings: operator access, passkeys and the devices that are signed in">
