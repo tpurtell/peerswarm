@@ -2424,7 +2424,7 @@ pub fn build_scheduling_poke_plan_at(
     now: DateTime<Utc>,
     gpu_idle_mins: Option<i64>,
 ) -> Result<SchedulingPokePlan> {
-    let budget = usage::compute_budget_report(ws, conn)?;
+    let budget = usage::compute_budget_report_at(ws, conn, now)?;
     let max_wip = ws.config.budget.max_concurrent_wip_per_peer.max(1);
     let min_surplus = ws.config.budget.pacing_poke_min_surplus_pct.max(1.0);
     let conserve_below = ws.config.budget.conserve_below_pct;
@@ -5173,7 +5173,7 @@ pub fn build_burst_poke_plan_at(
     }
 
     let burst_history = load_peer_poke_history(conn, target_peer);
-    let burst_watched = crate::watch::armed_watched_item_ids_for_peer(conn, target_peer);
+    let burst_watched = crate::watch::armed_watched_item_ids_for_peer_at(conn, target_peer, now);
     let (shortlist, shown) =
         render_compact_work_shortlist(ws, &plan, Some(target_peer), &burst_history, &burst_watched, true);
     body.push_str(&shortlist);

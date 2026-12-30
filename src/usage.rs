@@ -1887,6 +1887,8 @@ fn codex_transcript(screen: &str) -> Option<Vec<&str>> {
 
 /// codex's `/status` card, if it is the last thing in `lines` (from codex_transcript).
 /// From the source of codex 0.172.0 (tui/src/status/card.rs). It has no border:
+///
+/// ```text
 ///   /status                                       (it can be off the top of the screen)
 ///
 ///     >_ OpenAI Codex (v0.172.0)
@@ -1900,6 +1902,8 @@ fn codex_transcript(screen: &str) -> Option<Vec<&str>> {
 ///     Context window:  86% left (38K used / 272K)
 ///     Weekly limit:    [████░░░░░░░░░░░░░░░░] 22% left (resets 3:41 AM on 2 Dec)
 ///     Credits:         56777 credits
+/// ```
+///
 /// Sometimes a blank line and a "Thread usage" part follow. Every value, and
 /// every wrapped line, starts in the same column. The card must start at its
 /// title or at the top of the screen, and every line must fit this layout. The
@@ -7472,13 +7476,28 @@ pub fn invalidate_budget_cache() {
 /// always fresh.
 pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<BudgetReport> {
     if !crate::serve_cache::enabled() {
-        return compute_budget_report_fresh(ws, conn);
+        return compute_budget_report_fresh_at(ws, conn, Utc::now());
     }
-    BUDGET_CACHE.get_or_compute(&ws.db_path, BUDGET_CACHE_TTL, || compute_budget_report_fresh(ws, conn))
+    BUDGET_CACHE.get_or_compute(&ws.db_path, BUDGET_CACHE_TTL, || {
+        compute_budget_report_fresh_at(ws, conn, Utc::now())
+    })
 }
 
-fn compute_budget_report_fresh(ws: &Workspace, conn: &Connection) -> Result<BudgetReport> {
-    let now = Utc::now();
+/// Time-injected variant of [`compute_budget_report`] that evaluates fresh at `now`
+/// (bypassing `BUDGET_CACHE`) so deterministic scheduling callers honor injected clocks.
+pub fn compute_budget_report_at(
+    ws: &Workspace,
+    conn: &Connection,
+    now: DateTime<Utc>,
+) -> Result<BudgetReport> {
+    compute_budget_report_fresh_at(ws, conn, now)
+}
+
+fn compute_budget_report_fresh_at(
+    ws: &Workspace,
+    conn: &Connection,
+    now: DateTime<Utc>,
+) -> Result<BudgetReport> {
     let t_30m = (now - ChronoDuration::minutes(30)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let t_1h = (now - ChronoDuration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let t_3h = (now - ChronoDuration::hours(3)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -8051,7 +8070,7 @@ fn compute_budget_report_fresh(ws: &Workspace, conn: &Connection) -> Result<Budg
     let openrouter_usage = compute_openrouter_usage_report(conn, 24).unwrap_or_default();
 
     Ok(BudgetReport {
-        generated_at: now_iso(),
+        generated_at: now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         usage_probe_interval_secs: usage_probe_interval_secs(ws),
         standby_probe_interval_secs: ws.config.budget.standby_probe_interval_secs,
         total_monthly_usd,
