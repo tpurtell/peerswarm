@@ -9646,7 +9646,7 @@ function renderDoc(reset) {
     (canRender ? `<button class="chip" aria-pressed="${!raw}" data-act="doc-mode" data-mode="rendered">${d.kind === 'json' ? 'Tree' : d.kind === 'image' ? 'Image' : 'Formatted'}</button><button class="chip" aria-pressed="${raw}" data-act="doc-mode" data-mode="raw">Raw</button>` : '') +
     (raw && d.kind !== 'image' && d.html == null && !noText ? `<button class="chip" aria-pressed="${d.wrap}" data-act="doc-wrap">Wrap lines</button>` : '') +
     (d.text && !noText ? `<button class="chip" data-act="doc-copy">Copy</button>` : '') +
-    (mediaPlayable(d) ? `<a class="chip" href="${esc(artFullUrl(d.path))}&download=1" download="${esc(artName(d.path))}">Download</a>` : '') +
+    (mediaPlayable(d) ? `<a class="chip" href="${esc(artFullUrl(d.path))}&amp;download=1" download="${esc(artName(d.path))}">Download</a>` : '') +
     (d.ctx && !d.itemId && cap('chat.context') ? `<button class="chip" data-act="chat-about" data-kind="${esc(d.ctx.kind)}" data-id="${esc(d.ctx.id)}">Chat about this</button>` : '');
   $('modalAfter').innerHTML = d.loading ? '' : (d.after || '');
   const view = $('modalView'), pre = $('modalContent');

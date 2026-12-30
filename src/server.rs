@@ -3245,6 +3245,7 @@ fn serve_media(
     }
     let etag = media::etag_for(size, meta.modified().ok());
     // A range is only good for the file the client first saw: with another validator, the whole file is sent.
+    // The date form of If-Range is never equal to the ETag, so it is deliberately answered with the whole file too.
     let range = match req.if_range {
         Some(seen) if seen.trim() != etag => media::RangeOutcome::Whole,
         _ => media::resolve_range(req.range, size),

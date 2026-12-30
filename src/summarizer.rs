@@ -2035,9 +2035,9 @@ fn drop_media_artifact_rows(map: &mut BTreeMap<String, BTreeMap<String, LlmSumma
     }
 }
 
-/// Deletes what is stored and queued for an artifact that must have no model-written summary (#1643).
+/// Deletes what is stored, queued and waiting for a retry for an artifact that must have no model-written summary (#1643).
 fn forget_artifact_summary(conn: &Connection, rel: &str) {
-    for table in ["llm_summaries", "summary_requests"] {
+    for table in ["llm_summaries", "summary_requests", "summarizer_retries"] {
         let _ = conn.execute(&format!("DELETE FROM {table} WHERE entity_type='artifact' AND entity_id=?1"), params![rel]);
     }
 }

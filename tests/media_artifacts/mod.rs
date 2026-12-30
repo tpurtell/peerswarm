@@ -476,7 +476,12 @@ fn test_item1643_no_lossy_text_and_no_model_summary_for_media() {
     let count = |table: &str| -> i64 {
         conn.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE entity_type='artifact' AND entity_id=?1"), [&rel], |r| r.get(0)).unwrap()
     };
-    assert_eq!((count("llm_summaries"), count("summary_requests")), (1, 1));
+    conn.execute(
+        "INSERT INTO summarizer_retries (entity_type, entity_id, source_hash, failures, last_failure_at, retry_at) VALUES ('artifact', ?1, 'old-hash', 1, '2026-12-30T00:00:00Z', '2026-12-30T01:00:00Z')",
+        [&rel],
+    )
+    .unwrap();
+    assert_eq!((count("llm_summaries"), count("summary_requests"), count("summarizer_retries")), (1, 1, 1));
 
     let r = live.get(&format!("/api/summary?kind=artifact&id={rel}"));
     let j = r.json();
@@ -484,7 +489,7 @@ fn test_item1643_no_lossy_text_and_no_model_summary_for_media() {
     assert_eq!(j["summary"].as_str(), Some(format!("MP4 video, {} B, 0:11, 960x540", bytes.len()).as_str()));
     assert_eq!((j["model"].as_str(), j["source"].as_str(), j["short_title"].as_str()), (Some("local"), Some("local"), Some("clip.mp4")));
     assert!(!r.text().contains("x264") && !r.text().contains("Anime"), "the old summary is gone: {}", r.text());
-    assert_eq!((count("llm_summaries"), count("summary_requests")), (0, 0), "stored row and queued request are deleted");
+    assert_eq!((count("llm_summaries"), count("summary_requests"), count("summarizer_retries")), (0, 0, 0), "stored row, queued request and waiting retry are deleted");
 
     // Through a link with a plain name, and for the other binary file: nothing is queued for a model.
     std::os::unix::fs::symlink(&real, ws.work_dir.join(format!("{DAY}/alias.txt"))).unwrap();

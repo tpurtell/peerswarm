@@ -207,7 +207,7 @@ for (const [head, want] of [
   const tools = cut("$('modalTools').innerHTML = d.loading ? '' :", "$('modalAfter').innerHTML");
   assert.match(tools, /d\.html == null && !noText \? `<button class="chip" aria-pressed="\$\{d\.wrap\}" data-act="doc-wrap">Wrap lines/);
   assert.match(tools, /d\.text && !noText \? `<button class="chip" data-act="doc-copy">Copy/);
-  assert.match(tools, /mediaPlayable\(d\) \? `<a class="chip" href="\$\{esc\(artFullUrl\(d\.path\)\)\}&download=1" download="\$\{esc\(artName\(d\.path\)\)\}">Download<\/a>/);
+  assert.match(tools, /mediaPlayable\(d\) \? `<a class="chip" href="\$\{esc\(artFullUrl\(d\.path\)\)\}&amp;download=1" download="\$\{esc\(artName\(d\.path\)\)\}">Download<\/a>/);
   assert.match(tools, /data-act="chat-about"[^`]*>Chat about this/);
 }
 console.log('dashboard_media: ok');
