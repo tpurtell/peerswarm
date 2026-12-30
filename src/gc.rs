@@ -173,23 +173,97 @@ fn docker_ps_snapshot(docker: &str) -> Result<Option<Vec<(String, String)>>, Str
     Ok(Some(rows))
 }
 
+fn is_ghost_tolerable_docker_state(state: &str) -> bool {
+    state.eq_ignore_ascii_case("exited") || state.eq_ignore_ascii_case("dead")
+}
+
+/// True only when `run_probe(docker, ...)` exited normally with a non-zero exit code whose stderr
+/// reports a missing Docker object/container (`no such object` or `no such container`). Spawn
+/// failures, signal kills (`exited None:`), and unrelated daemon/permission errors return `false`.
+fn is_docker_missing_object_error(docker: &str, err: &str) -> bool {
+    let Some(rest) = err.strip_prefix(docker) else {
+        return false;
+    };
+    let Some(after_exited) = rest.strip_prefix(" exited Some(") else {
+        return false;
+    };
+    let Some((code_str, stderr)) = after_exited.split_once("): ") else {
+        return false;
+    };
+    if code_str.parse::<i32>().is_err() {
+        return false;
+    }
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("no such object") || lower.contains("no such container")
+}
+
+/// Inspect a slice of unique `(id, ghost_tolerable)` containers.
+///
+/// Keeps the single-batch `docker inspect <all ids>` happy path unchanged. When a batch fails with
+/// a missing-object error and contains at least one `exited`/`dead` container, bisects the slice
+/// until every healthy subset parses cleanly from exit-0 JSON and every missing container is
+/// checked individually: only `exited`/`dead` containers with a missing-object error are skipped;
+/// any non-exited/non-dead state, non-missing error, vanished binary, or malformed JSON fails
+/// closed.
+fn inspect_docker_batch(
+    docker: &str,
+    items: &[(&str, bool)],
+    out: &mut Vec<DockerContainer>,
+) -> Result<(), String> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let mut args = Vec::with_capacity(items.len() + 1);
+    args.push("inspect");
+    args.extend(items.iter().map(|(id, _)| *id));
+    match run_probe(docker, &args) {
+        Ok(Some(raw)) => {
+            let parsed = parse_docker_inspect(&raw)
+                .map_err(|e| format!("docker inspect output unreadable: {e}"))?;
+            out.extend(parsed);
+            Ok(())
+        }
+        Ok(None) => Err(format!("{docker}: binary not found during inspect")),
+        Err(e) => {
+            if !is_docker_missing_object_error(docker, &e) {
+                return Err(e);
+            }
+            if items.len() == 1 {
+                if items[0].1 {
+                    return Ok(());
+                }
+                return Err(e);
+            }
+            if !items.iter().any(|(_, tolerated)| *tolerated) {
+                return Err(e);
+            }
+            let mid = items.len() / 2;
+            inspect_docker_batch(docker, &items[..mid], out)?;
+            inspect_docker_batch(docker, &items[mid..], out)?;
+            Ok(())
+        }
+    }
+}
+
 fn inspect_docker_containers(docker: &str, snapshot: &[(String, String)]) -> DockerMountState {
     if snapshot.is_empty() {
         return DockerMountState::Containers(Vec::new());
     }
-    let mut args = Vec::with_capacity(snapshot.len() + 1);
-    args.push("inspect");
-    let mut seen: HashSet<&str> = HashSet::with_capacity(snapshot.len());
-    for (id, _) in snapshot {
-        if seen.insert(id.as_str()) {
-            args.push(id.as_str());
+    let mut unique: Vec<(&str, bool)> = Vec::with_capacity(snapshot.len());
+    let mut idx_by_id: HashMap<&str, usize> = HashMap::with_capacity(snapshot.len());
+    for (id, state) in snapshot {
+        let tolerated = is_ghost_tolerable_docker_state(state);
+        if let Some(&idx) = idx_by_id.get(id.as_str()) {
+            // If an ID appears with multiple states, fail closed unless every row is exited/dead.
+            unique[idx].1 &= tolerated;
+        } else {
+            idx_by_id.insert(id.as_str(), unique.len());
+            unique.push((id.as_str(), tolerated));
         }
     }
-    match run_probe(docker, &args) {
-        Ok(out) => match parse_docker_inspect(&out.unwrap_or_default()) {
-            Ok(v) => DockerMountState::Containers(v),
-            Err(e) => DockerMountState::Unavailable(format!("docker inspect output unreadable: {e}")),
-        },
+    let mut containers = Vec::with_capacity(unique.len());
+    match inspect_docker_batch(docker, &unique, &mut containers) {
+        Ok(()) => DockerMountState::Containers(containers),
         Err(e) => DockerMountState::Unavailable(e),
     }
 }
@@ -6482,12 +6556,12 @@ mod tests {
         assert!(!find("builds", &build_unmounted).live, "{:?}", find("builds", &build_unmounted).live_reasons);
         assert!(!find("task-caches", &tc_unmounted).live, "{:?}", find("task-caches", &tc_unmounted).live_reasons);
 
-        // Fail-closed: docker inspect error MUST keep all worktrees, builds, and task-caches live.
+        // Fail-closed: docker inspect error on a running container MUST keep all worktrees, builds, and task-caches live.
         let bad_inspect = Probes {
             docker: fake(
                 &bin,
                 "docker-bad-inspect",
-                "case \"$1\" in ps) echo 'aaaa exited';; inspect) echo 'Error: No such object: aaaa' >&2; exit 1;; esac",
+                "case \"$1\" in ps) echo 'aaaa running';; inspect) echo 'Error: No such object: aaaa' >&2; exit 1;; esac",
             ),
             ..quiet()
         };
@@ -8213,5 +8287,437 @@ mod tests {
         let rep2 = apply(&ws, &conn, "h", &["builds"], 24, &actor, &quiet()).unwrap();
         assert!(rep2.failed.is_empty(), "{:?}", rep2.failed);
         assert!(!ext_owner_build.exists(), "clone should be removable once external worktree is gone");
+    }
+
+    #[test]
+    fn test_item1683_exited_and_dead_docker_ghost_containers_do_not_wedge_gc_or_worktree_remove() {
+        let _serial = one_at_a_time();
+        let (t, ws, conn) = scratch_ws(false);
+        git(&ws.repo_root, &["init", "-q", "-b", "dev"]);
+        std::fs::write(ws.repo_root.join(".gitignore"), "peerswarm.state/\n").unwrap();
+        git(&ws.repo_root, &["add", ".gitignore"]);
+        git(&ws.repo_root, &["commit", "-q", "-m", "init"]);
+
+        let agy_tasks = ws.peers_dir.join("agy/tasks");
+        let wt_live = make_aged_worktree(&ws.repo_root, &agy_tasks.join("wt-live-1683"), None, 10);
+        let wt_stopped = make_aged_worktree(&ws.repo_root, &agy_tasks.join("wt-stopped-1683"), None, 10);
+        let wt_free = make_aged_worktree(&ws.repo_root, &agy_tasks.join("wt-free-1683"), None, 10);
+
+        let make_old = |base: &Path, name: &str| {
+            let d = base.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("f"), "old").unwrap();
+            age_tree_days(&d, 10);
+            d.canonicalize().unwrap()
+        };
+        let build_free = make_old(&ws.caches_dir.join("builds"), "build-free-1683");
+        let tmp_a = make_old(&ws.work_dir.join("scratch"), "tmp-a-1683");
+        let tmp_b = make_old(&ws.work_dir.join("scratch"), "tmp-b-1683");
+        let tmp_c = make_old(&ws.work_dir.join("scratch"), "tmp-c-1683");
+
+        let bin = t.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let inspect_calls = t.path().join("inspect.calls");
+        let ps_calls = t.path().join("ps.calls");
+
+        let cid_live = "1111111111111111111111111111111111111111111111111111111111111111";
+        let cid_stopped = "2222222222222222222222222222222222222222222222222222222222222222";
+        let cid_ghost_exited = "3eb29170e1821328b2c315f2f84ac1ebf6561e63ec16719a2d1cdec41e11764e";
+        let cid_ghost_dead = "4444444444444444444444444444444444444444444444444444444444444444";
+
+        let live_obj = serde_json::json!({
+            "Id": cid_live,
+            "Name": "/c-live-1683",
+            "State": {"Status": "running", "Running": true},
+            "Mounts": [{"Type": "bind", "Source": wt_live.display().to_string(), "Destination": "/work"}],
+        })
+        .to_string();
+        let stopped_obj = serde_json::json!({
+            "Id": cid_stopped,
+            "Name": "/c-stopped-1683",
+            "State": {"Status": "exited", "Running": false},
+            "Mounts": [{"Type": "bind", "Source": wt_stopped.display().to_string(), "Destination": "/work"}],
+        })
+        .to_string();
+        let live_json = bin.join("live.json");
+        let stopped_json = bin.join("stopped.json");
+        std::fs::write(&live_json, &live_obj).unwrap();
+        std::fs::write(&stopped_json, &stopped_obj).unwrap();
+
+        // Mimic real Docker CLI: on mixed batches with a missing ID, print partial JSON to stdout
+        // AND error message(s) to stderr, exiting 1.
+        let ghost_docker = fake(
+            &bin,
+            "docker-ghost-1683",
+            &format!(
+                r#"case "$1" in
+  ps)
+    echo 1 >> '{ps_calls}'
+    printf '%s running\n%s exited\n%s exited\n%s dead\n' '{cid_live}' '{cid_stopped}' '{cid_ghost_exited}' '{cid_ghost_dead}'
+    ;;
+  inspect)
+    echo "$*" >> '{ins_calls}'
+    shift
+    rc=0
+    first=1
+    printf '['
+    for id in "$@"; do
+      case "$id" in
+        '{cid_live}')
+          [ "$first" = 0 ] && printf ','
+          cat '{live_json}'
+          first=0
+          ;;
+        '{cid_stopped}')
+          [ "$first" = 0 ] && printf ','
+          cat '{stopped_json}'
+          first=0
+          ;;
+        '{cid_ghost_exited}')
+          printf 'error: no such object: %s\n' "$id" >&2
+          rc=1
+          ;;
+        '{cid_ghost_dead}')
+          printf 'Error response from daemon: No such container: %s\n' "$id" >&2
+          rc=1
+          ;;
+        *)
+          printf 'error: no such object: %s\n' "$id" >&2
+          rc=1
+          ;;
+      esac
+    done
+    printf ']\n'
+    exit "$rc"
+    ;;
+esac"#,
+                ps_calls = ps_calls.display(),
+                ins_calls = inspect_calls.display(),
+                live_json = live_json.display(),
+                stopped_json = stopped_json.display(),
+            ),
+        );
+        let probes = Probes { docker: ghost_docker, ..quiet() };
+
+        // 1. Plan: mounted live + stopped worktrees remain protected; unrelated worktree & build are clean candidates!
+        let preview = plan(&ws, &conn, "h", &["worktrees", "builds", "tmp"], 24, &probes).unwrap();
+        let find = |kind: &str, p: &Path| {
+            preview.categories[kind]
+                .iter()
+                .find(|c| Path::new(&c.path) == p)
+                .unwrap_or_else(|| panic!("missing {kind} {}", p.display()))
+        };
+        let c_live = find("worktrees", &wt_live);
+        assert!(
+            c_live.live && c_live.live_reasons.iter().any(|r| r.contains("c-live-1683")),
+            "c-live mount must stay protected: {:?}",
+            c_live.live_reasons
+        );
+        let c_stopped = find("worktrees", &wt_stopped);
+        assert!(
+            c_stopped.live && c_stopped.live_reasons.iter().any(|r| r.contains("c-stopped-1683")),
+            "c-stopped mount must stay protected: {:?}",
+            c_stopped.live_reasons
+        );
+        let c_free = find("worktrees", &wt_free);
+        assert!(
+            !c_free.live && c_free.live_reasons.is_empty(),
+            "exited/dead ghost must not block unrelated worktree: {:?}",
+            c_free.live_reasons
+        );
+        let c_build = find("builds", &build_free);
+        assert!(
+            !c_build.live && c_build.live_reasons.is_empty(),
+            "exited/dead ghost must not block unrelated build: {:?}",
+            c_build.live_reasons
+        );
+
+        // 2. Explicit `worktree remove` succeeds on unrelated worktree and refuses live-mounted worktree for its mount.
+        let actor = Actor::new(&ws, "agy", None).unwrap();
+        let err_live = remove_worktree(&ws, &conn, &wt_live.display().to_string(), false, &actor, &probes).unwrap_err();
+        let err_live_s = format!("{err_live:#}");
+        assert!(
+            err_live_s.contains("c-live-1683") && !err_live_s.contains("fail closed"),
+            "live worktree should be refused for container mount, not fail-closed: {err_live_s}"
+        );
+        remove_worktree(&ws, &conn, &wt_free.display().to_string(), false, &actor, &probes).unwrap();
+        assert!(!wt_free.exists(), "unrelated worktree should be removed cleanly despite exited/dead ghost");
+
+        // 3. `plan_then_apply` caches `docker_snapshot = Some(rows)` across multiple candidates when
+        // the exited ghost persists unchanged in `docker ps -a`, so `docker inspect` is NOT re-run per item!
+        let _ = std::fs::remove_file(&inspect_calls);
+        let _ = std::fs::remove_file(&ps_calls);
+        let plan_file = t.path().join("plan1683.json");
+        let rep = plan_then_apply(&ws, &conn, "h", &["builds", "tmp"], 24, &actor, &probes, &plan_file).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert_eq!(rep.removed.len(), 4, "expected build + 3 tmp dirs removed; skipped={:?}", rep.skipped);
+        assert!(!build_free.exists() && !tmp_a.exists() && !tmp_b.exists() && !tmp_c.exists());
+        let ps_count = std::fs::read_to_string(&ps_calls).unwrap().lines().count();
+        let ins_lines: Vec<String> = std::fs::read_to_string(&inspect_calls)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(ps_count, 5, "expected 1 initial + 4 per-item docker ps checks");
+        // Initial load bisects 4 items `[live, stopped, ghost_exited, ghost_dead]`:
+        // 1 batch(4) + 1 half([live, stopped] OK!) + 1 half([ghost_exited, ghost_dead]) + 2 leaves = 5 calls total,
+        // and ZERO additional inspect calls during the 4 per-item refreshes!
+        assert_eq!(
+            ins_lines.len(),
+            5,
+            "unchanged snapshot with persistent exited/dead ghosts must not re-run inspect per item: {ins_lines:?}"
+        );
+
+        // 4. Solo exited ghost and solo dead ghost succeed cleanly in a single `docker inspect` call.
+        for state in ["exited", "dead"] {
+            let solo_calls = t.path().join(format!("solo-{state}.calls"));
+            let solo_docker = fake(
+                &bin,
+                &format!("docker-solo-{state}"),
+                &format!(
+                    "case \"$1\" in\n\
+                       ps) echo '{cid_ghost_exited} {state}';;\n\
+                       inspect) echo 1 >> '{calls}'; echo 'error: no such object: {cid_ghost_exited}' >&2; exit 1;;\n\
+                     esac",
+                    calls = solo_calls.display(),
+                ),
+            );
+            let (st, snap) = live_docker_containers(&solo_docker);
+            match st {
+                DockerMountState::Containers(cs) => assert!(cs.is_empty()),
+                DockerMountState::Unavailable(e) => panic!("solo {state} ghost should be tolerated, got: {e}"),
+            }
+            assert!(snap.is_some(), "solo {state} ghost must still cache docker_snapshot");
+            assert_eq!(
+                std::fs::read_to_string(&solo_calls).unwrap().lines().count(),
+                1,
+                "solo {state} ghost must not re-run docker inspect a second time"
+            );
+        }
+
+        // 5. Large snapshot (63 healthy + 1 exited ghost) preserves all 63 healthy containers in O(log N) inspect calls.
+        let large_calls = t.path().join("large.calls");
+        let large_ps = t.path().join("large.ps");
+        let mut ps_buf = String::new();
+        for i in 0..63 {
+            ps_buf.push_str(&format!("{i:064x} running\n"));
+        }
+        ps_buf.push_str(&format!("{cid_ghost_exited} exited\n"));
+        std::fs::write(&large_ps, &ps_buf).unwrap();
+        let large_docker = fake(
+            &bin,
+            "docker-large-1683",
+            &format!(
+                r#"case "$1" in
+  ps) cat '{large_ps}' ;;
+  inspect)
+    echo 1 >> '{large_calls}'
+    shift
+    rc=0
+    first=1
+    printf '['
+    for id in "$@"; do
+      if [ "$id" = '{cid_ghost_exited}' ]; then
+        printf 'error: no such object: %s\n' "$id" >&2
+        rc=1
+      else
+        [ "$first" = 0 ] && printf ','
+        printf '{{"Id":"%s","Name":"/c-%s","State":{{"Status":"running","Running":true}},"Mounts":[]}}' "$id" "$id"
+        first=0
+      fi
+    done
+    printf ']\n'
+    exit "$rc"
+    ;;
+esac"#,
+                large_ps = large_ps.display(),
+                large_calls = large_calls.display(),
+            ),
+        );
+        let (st_large, snap_large) = live_docker_containers(&large_docker);
+        match st_large {
+            DockerMountState::Containers(cs) => assert_eq!(cs.len(), 63, "all 63 healthy containers must be preserved"),
+            DockerMountState::Unavailable(e) => panic!("large snapshot with 1 exited ghost failed closed: {e}"),
+        }
+        assert!(snap_large.is_some());
+        let large_n = std::fs::read_to_string(&large_calls).unwrap().lines().count();
+        assert!(
+            large_n <= 15,
+            "bisect fallback over 64 containers with 1 ghost should be O(log N) <= 15 calls, got {large_n}"
+        );
+    }
+
+    #[test]
+    fn test_item1683_docker_inspect_missing_object_and_errors_still_fail_closed() {
+        let _serial = one_at_a_time();
+        let (t, ws, conn) = scratch_ws(false);
+        git(&ws.repo_root, &["init", "-q", "-b", "dev"]);
+        std::fs::write(ws.repo_root.join(".gitignore"), "peerswarm.state/\n").unwrap();
+        git(&ws.repo_root, &["add", ".gitignore"]);
+        git(&ws.repo_root, &["commit", "-q", "-m", "init"]);
+
+        let wt_free = make_aged_worktree(&ws.repo_root, &ws.peers_dir.join("agy/tasks/wt-fc-1683"), None, 10);
+        let bin = t.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+
+        let assert_fail_closed = |label: &str, docker: String, extra_needle: Option<&str>| {
+            let probes = Probes { docker, ..quiet() };
+            let preview = plan(&ws, &conn, "h", &["worktrees"], 24, &probes).unwrap();
+            let c = preview.categories["worktrees"]
+                .iter()
+                .find(|c| Path::new(&c.path) == wt_free)
+                .unwrap();
+            assert!(
+                c.live && c.live_reasons.iter().any(|r| r.contains("container check failed (fail closed)")),
+                "{label}: expected fail-closed container check, got: {:?}",
+                c.live_reasons
+            );
+            if let Some(needle) = extra_needle {
+                assert!(
+                    c.live_reasons.iter().any(|r| r.contains(needle)),
+                    "{label}: expected reason containing {needle:?}, got: {:?}",
+                    c.live_reasons
+                );
+            }
+        };
+
+        // 1. ANY non-exited / non-dead state returning `no such object` MUST fail closed —
+        // both solo AND alongside a genuine exited ghost (which forces bisect fallback).
+        for (tag, state) in [
+            ("running", "running"),
+            ("paused", "paused"),
+            ("restarting", "restarting"),
+            ("created", "created"),
+            ("removing", "removing"),
+            ("empty", ""),
+            ("unknown", "bogus"),
+        ] {
+            let ps_line = if state.is_empty() {
+                "cccc".to_string()
+            } else {
+                format!("cccc {state}")
+            };
+            let solo = fake(
+                &bin,
+                &format!("dk-solo-nonexited-{tag}"),
+                &format!(
+                    "case \"$1\" in ps) echo '{ps_line}';; inspect) echo 'error: no such object: cccc' >&2; exit 1;; esac"
+                ),
+            );
+            assert_fail_closed(&format!("solo-{tag}"), solo, Some("no such object"));
+
+            let mixed = fake(
+                &bin,
+                &format!("dk-mixed-nonexited-{tag}"),
+                &format!(
+                    r#"case "$1" in
+  ps) printf '%s\n%s\n' '{ps_line}' 'dddd exited' ;;
+  inspect)
+    shift
+    rc=0
+    printf '[]\n'
+    for id in "$@"; do
+      echo "error: no such object: $id" >&2
+      rc=1
+    done
+    exit "$rc"
+    ;;
+esac"#
+                ),
+            );
+            assert_fail_closed(&format!("mixed-{tag}"), mixed, Some("no such object"));
+        }
+
+        // 2. Duplicate ID in `docker ps` with conflicting states (`exited` + `running`) MUST fail closed.
+        let dup_state = fake(
+            &bin,
+            "dk-dup-state",
+            "case \"$1\" in ps) printf 'dup1 exited\\ndup1 running\\n';; inspect) echo 'error: no such object: dup1' >&2; exit 1;; esac",
+        );
+        assert_fail_closed("dup-exited-and-running", dup_state, Some("no such object"));
+
+        // 3. Exited/dead container returning a non-missing error MUST fail closed (solo AND mixed with an exited ghost).
+        for (tag, err_cmd) in [
+            ("perm-denied", "echo 'permission denied while trying to connect to the Docker daemon socket' >&2; exit 1"),
+            ("daemon-down", "echo 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock' >&2; exit 1"),
+            ("empty-stderr", "exit 1"),
+            ("sigkill", "kill -9 $$"),
+        ] {
+            let solo_err = fake(
+                &bin,
+                &format!("dk-exited-err-{tag}"),
+                &format!("case \"$1\" in ps) echo 'eeee exited';; inspect) {err_cmd};; esac"),
+            );
+            assert_fail_closed(&format!("exited-solo-{tag}"), solo_err, None);
+
+            // Mixed batch: `ghost1` is missing (`no such object`) while `bad2` hits the non-missing error.
+            let mixed_err = fake(
+                &bin,
+                &format!("dk-mixed-err-{tag}"),
+                &format!(
+                    r#"case "$1" in
+  ps) printf 'ghost1 exited\nbad2 exited\n' ;;
+  inspect)
+    shift
+    has_ghost=0
+    has_bad=0
+    for id in "$@"; do
+      [ "$id" = ghost1 ] && has_ghost=1
+      [ "$id" = bad2 ] && has_bad=1
+    done
+    [ "$has_ghost" = 1 ] && echo 'error: no such object: ghost1' >&2
+    if [ "$has_bad" = 1 ]; then
+      {err_cmd}
+    fi
+    exit 1
+    ;;
+esac"#
+                ),
+            );
+            assert_fail_closed(&format!("exited-mixed-{tag}"), mixed_err, None);
+        }
+
+        // 4. Malformed JSON on a healthy container during fallback MUST fail closed.
+        let bad_json_fallback = fake(
+            &bin,
+            "dk-bad-json-fallback",
+            r#"case "$1" in
+  ps) printf 'c-live running\nc-ghost exited\n' ;;
+  inspect)
+    shift
+    if [ "$#" -gt 1 ]; then
+      echo 'error: no such object: c-ghost' >&2
+      exit 1
+    fi
+    case "$1" in
+      c-live) echo '/not/json'; exit 0 ;;
+      c-ghost) echo 'error: no such object: c-ghost' >&2; exit 1 ;;
+    esac
+    ;;
+esac"#,
+        );
+        assert_fail_closed("malformed-json-fallback", bad_json_fallback, Some("docker inspect output unreadable"));
+
+        // 5. Docker binary vanishing between `ps` and `inspect` (`Ok(None)`) MUST fail closed.
+        let vanished = inspect_docker_containers(
+            "/nonexistent/docker-binary-1683",
+            &[("aaaa".to_string(), "exited".to_string())],
+        );
+        match vanished {
+            DockerMountState::Unavailable(e) => {
+                assert!(e.contains("binary not found during inspect"), "unexpected msg: {e}");
+            }
+            DockerMountState::Containers(_) => panic!("missing docker binary during inspect must fail closed"),
+        }
+
+        // 6. Direct parser edge-case checks on `is_docker_missing_object_error`.
+        assert!(is_docker_missing_object_error("docker", "docker exited Some(1): error: no such object: 3eb29170"));
+        assert!(is_docker_missing_object_error("docker", "docker exited Some(1): Error: No such container: aaaa"));
+        assert!(!is_docker_missing_object_error(
+            "/tmp/no such object/docker",
+            "/tmp/no such object/docker exited Some(1): permission denied"
+        ));
+        assert!(!is_docker_missing_object_error("docker", "docker exited None: error: no such object: aaaa"));
+        assert!(!is_docker_missing_object_error("docker", "docker: no such object"));
     }
 }
