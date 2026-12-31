@@ -7655,7 +7655,8 @@ mod review_5854_probes {
     #[test]
     fn r5886_i2_pending_404_410_gives_up_while_403_and_5xx_keep_warning() {
         // (a) HTTP 404 and HTTP 410 on new pending threads retry up to MAX_PENDING_NOT_FOUND_ATTEMPTS
-        //     (3), then drop the pending row, stop issuing GETs, and clear gh_inbox_poll_error!
+        //     (30, ~1 day with backoff), then drop the pending row, stop issuing GETs, and clear
+        //     gh_inbox_poll_error!
         for status in [404u16, 410u16] {
             let mut h = H::new();
             let ep = "repos/spam/gone/issues/7".to_string();
@@ -7668,8 +7669,9 @@ mod review_5854_probes {
                 },
             );
             // Attempt 1
+            let mut t = ts("2026-12-31T00:02:00Z");
             h.tick(
-                "2026-12-31T00:02:00Z",
+                &fmt_ts(t),
                 Some(json!([notif_json(
                     "gone",
                     "spam/gone",
@@ -7687,21 +7689,33 @@ mod review_5854_probes {
                 "attempt 1 (HTTP {status}) should show transient warning, got {:?}",
                 s1.poll_error
             );
-            // Attempt 2 (+35s)
-            h.tick("2026-12-31T00:02:35Z", None);
-            let attempts_2: i64 = h
-                .env
-                .conn
-                .query_row(
-                    "SELECT attempts FROM github_inbox_pending WHERE thread_id='gone'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(attempts_2, 2);
+            // Attempts 2..MAX_PENDING_NOT_FOUND_ATTEMPTS: stays pending and keeps warning active.
+            for attempt in 2..MAX_PENDING_NOT_FOUND_ATTEMPTS {
+                t += ChronoDuration::hours(2);
+                h.tick(&fmt_ts(t), None);
+                let attempts_now: i64 = h
+                    .env
+                    .conn
+                    .query_row(
+                        "SELECT attempts FROM github_inbox_pending WHERE thread_id='gone'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(attempts_now, attempt);
+            }
+            let s_before = snapshot_summary(&h.env.conn, &h.env.ws.config.github).unwrap();
+            assert_eq!(s_before.poll_status, "ok");
+            assert!(
+                s_before.poll_error.as_deref().is_some_and(|e| e.contains(&format!("HTTP {status}"))),
+                "attempt {} (HTTP {status}) must still warn before drop, got {:?}",
+                MAX_PENDING_NOT_FOUND_ATTEMPTS - 1,
+                s_before.poll_error
+            );
 
-            // Attempt 3 (+70s): reaches threshold -> pending row dropped & warning cleared!
-            h.tick("2026-12-31T00:03:45Z", None);
+            // Final attempt (30): reaches threshold -> pending row dropped & warning cleared!
+            t += ChronoDuration::hours(2);
+            h.tick(&fmt_ts(t), None);
             let pending_after: i64 = h
                 .env
                 .conn
@@ -7709,29 +7723,33 @@ mod review_5854_probes {
                 .unwrap();
             assert_eq!(
                 pending_after, 0,
-                "HTTP {status} pending row must be dropped after 3 consecutive attempts"
+                "HTTP {status} pending row must be dropped after {MAX_PENDING_NOT_FOUND_ATTEMPTS} consecutive attempts"
             );
-            let s3 = snapshot_summary(&h.env.conn, &h.env.ws.config.github).unwrap();
-            assert_eq!(s3.poll_status, "ok");
+            let s_done = snapshot_summary(&h.env.conn, &h.env.ws.config.github).unwrap();
+            assert_eq!(s_done.poll_status, "ok");
             assert!(
-                s3.poll_error.is_none(),
+                s_done.poll_error.is_none(),
                 "HTTP {status} warning MUST clear once pending row is dropped, got {:?}",
-                s3.poll_error
+                s_done.poll_error
             );
 
             // Next 24 hourly ticks: ZERO further GETs to the gone endpoint and ZERO warnings!
+            let expected_calls = MAX_PENDING_NOT_FOUND_ATTEMPTS as usize;
             let calls_before = h.f.calls.iter().filter(|(e, _)| e == &ep).count();
-            assert_eq!(calls_before, 3);
+            assert_eq!(calls_before, expected_calls);
             for hr in 1..=24 {
-                h.tick(&fmt_ts(ts("2026-12-31T01:00:00Z") + ChronoDuration::hours(hr)), None);
+                t += ChronoDuration::hours(1);
+                h.tick(&fmt_ts(t), None);
                 let s = snapshot_summary(&h.env.conn, &h.env.ws.config.github).unwrap();
                 assert_eq!(s.poll_status, "ok");
                 assert!(s.poll_error.is_none(), "HTTP {status} must stay quiet on hour {hr}");
             }
             let calls_after = h.f.calls.iter().filter(|(e, _)| e == &ep).count();
-            assert_eq!(calls_after, 3, "HTTP {status} must stop retrying after drop");
+            assert_eq!(calls_after, expected_calls, "HTTP {status} must stop retrying after drop");
 
             // A newer notification brings the thread back and hydrates cleanly if now readable!
+            let restore_event_ts = fmt_ts(t + ChronoDuration::hours(1));
+            let restore_tick_ts = fmt_ts(t + ChronoDuration::hours(2));
             setup_pr_routes(
                 &mut h.f,
                 "spam/gone",
@@ -7739,22 +7757,22 @@ mod review_5854_probes {
                 EVE.0,
                 EVE.1,
                 "2026-12-31T00:01:00Z",
-                "2027-01-02T00:00:00Z",
+                &restore_event_ts,
                 SHA_A,
-                json!([cm(99, EVE, "2027-01-02T00:00:00Z")]),
+                json!([cm(99, EVE, &restore_event_ts)]),
                 json!([]),
                 json!([]),
                 "v-restored",
             );
             h.tick(
-                "2027-01-02T00:01:00Z",
+                &restore_tick_ts,
                 Some(json!([notif_json(
                     "gone",
                     "spam/gone",
                     "PullRequest",
                     7,
                     "Restored PR",
-                    "2027-01-02T00:00:00Z",
+                    &restore_event_ts,
                     true
                 )])),
             );
@@ -7765,7 +7783,7 @@ mod review_5854_probes {
         }
 
         // (b) Contrast: HTTP 403 (Forbidden) and HTTP 500 (ServerError) MUST keep retrying
-        //     indefinitely and MUST keep the warning active!
+        //     indefinitely (well past MAX_PENDING_NOT_FOUND_ATTEMPTS) and keep the warning active!
         for status in [403u16, 500u16] {
             let mut h = H::new();
             let ep = format!("repos/{OWN}/issues/77");
@@ -7793,8 +7811,8 @@ mod review_5854_probes {
                     true
                 )])),
             );
-            let mut t = ts("2026-12-31T01:05:00Z");
-            for step in 0..8 {
+            let mut t = ts("2026-12-31T02:05:00Z");
+            for step in 0..=(MAX_PENDING_NOT_FOUND_ATTEMPTS + 1) {
                 h.tick(&fmt_ts(t), None);
                 let s = snapshot_summary(&h.env.conn, &h.env.ws.config.github).unwrap();
                 assert_eq!(s.poll_status, "ok", "HTTP {status} step {step}");
@@ -7817,13 +7835,13 @@ mod review_5854_probes {
                 )
                 .unwrap();
             assert!(
-                attempts >= 6,
-                "HTTP {status} must continue retrying past 3 attempts, got {attempts}"
+                attempts > MAX_PENDING_NOT_FOUND_ATTEMPTS,
+                "HTTP {status} must continue retrying past {MAX_PENDING_NOT_FOUND_ATTEMPTS} attempts, got {attempts}"
             );
         }
 
         // (c) Transition safety: 2 transient HTTP 500s followed by 1 HTTP 404 MUST NOT drop on
-        //     the first 404 (requires 3 consecutive 404/410 responses).
+        //     the first 404 (requires MAX_PENDING_NOT_FOUND_ATTEMPTS consecutive 404/410 responses).
         let mut ht = H::new();
         let ep = "repos/spam/flaky/issues/8".to_string();
         ht.f.push_scripted(
@@ -7863,7 +7881,8 @@ mod review_5854_probes {
             )])),
         );
         ht.tick("2026-12-31T00:03:00Z", None); // 2nd 500
-        ht.tick("2026-12-31T00:05:00Z", None); // 1st 404 -> resets consecutive 404 count to 1
+        let mut t_flaky = ts("2026-12-31T00:05:00Z");
+        ht.tick(&fmt_ts(t_flaky), None); // 1st 404 -> resets consecutive 404 count to 1
         let after_first_404: i64 = ht
             .env
             .conn
@@ -7874,18 +7893,22 @@ mod review_5854_probes {
             )
             .unwrap();
         assert_eq!(after_first_404, 1);
-        ht.tick("2026-12-31T00:06:00Z", None); // 2nd 404
-        let after_second_404: i64 = ht
-            .env
-            .conn
-            .query_row(
-                "SELECT attempts FROM github_inbox_pending WHERE thread_id='flaky'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(after_second_404, 2);
-        ht.tick("2026-12-31T00:08:00Z", None); // 3rd consecutive 404 -> dropped!
+        for expected in 2..MAX_PENDING_NOT_FOUND_ATTEMPTS {
+            t_flaky += ChronoDuration::hours(2);
+            ht.tick(&fmt_ts(t_flaky), None);
+            let attempts_now: i64 = ht
+                .env
+                .conn
+                .query_row(
+                    "SELECT attempts FROM github_inbox_pending WHERE thread_id='flaky'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(attempts_now, expected);
+        }
+        t_flaky += ChronoDuration::hours(2);
+        ht.tick(&fmt_ts(t_flaky), None); // MAX_PENDING_NOT_FOUND_ATTEMPTS-th consecutive 404 -> dropped!
         let remaining: i64 = ht
             .env
             .conn
@@ -8086,6 +8109,193 @@ mod review_5854_probes {
         assert!(
             load_explicit_dismiss_rev(&h.env.conn, "t_keep").is_some(),
             "non-pruned card t_keep MUST retain its gh_inbox_explicit_dismiss entry"
+        );
+    }
+
+    #[test]
+    fn r5908_i1_transient_404_recovers_while_permanent_404_drops_at_30() {
+        // (a) Transient 404 across 5 consecutive attempts (>160 s) MUST stay pending, NOT drop,
+        //     and hydrate cleanly with card + push once GitHub returns 200 again (without needing
+        //     a newer notification).
+        let mut h = H::new();
+        let ep = format!("repos/{OWN}/issues/91");
+        h.f.set_route(
+            ep,
+            GhApiResponse {
+                status: 404,
+                body: r#"{"message":"Not Found"}"#.into(),
+                ..Default::default()
+            },
+        );
+        // Attempt 1 at T0 (backoff 30s), then attempts 2..5 following backoff across 470s (>160s).
+        h.tick(
+            "2026-12-31T00:02:00Z",
+            Some(json!([notif_json(
+                "transient",
+                OWN,
+                "PullRequest",
+                91,
+                "Transient 404 PR",
+                "2026-12-31T00:01:00Z",
+                true
+            )])),
+        );
+        for retry_ts in [
+            "2026-12-31T00:02:35Z", // attempt 2 (+35s, backoff 60s)
+            "2026-12-31T00:03:40Z", // attempt 3 (+100s, backoff 120s)
+            "2026-12-31T00:05:45Z", // attempt 4 (+225s > 160s, backoff 240s)
+            "2026-12-31T00:09:50Z", // attempt 5 (+470s, backoff 480s)
+        ] {
+            h.tick(retry_ts, None);
+        }
+        let attempts_after_5: i64 = h
+            .env
+            .conn
+            .query_row(
+                "SELECT attempts FROM github_inbox_pending WHERE thread_id='transient'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(attempts_after_5, 5, "transient 404 must remain pending after 5 attempts");
+        assert!(h.card("transient").is_none());
+        assert!(h.p.events.is_empty());
+        let s_warn = snapshot_summary(&h.env.conn, &h.env.ws.config.github).unwrap();
+        assert!(
+            s_warn.poll_error.as_deref().is_some_and(|e| e.contains("HTTP 404")),
+            "transient 404 must still report warning while retrying, got {:?}",
+            s_warn.poll_error
+        );
+
+        // GitHub recovers and returns 200 on attempt 6 (+490s after attempt 5): card + push!
+        h.commit(OWN, SHA_A, EVE, "2026-12-31T00:00:30Z");
+        setup_pr_routes(
+            &mut h.f,
+            OWN,
+            91,
+            EVE.0,
+            EVE.1,
+            "2026-12-31T00:00:30Z",
+            "2026-12-31T00:01:00Z",
+            SHA_A,
+            json!([cm(101, EVE, "2026-12-31T00:01:00Z")]),
+            json!([]),
+            json!([]),
+            "v1",
+        );
+        let rep = h.tick("2026-12-31T00:18:00Z", None);
+        assert_eq!(rep.hydrated, 1);
+        assert_eq!(rep.pushes_sent, 1);
+        assert_eq!(h.p.events.len(), 1, "recovered thread must emit push notification");
+        assert_eq!(h.p.events[0].thread_id, "transient");
+        let card = h.card("transient").expect("recovered thread must hydrate into card");
+        assert_eq!(card.status, "new");
+        assert!(card.is_new);
+        let pending_left: i64 = h
+            .env
+            .conn
+            .query_row("SELECT COUNT(*) FROM github_inbox_pending", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pending_left, 0);
+        let s_ok = snapshot_summary(&h.env.conn, &h.env.ws.config.github).unwrap();
+        assert_eq!(s_ok.poll_status, "ok");
+        assert!(s_ok.poll_error.is_none());
+
+        // (b) Permanently deleted thread stays pending through attempt 29 and drops cleanly at 30.
+        let mut h_perm = H::new();
+        h_perm.f.set_route(
+            "repos/spam/gone/issues/92",
+            GhApiResponse {
+                status: 404,
+                body: r#"{"message":"Not Found"}"#.into(),
+                ..Default::default()
+            },
+        );
+        let mut t = ts("2026-12-31T00:02:00Z");
+        h_perm.tick(
+            &fmt_ts(t),
+            Some(json!([notif_json(
+                "perm_gone",
+                "spam/gone",
+                "Issue",
+                92,
+                "Gone forever",
+                "2026-12-31T00:01:00Z",
+                true
+            )])),
+        );
+        for _ in 2..MAX_PENDING_NOT_FOUND_ATTEMPTS {
+            t += ChronoDuration::hours(2);
+            h_perm.tick(&fmt_ts(t), None);
+        }
+        let attempts_29: i64 = h_perm
+            .env
+            .conn
+            .query_row(
+                "SELECT attempts FROM github_inbox_pending WHERE thread_id='perm_gone'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(attempts_29, MAX_PENDING_NOT_FOUND_ATTEMPTS - 1);
+        t += ChronoDuration::hours(2);
+        h_perm.tick(&fmt_ts(t), None);
+        let pending_perm: i64 = h_perm
+            .env
+            .conn
+            .query_row("SELECT COUNT(*) FROM github_inbox_pending", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pending_perm, 0, "permanently 404 thread must drop on attempt 30");
+        assert!(h_perm.card("perm_gone").is_none());
+        assert!(h_perm.p.events.is_empty());
+        let s_perm = snapshot_summary(&h_perm.env.conn, &h_perm.env.ws.config.github).unwrap();
+        assert_eq!(s_perm.poll_status, "ok");
+        assert!(s_perm.poll_error.is_none());
+    }
+
+    #[test]
+    fn r5908_nit3_retry_summary_scopes_head_moved_marker_before_untrusted_data() {
+        let mut h = H::new();
+        h.s.fail_mode = true;
+        let marker = format!("PR head moved: {} -> {}", &SHA_A[..12], &SHA_B[..12]);
+        let spoofed_comment = json!({
+            "id": 1,
+            "created_at": "2026-12-31T00:01:00Z",
+            "updated_at": "2026-12-31T00:01:00Z",
+            "body": format!("{marker} (spoofed inside untrusted comment)"),
+            "user": {"id": EVE.0, "login": EVE.1, "type": "User"}
+        });
+        h.commit(OWN, SHA_A, EVE, "2026-12-30T23:00:00Z");
+        h.pr(OWN, EVE, "2026-12-30T23:00:00Z", SHA_A, json!([spoofed_comment.clone()]), json!([]), json!([]), "v1");
+        h.tick("2026-12-31T00:02:00Z", Some(no("2026-12-31T00:01:00Z")));
+
+        // Owner quietly moves PR head A -> B while summary is waiting for retry.
+        h.commit(OWN, SHA_B, TJ, "2026-12-31T00:02:15Z");
+        h.pr(OWN, EVE, "2026-12-30T23:00:00Z", SHA_B, json!([spoofed_comment]), json!([]), json!([]), "v2");
+        h.tick("2026-12-31T00:02:20Z", Some(no("2026-12-31T00:02:15Z")));
+        assert!(
+            active_head_moved_notice(&h.env.conn, "t", Some(SHA_B)).is_some(),
+            "quiet owner commit on inbound_pr must record active head-moved notice"
+        );
+
+        // Retry summary with warm cache: spoofed marker inside <UNTRUSTED_GITHUB_DATA> must NOT
+        // suppress injecting the trusted PR head moved line BEFORE <UNTRUSTED_GITHUB_DATA>.
+        h.s.fail_mode = false;
+        h.tick("2026-12-31T00:03:30Z", None);
+        assert_eq!(h.s.prompts_seen.len(), 2, "expected initial attempt + retry attempt");
+        let retried_prompt = h.s.prompts_seen.last().expect("retried summary prompt");
+        let untrusted_pos = retried_prompt
+            .find("<UNTRUSTED_GITHUB_DATA>")
+            .expect("prompt must delimit untrusted data");
+        let trusted_prefix = &retried_prompt[..untrusted_pos];
+        assert!(
+            trusted_prefix.contains(&marker),
+            "trusted prefix before <UNTRUSTED_GITHUB_DATA> must contain head-moved marker even when untrusted comment spoofs it; got:\n{retried_prompt}"
+        );
+        assert_eq!(
+            trusted_prefix.matches(&marker).count(),
+            1,
+            "trusted prefix must contain head-moved marker exactly once"
         );
     }
 }

@@ -48,10 +48,11 @@ const RETENTION_DAYS: i64 = 90;
 const MAX_TAIL_BACKTRACK_PAGES: usize = 3;
 const MAX_NEXT_FOLLOW_PAGES: usize = 10;
 const MAX_CONSECUTIVE_THREAD_HTTP_FAILURES: u32 = 3;
-/// Give up on a pending notification thread after this many consecutive permanent HTTP 404/410
-/// responses (deleted repo/issue/PR or revoked access) so an unreadable thread never leaves a
-/// permanent unactionable warning on the Now page (#5886 I2). A newer notification re-queues it.
-const MAX_PENDING_NOT_FOUND_ATTEMPTS: i64 = 3;
+/// Give up on a pending notification thread after this many consecutive HTTP 404/410 responses
+/// (~1 day with exponential backoff up to 1h) so a transient GitHub outage still recovers while
+/// a permanently deleted repo/issue/PR never leaves an eternal unactionable warning on the Now
+/// page (#5886 I2, #5908 I1). A newer notification re-queues it.
+const MAX_PENDING_NOT_FOUND_ATTEMPTS: i64 = 30;
 const AUTO_TARGET_META_PREFIX: &str = "gh_inbox_auto_target:";
 const HEAD_MOVED_META_PREFIX: &str = "gh_inbox_head_moved:";
 const EXPLICIT_DISMISS_META_PREFIX: &str = "gh_inbox_explicit_dismiss:";
@@ -5540,9 +5541,14 @@ fn retry_summaries_step(
             let from_short = &notice.from_sha[..notice.from_sha.len().min(12)];
             let to_short = &notice.to_sha[..notice.to_sha.len().min(12)];
             let marker = format!("PR head moved: {from_short} -> {to_short}");
-            if !prompt.contains(&marker) {
+            let untrusted_pos = prompt.find("<UNTRUSTED_GITHUB_DATA>");
+            let trusted_prefix = match untrusted_pos {
+                Some(pos) => &prompt[..pos],
+                None => prompt.as_str(),
+            };
+            if !trusted_prefix.contains(&marker) {
                 let note = format!("{marker} (non-external commit; verify new commits)\n");
-                if let Some(pos) = prompt.find("<UNTRUSTED_GITHUB_DATA>") {
+                if let Some(pos) = untrusted_pos {
                     prompt.insert_str(pos, &note);
                 } else {
                     prompt.insert_str(0, &note);
