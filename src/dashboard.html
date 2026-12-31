@@ -8781,7 +8781,7 @@ const GHX = {
   rids: {},            // one request id per press, kept while that same press may be sent again
   hidden: new Set(),   // dismissed here and not yet confirmed by the server
   pending: [],         // dismissals inside their undo window
-  counts: null, hideAll: false, sent: new Map(), refreshing: false, want: null, wantAll: false, note: '', dirty: false, focus: '',
+  counts: null, hideAll: false, refreshing: false, want: null, one: null, note: '', dirty: false, focus: '',
   rules: { list: null, loading: false, error: '' }, form: null,
 };
 function ghxSnap() { return (SNAP && SNAP.github_inbox) || {}; }
@@ -8816,24 +8816,11 @@ function ghxStates(it) {
 }
 function ghxNeedsYou(it) { return it.status === 'new' && !ghxStates(it).length; }
 function ghxStateHtml(s) { return `<div class="ghx-st">${s[0] === 'auto' ? tag('auto', 'viol') : s[0] === 'ok' ? '<b aria-hidden="true">✓</b>' : s[0] === 'sent' ? '<b aria-hidden="true">→</b>' : ''}<span>${esc(s[1])}</span></div>`; }
-function ghxHeadline(it) { const s = it.summary || {}; return String((s.status === 'ready' && s.headline) || s.headline || it.subject_title || 'No title'); }
-// Handed off here: the item leaves New at once and is found under Handed off. A server that takes it out of New itself
-// is simply believed. One that still lists it under New is not shown it there on this device, for as long as nothing new
-// has arrived on the thread: what was handed off is remembered by thread and by the activity it was handed off for.
-// Kept as pairs in the order they were made (a Map; an object would put thread ids, which are numbers, in number order),
-// the newest 200, and forgotten with everything else when this device is signed out.
-try { const v = LS.get('ps_ghx_sent', []); if (Array.isArray(v)) for (const p of v) if (Array.isArray(p) && typeof p[0] === 'string' && typeof p[1] === 'string') GHX.sent.set(p[0], p[1]); } catch {}
-function ghxSentHere(it) { return !!it.latest_ext_revision && GHX.sent.get(it.thread_id) === it.latest_ext_revision; }
-function ghxSentKeep(id, rev) {
-  GHX.sent.delete(id); GHX.sent.set(id, String(rev));
-  for (const k of [...GHX.sent.keys()].slice(0, Math.max(0, GHX.sent.size - 200))) GHX.sent.delete(k);
-  try { LS.set('ps_ghx_sent', [...GHX.sent]); } catch {}
-}
-function ghxForget() { GHX.sent.clear(); try { localStorage.removeItem('ps_ghx_sent'); } catch {} }
-function ghxShown(view) { // what a list shows: nothing that was just dismissed here; under New, what waits for the operator comes first
+function ghxHeadline(it) { const s = it.summary || {}; return String(s.headline || it.subject_title || 'No title'); }
+function ghxShown(view) { // what a list shows: nothing that was just dismissed here; under New, nothing that was just handed off, and what waits for the operator first
   const rows = GHX.lists[view].items.filter(it => !GHX.hidden.has(it.thread_id));
   if (view !== 'new') return rows;
-  const mine = rows.filter(it => !ghxSentHere(it));
+  const mine = rows.filter(it => it.is_new !== false);   // handed off a moment ago: the server's answer says it is no longer new
   return mine.filter(ghxNeedsYou).concat(mine.filter(it => !ghxNeedsYou(it)));
 }
 function ghxCount() { // the number beside New: the snapshot's, less what was dismissed here a moment ago
@@ -8854,7 +8841,7 @@ function ghxRowHtml(it) {
 }
 function ghxDetailHtml(it, st) {
   const id = esc(it.thread_id), rev = esc(it.latest_ext_revision), s = it.summary || {}, ready = s.status === 'ready', k = GHX_KIND[it.kind], m = ghxMaster(), busy = GHX.busy[it.thread_id], off = busy ? ' disabled' : '';
-  const title = String(it.subject_title || ''), bullets = ready && Array.isArray(s.bullets) ? s.bullets.filter(b => typeof b === 'string' && b.trim()).slice(0, 3) : [];
+  const title = String(it.subject_title || ''), bullets = Array.isArray(s.bullets) ? s.bullets.filter(b => typeof b === 'string' && b.trim()).slice(0, 3) : [];
   const sum = ready ? `<span class="ai-tag">✦ AI summary</span>` : s.status === 'failed' ? 'no summary could be made' : 'summary not ready yet';
   const live = it.status !== 'replied' && it.status !== 'dismissed', hint = ready && live ? s.suggested_action : '', sha = String(it.pr_head_sha || ''), canLand = it.kind === 'inbound_pr' && /^[0-9a-f]{40}$/i.test(sha);
   const sent = !!it.action_state && GHX.again !== it.thread_id, c = GHX.confirm && GHX.confirm.id === it.thread_id ? GHX.confirm : null;
@@ -9000,10 +8987,10 @@ function ghxPage(p) {
   GHX.focus = p === 'list' ? 'rules' : 'back';
   ghxSync(); ghxPaint();
 }
-// A link to one item (#gh-inbox/<thread id>, from a phone alert): the inbox opens with that row open. One that is no
-// longer under New is looked for under All; one that is nowhere is said to be gone.
+// A link to one item (#gh-inbox/<thread id>, from a phone alert): the inbox opens with that row open. One that is not
+// under New is asked for by itself and shown where it now is, Handed off or All; one that is nowhere is said to be gone.
 function ghxOpenLink(id) {
-  GHX.view = 'new'; GHX.want = id || null; GHX.wantAll = false; GHX.note = '';
+  GHX.view = 'new'; GHX.want = id || null; GHX.one = null; GHX.note = '';
   if (id) { GHX.open = id; GHX.confirm = null; }
   ghxOpenSheet('list'); ghxSeek();
 }
@@ -9013,13 +9000,25 @@ function ghxSeek() {
   if (ghxShown(GHX.view).some(it => it.thread_id === id)) {
     GHX.want = null; GHX.open = id; ghxPaint();
     requestAnimationFrame(() => { const el = $('modalView').querySelector(`[data-row="${CSS.escape(id)}"]`); if (el) { el.scrollIntoView({ block: 'center' }); ghxFocus(el, 'r:' + id); } });
-  } else if (L.loaded && !L.loading && GHX.view === 'new' && !GHX.wantAll) { GHX.wantAll = true; GHX.view = 'all'; GHX.lists.all.asked = undefined; ghxSync(); ghxPaint(); }
-  else if ((L.loaded || L.error) && !L.loading && GHX.view === 'all') {
-    GHX.want = null; GHX.open = null;
-    if (!L.error && L.more) GHX.note = 'That thread is not among the newest here. It may be further down this list.';
-    else if (!L.error) { GHX.note = 'That thread is not in the inbox any more.'; GHX.view = 'new'; }
-    ghxPaint();
-  }
+  } else if (L.loaded && !L.loading && GHX.view === 'new' && !GHX.one) ghxOne(id);
+}
+async function ghxOne(id) {
+  const one = GHX.one = { id, view: null, item: null };
+  let it = null, err = false;
+  try {
+    const r = await api('/api/github-inbox?thread_id=' + encodeURIComponent(id));
+    const d = r.ok ? await r.json() : null;
+    if (!d || !Array.isArray(d.items)) err = true; else it = d.items.find(x => x && x.thread_id === id) || null;
+  } catch { err = true; }
+  if (GHX.one !== one || GHX.want !== id) return;
+  if (!it) { GHX.want = null; GHX.open = null; GHX.one = null; GHX.note = err ? 'That thread could not be looked up just now.' : 'That thread is not in the inbox any more.'; ghxPaint(); return; }
+  one.item = it; one.view = it.is_new !== false ? 'new' : it.action_state ? 'dispatched' : 'all';
+  GHX.view = one.view; ghxOnePut(one.view);
+  ghxSync(); ghxPaint(); ghxSeek();
+}
+function ghxOnePut(view) { // the one item a link asked for stays in its list, on top, also when the list's own first rows do not reach it
+  const one = GHX.one, L = GHX.lists[view];
+  if (one && one.item && one.view === view && !L.items.some(x => x.thread_id === one.id)) L.items.unshift(one.item);
 }
 
 // ----- reading -----
@@ -9050,6 +9049,7 @@ async function ghxLoad(view, more) {
     const items = d.items.filter(it => it && typeof it.thread_id === 'string' && it.thread_id);
     const have = new Set(more ? L.items.map(it => it.thread_id) : []);
     L.items = more ? L.items.concat(items.filter(it => !have.has(it.thread_id))) : items;
+    ghxOnePut(view);
     Object.assign(L, { error: null, loaded: true, at: Date.now(), more: !!d.more, seq: d.seq == null ? null : d.seq });
     if (d.counts && typeof d.counts === 'object') GHX.counts = d.counts;
     if (GHX.open && !more && view === GHX.view && !L.items.some(it => it.thread_id === GHX.open) && !GHX.want && !ghxItem(GHX.open)) { GHX.open = null; GHX.confirm = null; }
@@ -9110,15 +9110,14 @@ async function ghxSend(id, action, note, pin) {
     const res = await operatorPost('/api/operator/github-inbox/action', body, { quiet: true });
     delete GHX.rids[key];
     const had = !!it.action_state, now = res.item && res.item.thread_id === id ? res.item : null, g = SNAP && SNAP.github_inbox;
-    if (now) ghxReplace(now); else Object.assign(it, { action_state: 'dispatched:' + action, action_mail_id: res.mail_id == null ? null : res.mail_id });
+    if (now) ghxReplace(now); else Object.assign(it, { is_new: false, action_state: 'dispatched:' + action, action_mail_id: res.mail_id == null ? null : res.mail_id });
     if (GHX.confirm && GHX.confirm.id === id) GHX.confirm = null;
     if (GHX.again === id) GHX.again = null;
-    ghxSentKeep(id, (now && now.latest_ext_revision) || body.ext_revision);
     const inNew = !ghxSheetOn() || GHX.view === 'new';   // from the Now tile, or from New in the sheet: the row leaves
     if (inNew && GHX.open === id) GHX.open = null;
     // The numbers are the server's. Only what its own answer says is taken over before the next snapshot: an item that
     // was new and that it no longer counts as new.
-    if (wasNew && now && (now.status !== 'new' || now.is_new === false)) {
+    if (wasNew && now && now.is_new === false) {
       if (g && typeof g.new_count === 'number') g.new_count = Math.max(0, g.new_count - 1);
       if (GHX.counts && typeof GHX.counts.new === 'number') GHX.counts.new = Math.max(0, GHX.counts.new - 1);
     }
@@ -9304,7 +9303,7 @@ document.addEventListener('keydown', (e) => { // Enter in the note box is the se
 const GHX_ACT = {
   'ghx-sheet'() { GHX.want = null; ghxOpenSheet('list'); },
   'ghx-open'(d) { GHX.open = GHX.open === d.id ? null : d.id; GHX.confirm = null; GHX.again = null; GHX.focus = 'r:' + d.id; ghxPaint(); },
-  'ghx-view'(d) { if (!GHX_VIEWS.some(v => v[0] === d.k)) return; GHX.view = d.k; GHX.want = null; GHX.note = ''; GHX.focus = 'v:' + d.k; ghxSync(); ghxPaint(); },
+  'ghx-view'(d) { if (!GHX_VIEWS.some(v => v[0] === d.k)) return; GHX.view = d.k; GHX.want = null; GHX.one = null; GHX.note = ''; GHX.focus = 'v:' + d.k; ghxSync(); ghxPaint(); },
   'ghx-more'() { const L = GHX.lists[GHX.view]; if (!L.loading) { ghxLoad(GHX.view, true); ghxPaint(); } },
   'ghx-retry'() { const sheet = ghxSheetOn() && DOC.ghx === 'list'; for (const v of sheet ? ['new', GHX.view] : ['new']) if (GHX.lists[v].error && !GHX.lists[v].loading) ghxLoad(v, false); ghxPaint(); },
   'ghx-refresh'() { ghxRefresh(); },
@@ -12492,7 +12491,6 @@ async function purgeLocalData() { // nothing readable may stay on a device that 
   SNAP_SAVED = null;
   if ('caches' in window) { try { await caches.delete('peerswarm-data-v1'); } catch {} }
   try { localStorage.removeItem('ps_item_view'); } catch {}   // the item page's order choice
-  if (typeof ghxForget === 'function') ghxForget();           // and what was handed off from the GitHub inbox here
   if (DOC) DOC.fromItem = null;                               // and the item page a job log or a file would go back to
 }
 // A read was refused for lack of a credential, and the stored token (if any) could not fix it.

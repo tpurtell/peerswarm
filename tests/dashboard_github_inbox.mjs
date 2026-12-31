@@ -38,7 +38,8 @@ function world({ ls = {}, caps = ['github.inbox.v2', 'github.inbox.rules'], inbo
     openChat: (peer) => { w.chats.push(peer); ctx.CHAT_PEER = peer; }, saveDraft: (k, v) => { if (v) w.drafts[k] = v; else delete w.drafts[k]; }, autoGrow: () => {}, openSettings: () => {},
     toast: (text, opts = {}) => { w.toasts.push({ text, ...opts }); },
     api: async (url) => { w.gets.push(url); const a = answer && answer('GET', url); if (a instanceof Error) throw a; if (a) return { ok: a.status < 400, status: a.status, json: async () => a.body };
-      const view = /view=(\w+)/.exec(url)[1]; return { ok: true, status: 200, json: async () => ({ items: view === 'new' ? items.filter(i => i.status === 'new') : items, counts: { new: items.length, dispatched: 0, replied: 0, dismissed: 0, all: items.length }, seq: ctx.SNAP.github_inbox.seq, more: false }) }; },
+      const one = /thread_id=([^&]+)/.exec(url), view = one ? '' : /view=(\w+)/.exec(url)[1];
+      return { ok: true, status: 200, json: async () => ({ items: one ? items.filter(i => i.thread_id === decodeURIComponent(one[1])) : view === 'new' ? items.filter(i => i.status === 'new' && i.is_new !== false) : view === 'dispatched' ? items.filter(i => i.action_state) : items, counts: { new: items.length, dispatched: 0, replied: 0, dismissed: 0, all: items.length }, seq: ctx.SNAP.github_inbox.seq, more: false }) }; },
     operatorPost: async (path, body) => { w.posts.push({ path, body: JSON.parse(JSON.stringify(body)) }); const a = answer && answer('POST', path, body); if (a instanceof Error) throw a;
       if (a && a.status >= 400) throw Object.assign(new Error(a.body.error || 'HTTP ' + a.status), { status: a.status, code: a.body.code, data: a.body }); return a ? a.body : { ok: true, dismissed: 1, seq: 43 }; },
     document: { addEventListener: (type, fn) => { (w.listeners[type] ||= []).push(fn); }, activeElement: null, hidden: false }, window: { addEventListener: (type, fn) => { (w.listeners[type] ||= []).push(fn); } }, history: { replaceState: () => {}, state: null }, requestAnimationFrame: () => {},
@@ -172,24 +173,26 @@ let n = 0; const ok = (name) => { n++; console.log('ok   ' + name); };
 // ---------- Acting ----------
 {
   const pr = card({ kind: 'inbound_pr' });
-  let w = await loaded({ items: [pr], answer: (m, p, b) => m === 'POST' ? { status: 200, body: { ok: true, mail_id: 9, item: Object.assign({}, pr, { action_state: 'dispatched:' + b.action }) } } : null });
+  // The server's answer carries the item as it now is: still status "new", no longer new, handed off.
+  const handedOff = (m, p, b) => m === 'POST' ? { status: 200, body: { ok: true, mail_id: 9, item: Object.assign({}, pr, { is_new: false, action_state: 'dispatched:' + b.action }) } } : null;
+  let w = await loaded({ items: [pr], answer: handedOff });
   w.press('101', 'fix'); await tick();
   assert.deepEqual(w.posts[0], { path: '/api/operator/github-inbox/action', body: { thread_id: '101', ext_revision: 'a1b2c3', action: 'fix', request_id: 'rid-1' } });
   assert.equal(w.toasts.at(-1).text, 'Sent to agy: fix. It is under Handed off.');
-  assert.equal(w.ghxShown('new').length, 0, 'handed off: it leaves New at once');
-  assert.deepEqual([w.ghxCount(), w.ctx.SNAP.github_inbox.new_count], [1, 1], 'a server that still counts it as new keeps its number: the server\'s count wins');
-  assert.equal(w.GHX.lists.new.asked === undefined || w.GHX.lists.dispatched.asked === undefined, true, 'Handed off is read again');
-  w.ctx.SNAP.github_inbox.seq = 43; w.ghxSync(); await tick();   // the server still lists it under New
-  assert.equal(w.GHX.lists.new.items.length, 1); assert.equal(w.ghxShown('new').length, 0, 'and it stays out of New after the list is read again');
-  { const ls = {}; const a = await loaded({ ls, items: [pr] }); await a.send('101', 'fix', '');
-    const b = await loaded({ ls, items: [pr] }); assert.equal(b.ghxShown('new').length, 0, 'also after the page is loaded again on this device');
-    const c = await loaded({ ls, items: [Object.assign({}, pr, { latest_ext_revision: 'newer', action_state: 'dispatched:fix' })] });
-    assert.equal(c.ghxShown('new').length, 1, 'something new on the thread brings it back under New'); }
-  { const moved = await loaded({ items: [pr], answer: (m, p, b) => m === 'POST' ? { status: 200, body: { ok: true, mail_id: 9, item: Object.assign({}, pr, { is_new: false, action_state: 'dispatched:' + b.action }) } } : null });
-    await moved.send('101', 'reject', '');
-    assert.deepEqual([moved.ghxShown('new').length, moved.ghxCount()], [0, 0], 'a server that takes it out of New itself: its answer is taken over at once'); }
-  { const other = await loaded({ items: [Object.assign({}, pr, { action_state: 'dispatched:fix' })] });
-    assert.equal(other.ghxShown('new').length, 1, 'an item the server lists under New that was not handed off here is shown, dimmed'); }
+  assert.deepEqual([w.ghxShown('new').length, w.ghxCount(), w.ctx.SNAP.github_inbox.new_count], [0, 0, 0], 'handed off: it leaves New and the number at once, as the server\'s answer says');
+  assert.equal(w.GHX.lists.dispatched.asked, undefined, 'Handed off is read again');
+  { const ls = {}; const a = await loaded({ ls, items: [pr], answer: handedOff }); await a.send('101', 'fix', '');
+    assert.deepEqual(Object.keys(ls).filter(k => /ghx/.test(k)), [], 'nothing about it is kept on this device: where an item is listed is the server\'s to say');
+    assert.ok(!/ps_ghx_sent|ghxForget/.test(page)); }
+  { const back = await loaded({ items: [Object.assign({}, pr, { latest_ext_revision: 'newer', is_new: true, action_state: null })] });
+    assert.equal(back.ghxShown('new').length, 1, 'something new on the thread: the server lists it under New again, with its buttons');
+    back.GHX.open = '101'; assert.match(back.ghxRowHtml(back.GHX.lists.new.items[0]), /data-k="fix"/); }
+  { const plain = await loaded({ items: [pr] }); await plain.send('101', 'reject', '');   // an answer without the item
+    assert.equal(plain.ghxShown('new').length, 0, 'an answer that does not carry the item: it still leaves New');
+    assert.equal(plain.ctx.SNAP.github_inbox.new_count, 1, 'and the number waits for the server'); }
+  { const still = await loaded({ items: [Object.assign({}, pr, { is_new: false, action_state: 'dispatched:fix' })] }); still.GHX.view = 'dispatched'; await still.ghxLoad('dispatched', false); still.GHX.open = '101';
+    const h = still.ghxRowHtml(still.GHX.lists.dispatched.items[0]);
+    assert.match(h, /agy has it: fix/); assert.match(h, /data-act="ghx-chat"/); assert.match(h, /data-act="ghx-dismiss"/); assert.match(h, /Ask agy for something else/, 'handed off, status still "new": Chat, Dismiss and asking for something else stay open'); }
 
   w = await loaded({ items: [pr] });
   w.press('101', 'land'); await tick();
@@ -291,6 +294,19 @@ let n = 0; const ok = (name) => { n++; console.log('ok   ' + name); };
   ok('rules: list, create from an item, edit, switch off, delete; an unknown name is said in the form');
 }
 
+// ---------- No summary yet, and the stand-in for one ----------
+{
+  const w = await loaded({ items: [card({ thread_id: '1', subject_title: 'Crash on start', summary: { status: 'pending', headline: '', bullets: [] } }),
+    card({ thread_id: '2', subject_title: 'Crash on start', summary: { status: 'fallback', headline: 'Crash on start', bullets: ['It <b>fails</b> with exit code 3 on my machine.'] } })] });
+  const [a, b] = w.GHX.lists.new.items;
+  assert.match(w.ghxRowHtml(a), /class="ghx-hl clamp2"[^>]*>Crash on start<[\s\S]*No summary yet: this is the title/, 'pending: the title stands in for the empty headline');
+  w.GHX.open = '2'; const h = w.ghxRowHtml(b);
+  assert.match(h, /<ul class="ghx-bul"><li><bdi>It &lt;b&gt;fails&lt;\/b&gt; with exit code 3 on my machine\.<\/bdi><\/li><\/ul>/, 'the stand-in: the excerpt the server filled in is shown, as text');
+  assert.ok(!h.includes('AI summary') && h.includes('summary not ready yet'), 'and it is not called an AI summary');
+  assert.ok(!/class="btn hint"/.test(h), 'no suggestion without a summary');
+  ok('a pending summary shows the title; the server\'s stand-in headline and excerpt are shown and not called a summary');
+}
+
 // ---------- A phone alert's link ----------
 {
   const w = await loaded({ items: [card(), card({ thread_id: '102' })] });
@@ -298,7 +314,15 @@ let n = 0; const ok = (name) => { n++; console.log('ok   ' + name); };
   assert.deepEqual([w.GHX.open, w.GHX.want, w.sheet && w.sheet.ghx], ['102', null, 'list']);
   const g = await loaded(); g.ghxOpenLink('999'); await tick(); await tick();
   assert.deepEqual([g.GHX.open, g.GHX.note], [null, 'That thread is not in the inbox any more.']);
-  assert.ok(g.gets.some(u => u.includes('view=all')), 'one that is not new is looked for under All');
+  assert.ok(g.gets.some(u => u.endsWith('?thread_id=999')) && !g.gets.some(u => u.includes('view=all')), 'one that is not under New is asked for by itself');
+  const h = await loaded({ items: [card(), card({ thread_id: '77', is_new: false, action_state: 'dispatched:fix' })] });
+  h.ghxOpenLink('77'); await tick(); await tick(); await tick();
+  assert.deepEqual([h.GHX.view, h.GHX.open, h.GHX.want], ['dispatched', '77', null], 'one that was handed off opens under Handed off');
+  const far = await loaded({ items: [card(), card({ thread_id: '88', is_new: false, status: 'dismissed' })], answer: (m, u) => m === 'GET' && u.includes('view=all') ? { status: 200, body: { items: [card()], seq: 42, more: true } } : null });
+  far.ghxOpenLink('88'); await tick(); await tick(); await tick();
+  assert.deepEqual([far.GHX.view, far.GHX.open, far.ghxShown('all')[0].thread_id], ['all', '88', '88'], 'one that the first rows of All do not reach is still shown, on top');
+  const down = await loaded({ answer: (m, u) => m === 'GET' && u.includes('thread_id') ? { status: 500, body: {} } : null }); down.ghxOpenLink('999'); await tick(); await tick();
+  assert.equal(down.GHX.note, 'That thread could not be looked up just now.');
   ok('#gh-inbox/<thread id> opens that row; one that is gone is said to be gone');
 }
 
@@ -373,13 +397,6 @@ let n = 0; const ok = (name) => { n++; console.log('ok   ' + name); };
   e.ghxRuleFor('101'); e.GHX_ACT['ghx-rule-del'](); e.GHX_ACT['ghx-rule-del-yes'](); await tick();
   assert.equal(e.ctx.SNAP.github_inbox.rules_enabled_count, 2, 'deleting one that was on, from a card: one fewer');
   ok('review 5: a rule made from a card leaves the unread list unread and moves the count by one');
-}
-{ // 6. What was handed off here: oldest forgotten first, and gone on sign-out
-  const ls = {}, w = await loaded({ ls, items: [card({ kind: 'inbound_pr' })] });
-  assert.match(page, /async function purgeLocalData\(\) \{[\s\S]{0,700}ghxForget\(\)/, 'a signed-out device forgets it');
-  for (const id of ['900', '5', '70']) { w.GHX.lists.new.items.push(card({ thread_id: id })); await w.send(id, 'fix', ''); }
-  assert.deepEqual(JSON.parse(ls.ps_ghx_sent).map(p => p[0]), ['900', '5', '70'], 'kept in the order they were handed off, not in number order');
-  ok('review 6: the hand-off memory keeps its order and is cleared on sign-out');
 }
 { // 7 to 10
   const handedHere = card({ thread_id: '201' });
