@@ -48,6 +48,10 @@ const RETENTION_DAYS: i64 = 90;
 const MAX_TAIL_BACKTRACK_PAGES: usize = 3;
 const MAX_NEXT_FOLLOW_PAGES: usize = 10;
 const MAX_CONSECUTIVE_THREAD_HTTP_FAILURES: u32 = 3;
+/// Give up on a pending notification thread after this many consecutive permanent HTTP 404/410
+/// responses (deleted repo/issue/PR or revoked access) so an unreadable thread never leaves a
+/// permanent unactionable warning on the Now page (#5886 I2). A newer notification re-queues it.
+const MAX_PENDING_NOT_FOUND_ATTEMPTS: i64 = 3;
 const AUTO_TARGET_META_PREFIX: &str = "gh_inbox_auto_target:";
 const HEAD_MOVED_META_PREFIX: &str = "gh_inbox_head_moved:";
 const EXPLICIT_DISMISS_META_PREFIX: &str = "gh_inbox_explicit_dismiss:";
@@ -1455,6 +1459,10 @@ enum GhOpError {
     Forbidden {
         message: String,
     },
+    NotFound {
+        status: u16,
+        message: String,
+    },
     ServerError {
         message: String,
     },
@@ -1471,11 +1479,20 @@ impl std::fmt::Display for GhOpError {
             Self::RateLimited { message, .. }
             | Self::Unauthorized { message }
             | Self::Forbidden { message }
+            | Self::NotFound { message, .. }
             | Self::ServerError { message }
             | Self::Outage { message, .. } => f.write_str(message),
             Self::Thread(e) => write!(f, "{e:#}"),
         }
     }
+}
+
+fn is_not_found_error_msg(msg: &str) -> bool {
+    let trimmed = msg.trim();
+    trimmed.starts_with("HTTP 404 on ")
+        || trimmed.starts_with("HTTP 410 on ")
+        || trimmed.ends_with("returned HTTP 404")
+        || trimmed.ends_with("returned HTTP 410")
 }
 
 fn is_rate_limited_response(resp: &GhApiResponse) -> bool {
@@ -1571,6 +1588,12 @@ fn classify_http_error(endpoint: &str, resp: &GhApiResponse, now: DateTime<Utc>)
     if resp.status == 403 {
         return GhOpError::Forbidden {
             message: format!("HTTP 403 on {endpoint}"),
+        };
+    }
+    if matches!(resp.status, 404 | 410) {
+        return GhOpError::NotFound {
+            status: resp.status,
+            message: format!("HTTP {} on {endpoint}", resp.status),
         };
     }
     if resp.status >= 500 {
@@ -1724,15 +1747,24 @@ fn reconcile_thread_failure_warning(
 
     {
         let mut stmt = conn.prepare(
-            "SELECT thread_id, last_error FROM github_inbox_pending
+            "SELECT thread_id, attempts, last_error FROM github_inbox_pending
              WHERE attempts > 0
              ORDER BY created_at ASC, thread_id ASC",
         )?;
         let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
         })?;
         for r in rows {
-            let (tid, err) = r?;
+            let (tid, attempts, err) = r?;
+            if attempts >= MAX_PENDING_NOT_FOUND_ATTEMPTS
+                && err.as_deref().is_some_and(is_not_found_error_msg)
+            {
+                continue;
+            }
             failing_ids.insert(tid);
             if sample_error.is_none() {
                 if let Some(e) = err.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
@@ -1872,6 +1904,10 @@ fn ensure_owner_identity(
                         let _ = record_missing_scope(conn, config, now, 403, "/user", report);
                         ctrl.abort_github = true;
                     }
+                    GhOpError::NotFound { message, .. } => {
+                        let _ = record_outage(conn, now, &message, false, report);
+                        ctrl.abort_github = true;
+                    }
                     GhOpError::ServerError { message } => {
                         let _ = record_outage(conn, now, &message, false, report);
                         ctrl.abort_github = true;
@@ -1950,6 +1986,7 @@ struct PendingRow {
     seeded_origin: bool,
     recheck_agent_post: bool,
     attempts: i64,
+    last_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2468,6 +2505,14 @@ fn poll_notifications_step(
                 retry_at = CASE
                     WHEN excluded.notif_updated_at > github_inbox_pending.notif_updated_at THEN NULL
                     ELSE github_inbox_pending.retry_at
+                END,
+                attempts = CASE
+                    WHEN excluded.notif_updated_at > github_inbox_pending.notif_updated_at THEN 0
+                    ELSE github_inbox_pending.attempts
+                END,
+                last_error = CASE
+                    WHEN excluded.notif_updated_at > github_inbox_pending.notif_updated_at THEN NULL
+                    ELSE github_inbox_pending.last_error
                 END",
             params![
                 n.thread_id,
@@ -2694,7 +2739,7 @@ fn drain_pending_step(
     let due: Vec<PendingRow> = {
         let mut stmt = conn.prepare(
             "SELECT thread_id, repo, subject_type, number, subject_title, notif_updated_at,
-                    seeded_origin, recheck_agent_post, attempts
+                    seeded_origin, recheck_agent_post, attempts, last_error
              FROM github_inbox_pending
              WHERE retry_at IS NULL OR retry_at <= ?1
              ORDER BY created_at ASC, thread_id ASC
@@ -2712,6 +2757,7 @@ fn drain_pending_step(
                     seeded_origin: r.get::<_, i64>(6)? != 0,
                     recheck_agent_post: r.get::<_, i64>(7)? != 0,
                     attempts: r.get(8)?,
+                    last_error: r.get(9)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2744,6 +2790,59 @@ fn drain_pending_step(
                     hydrated_this_tick.insert(row.thread_id.clone());
                     state.clear_recheck_error(&row.thread_id);
                     report.hydrated += 1;
+                }
+            }
+            Err(GhOpError::NotFound { status, message }) => {
+                // I2 (#5886): Permanent HTTP 404/410 on a pending thread (deleted repo/issue/PR
+                // or lost access) must stop retrying and drop after MAX_PENDING_NOT_FOUND_ATTEMPTS
+                // consecutive 404/410 responses so it cannot keep a permanent unactionable warning
+                // on the Now page. A newer notification re-enqueues the thread cleanly.
+                let prev_was_not_found = row
+                    .last_error
+                    .as_deref()
+                    .is_some_and(is_not_found_error_msg);
+                let consec_not_found = if prev_was_not_found {
+                    row.attempts + 1
+                } else {
+                    1
+                };
+                if consec_not_found >= MAX_PENDING_NOT_FOUND_ATTEMPTS {
+                    match delete_pending_row(conn, &row) {
+                        Ok(0) => {
+                            // Row was concurrently updated with a newer notification or agent post.
+                            let _ = reset_pending_row_attempts(conn, &row);
+                        }
+                        Ok(_) => {
+                            let note = truncate_chars(
+                                &format!(
+                                    "Dropping unreadable pending thread {} ({}#{}) after {} consecutive HTTP {} responses ({})",
+                                    row.thread_id,
+                                    row.repo,
+                                    row.number
+                                        .map(|n| n.to_string())
+                                        .unwrap_or_else(|| "?".to_string()),
+                                    consec_not_found,
+                                    status,
+                                    message
+                                ),
+                                240,
+                            );
+                            db::append_swarm_log(ws, "WARN", "gh-inbox", &note);
+                            report.changed = true;
+                        }
+                        Err(_) => {}
+                    }
+                } else {
+                    let shift = (consec_not_found.saturating_sub(1)).min(10) as u32;
+                    let backoff_secs = (30i64.saturating_mul(1i64 << shift)).min(3600);
+                    let retry_at = fmt_ts(now + ChronoDuration::seconds(backoff_secs));
+                    let err_msg = truncate_chars(&message, 240);
+                    let _ = conn.execute(
+                        "UPDATE github_inbox_pending
+                         SET attempts = ?1, retry_at = ?2, last_error = ?3
+                         WHERE thread_id = ?4",
+                        params![consec_not_found, retry_at, err_msg, row.thread_id],
+                    );
                 }
             }
             Err(err) => {
@@ -2799,7 +2898,7 @@ fn drain_pending_step(
                         ctrl.abort_github = true;
                         break;
                     }
-                    GhOpError::Thread(_) => {}
+                    GhOpError::NotFound { .. } | GhOpError::Thread(_) => {}
                 }
             }
         }
@@ -3266,6 +3365,8 @@ struct HeadMovedNotice {
     card_revision: String,
     from_sha: String,
     to_sha: String,
+    #[serde(default)]
+    observed_at: String,
 }
 
 fn head_moved_meta_key(thread_id: &str) -> String {
@@ -3310,9 +3411,7 @@ fn cleanup_orphan_head_moved_notices(conn: &Connection) -> rusqlite::Result<()> 
     conn.execute(
         "DELETE FROM schema_meta
          WHERE substr(key, 1, ?1) = ?2
-           AND substr(key, ?3) NOT IN (
-               SELECT thread_id FROM github_inbox WHERE status = 'new'
-           )",
+           AND substr(key, ?3) NOT IN (SELECT thread_id FROM github_inbox)",
         params![prefix_len, HEAD_MOVED_META_PREFIX, start_pos],
     )?;
     Ok(())
@@ -3346,13 +3445,46 @@ fn cleanup_orphan_explicit_dismisses(conn: &Connection) -> rusqlite::Result<()> 
     Ok(())
 }
 
+fn fold_head_moved_letter(c: char) -> Option<char> {
+    match c {
+        'a'..='z' => Some(c),
+        'A'..='Z' => Some(c.to_ascii_lowercase()),
+        // Fullwidth ASCII letters
+        '\u{FF21}'..='\u{FF3A}' => Some(((c as u32 - 0xFF21 + b'a' as u32) as u8) as char),
+        '\u{FF41}'..='\u{FF5A}' => Some(((c as u32 - 0xFF41 + b'a' as u32) as u8) as char),
+        // Common Cyrillic / Greek homoglyphs for letters in "head moved to"
+        '\u{041D}' | '\u{043D}' | '\u{04BA}' | '\u{04BB}' | '\u{0397}' => Some('h'),
+        '\u{0415}' | '\u{0435}' | '\u{0395}' | '\u{03B5}' => Some('e'),
+        '\u{0410}' | '\u{0430}' | '\u{0391}' | '\u{03B1}' => Some('a'),
+        '\u{0500}' | '\u{0501}' => Some('d'),
+        '\u{041C}' | '\u{043C}' | '\u{039C}' => Some('m'),
+        '\u{041E}' | '\u{043E}' | '\u{039F}' | '\u{03BF}' => Some('o'),
+        '\u{0474}' | '\u{0475}' | '\u{03BD}' | '\u{2164}' | '\u{2174}' => Some('v'),
+        '\u{0422}' | '\u{0442}' | '\u{03A4}' | '\u{03C4}' => Some('t'),
+        _ => None,
+    }
+}
+
+/// Detect real or forged "Head moved to ..." bullets, stripping markdown/list markers (`**`, `-`,
+/// `*`, `` ` ``, `_`, `>`, etc.), zero-width/invisible format characters (`\u{200B}`..`\u{200F}`,
+/// `\u{FEFF}`, etc.), mixed whitespace, and Cyrillic/Greek/fullwidth lookalikes (#5884 Nit 1,
+/// #5886 Nit 1).
 fn is_head_moved_bullet(b: &str) -> bool {
-    let trimmed = b.trim_start();
-    let prefix = b"head moved to ";
-    trimmed
-        .as_bytes()
-        .get(..prefix.len())
-        .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+    let mut norm = String::with_capacity(b.len().min(32));
+    let mut prev_space = true;
+    for c in b.chars() {
+        if let Some(letter) = fold_head_moved_letter(c) {
+            norm.push(letter);
+            prev_space = false;
+        } else if c.is_whitespace() && !prev_space {
+            norm.push(' ');
+            prev_space = true;
+        }
+        if norm.len() >= 14 {
+            break;
+        }
+    }
+    norm.starts_with("head moved to ")
 }
 
 fn annotate_head_moved_bullets(bullets_json: &str, sha: &str) -> String {
@@ -4207,23 +4339,39 @@ fn hydrate_pending_row(
             )
         };
 
-        // Nit 4 (#5854) + Nit 1 (#5877) + I2 (#5884): persist head-moved state in `schema_meta`
-        // across ALL summary states (`pending`, `fallback`, `ready`, `failed`) AND across later
-        // outsider comments/reviews (including same-tick push + comment) so an outsider cannot
-        // erase the hint by commenting after pushing a commit with TJ's email. Drop it ONLY when:
-        // (a) the card is handled (status != 'new', i.e. replied/dismissed; handoff/land also
-        //     clears in `apply_action`),
-        // (b) `pr_head_sha` reverts back to the original `from_sha`, or
-        // (c) an honest external push replaces the PR head (`pr_head_sha` moves to a new SHA
+        // Nit 4 (#5854) + Nit 1 (#5877) + I2 (#5884) + I1 (#5886): persist head-moved state in
+        // `schema_meta` across ALL summary states (`pending`, `fallback`, `ready`, `failed`),
+        // across later outsider comments/reviews, across `replied`/`dismissed`/handed-off states,
+        // same-tick reply+push, and temporary `replied` ticks before late `gh posted` registration!
+        // Drop it ONLY when:
+        // (a) a new outside event brings the card back to `new` AND TJ's own reply/close occurred
+        //     strictly AFTER `observed_at` (meaning TJ could actually have seen the moved head),
+        // (b) TJ explicitly dismisses (single/bulk) or hands off (`apply_action`),
+        // (c) `pr_head_sha` reverts back to the pre-move `from_sha`, or
+        // (d) an honest external push replaces the PR head (`pr_head_sha` moves to a new SHA
         //     attributed to an external author, generating its own `pr_head` event).
-        let existing_head_moved = load_head_moved_notice(&tx, &pending.thread_id);
-        let next_head_moved: Option<HeadMovedNotice> = if status != "new" || kind != "inbound_pr" {
+        let owner_handled_ts = max_opt_ts(
+            latest_owner.map(|o| o.ts),
+            owner_close.map(|(_, close_ts)| close_ts),
+        );
+        let owner_acted_after_notice = |n: &HeadMovedNotice| {
+            match (owner_handled_ts, parse_ts(&n.observed_at)) {
+                (Some(acted), Some(seen)) => acted > seen,
+                _ => false,
+            }
+        };
+        let raw_existing_head_moved = load_head_moved_notice(&tx, &pending.thread_id);
+        let existing_head_moved = raw_existing_head_moved
+            .clone()
+            .filter(|n| !(status == "new" && revision_changed && owner_acted_after_notice(n)));
+        let next_head_moved: Option<HeadMovedNotice> = if kind != "inbound_pr" {
             None
         } else if let (Some(prev_sha), Some(cur_sha)) =
             (head_moved_from_sha.as_deref(), pr_head_sha.as_deref())
         {
             let base_sha = existing_head_moved
                 .as_ref()
+                .filter(|n| !owner_acted_after_notice(n))
                 .map(|n| n.from_sha.as_str())
                 .unwrap_or(prev_sha);
             if cur_sha.eq_ignore_ascii_case(base_sha) {
@@ -4233,6 +4381,7 @@ fn hydrate_pending_row(
                     card_revision: eff_ext_revision.clone(),
                     from_sha: base_sha.to_string(),
                     to_sha: cur_sha.to_string(),
+                    observed_at: now_str.clone(),
                 })
             }
         } else {
@@ -4243,7 +4392,7 @@ fn hydrate_pending_row(
 
         if let Some(ref notice) = next_head_moved {
             summary_bullets_json = annotate_head_moved_bullets(&summary_bullets_json, &notice.to_sha);
-        } else if !revision_changed && existing_head_moved.is_some() {
+        } else if !revision_changed && raw_existing_head_moved.is_some() {
             summary_bullets_json = strip_head_moved_bullets(&summary_bullets_json);
         }
 
@@ -4539,6 +4688,7 @@ fn hydrate_pending_row(
                 &subject_title,
                 events_for_summary,
                 since_cutoff,
+                next_head_moved.as_ref(),
             );
             post_tx_summary_prompt =
                 Some((eff_ext_revision.clone(), latest_ext_excerpt.clone(), prompt));
@@ -5005,6 +5155,7 @@ Return STRICT JSON only with keys:
 - "bullets": array of 0 to 3 short strings (each <= 180 chars)
 - "suggested_action": one of "fix", "land", "reject", "chat", "fyi""#;
 
+#[allow(clippy::too_many_arguments)]
 fn build_summary_user_prompt(
     ws: &Workspace,
     repo: &str,
@@ -5013,6 +5164,7 @@ fn build_summary_user_prompt(
     subject_title: &str,
     ext_events: &[&NormalizedEvent],
     since_cutoff: Option<DateTime<Utc>>,
+    head_moved: Option<&HeadMovedNotice>,
 ) -> String {
     let mut unseen: Vec<&NormalizedEvent> = ext_events
         .iter()
@@ -5033,8 +5185,16 @@ fn build_summary_user_prompt(
         None => repo.to_string(),
     };
     let clean_title = sanitize_for_llm_input(ws, subject_title, 240);
+    let head_moved_note = match head_moved {
+        Some(notice) => format!(
+            "PR head moved: {} -> {} (non-external commit; verify new commits)\n",
+            &notice.from_sha[..notice.from_sha.len().min(12)],
+            &notice.to_sha[..notice.to_sha.len().min(12)],
+        ),
+        None => String::new(),
+    };
     let mut body = format!(
-        "Thread: {label} ({kind})\n<UNTRUSTED_GITHUB_DATA>\nTitle: {clean_title}\n"
+        "Thread: {label} ({kind})\n{head_moved_note}<UNTRUSTED_GITHUB_DATA>\nTitle: {clean_title}\n"
     );
     for ev in unseen {
         let ev_text = sanitize_for_llm_input(ws, &ev.body, MAX_PROMPT_EVENT_CHARS);
@@ -5301,10 +5461,11 @@ fn retry_summaries_step(
         String,
         Option<i64>,
         Option<i64>,
+        Option<String>,
     )> = {
         let mut stmt = conn.prepare(
             "SELECT thread_id, repo, number, kind, subject_title, latest_ext_revision,
-                    latest_ext_excerpt, latest_ext_author_id, matched_rule_id
+                    latest_ext_excerpt, latest_ext_author_id, matched_rule_id, pr_head_sha
              FROM github_inbox
              WHERE status = 'new' AND is_new = 1
                AND subject_type IN ('Issue', 'PullRequest') AND number IS NOT NULL
@@ -5326,16 +5487,27 @@ fn retry_summaries_step(
                     r.get(6)?,
                     r.get(7)?,
                     r.get(8)?,
+                    r.get(9)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     };
 
-    for (thread_id, repo, number, kind, title, rev, excerpt, latest_author_id, matched_rule_id) in
-        due
+    for (
+        thread_id,
+        repo,
+        number,
+        kind,
+        title,
+        rev,
+        excerpt,
+        latest_author_id,
+        matched_rule_id,
+        pr_head_sha,
+    ) in due
     {
-        let prompt = state
+        let mut prompt = state
             .prompt_cache
             .get(&(thread_id.clone(), rev.clone()))
             .cloned()
@@ -5364,6 +5536,19 @@ fn retry_summaries_step(
                     )
                 }
             });
+        if let Some(notice) = active_head_moved_notice(conn, &thread_id, pr_head_sha.as_deref()) {
+            let from_short = &notice.from_sha[..notice.from_sha.len().min(12)];
+            let to_short = &notice.to_sha[..notice.to_sha.len().min(12)];
+            let marker = format!("PR head moved: {from_short} -> {to_short}");
+            if !prompt.contains(&marker) {
+                let note = format!("{marker} (non-external commit; verify new commits)\n");
+                if let Some(pos) = prompt.find("<UNTRUSTED_GITHUB_DATA>") {
+                    prompt.insert_str(pos, &note);
+                } else {
+                    prompt.insert_str(0, &note);
+                }
+            }
+        }
         let ok = run_summary_attempt(
             ws, conn, now, summarizer, &thread_id, &rev, &title, &excerpt, &prompt,
         )?;
@@ -5538,6 +5723,7 @@ fn live_conditional_refresh(
         seeded_origin: seeded,
         recheck_agent_post: false,
         attempts: 0,
+        last_error: None,
     };
     let pf = if prefetched.is_empty() {
         None
@@ -5668,6 +5854,9 @@ fn rotate_etag_rechecks_step(
                 let _ = record_outage(conn, now, &message, offline, report);
                 ctrl.abort_github = true;
                 break;
+            }
+            Err(GhOpError::NotFound { message, .. }) => {
+                stamp_recheck_backoff(conn, state, now, recheck_secs, &tid, &message);
             }
             Err(GhOpError::Thread(err)) => {
                 // I6: ALWAYS stamp last_rechecked_at forward with exponential backoff on per-thread
@@ -5907,6 +6096,9 @@ fn drain_auto_dispatch_step(
                             let _ = record_outage(conn, now, &message, offline, report);
                             ctrl.abort_github = true;
                             break;
+                        }
+                        GhOpError::NotFound { message, .. } => {
+                            state.record_recheck_error(&thread_id, &message);
                         }
                         GhOpError::Thread(err) => {
                             state.record_recheck_error(&thread_id, &err.to_string());
@@ -6989,7 +7181,14 @@ pub fn dismiss(
             params![seq, now_str, through_seq],
         )?;
         let _ = cleanup_orphan_auto_targets(&tx);
-        let _ = cleanup_orphan_head_moved_notices(&tx);
+        tx.execute(
+            "DELETE FROM schema_meta
+             WHERE key IN (
+                 SELECT ?1 || thread_id FROM github_inbox
+                 WHERE status = 'dismissed' AND seq = ?2
+             )",
+            params![HEAD_MOVED_META_PREFIX, seq],
+        )?;
         tx.commit()?;
         return Ok(DismissResponse {
             ok: true,

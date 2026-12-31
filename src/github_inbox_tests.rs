@@ -6861,17 +6861,20 @@ mod review_5854_probes {
             "honest external push card must not carry stale Head moved bullet"
         );
 
-        // (2) Owner reply on GitHub clears the notice.
+        // (2) Owner reply strictly AFTER the move clears the notice once the next outside
+        //     comment brings the card back to New (#5886 I1: retained while 'replied' so a
+        //     late-registered `gh posted` agent reply does not lose the hint).
         h3.commit(OWN, SHA_C, TJ, "2026-12-31T00:03:30Z");
         h3.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_C, json!([]), json!([]), json!([]), "v4");
         h3.tick("2026-12-31T00:03:40Z", Some(no("2026-12-31T00:03:30Z")));
         assert!(load_head_moved_notice(&h3.env.conn, "t").is_some());
+        let tj_reply = cm(20, TJ, "2026-12-31T00:04:00Z");
         h3.pr(
             OWN,
             EVE,
             "2026-12-31T00:01:00Z",
             SHA_C,
-            json!([cm(20, TJ, "2026-12-31T00:04:00Z")]),
+            json!([tj_reply]),
             json!([]),
             json!([]),
             "v5",
@@ -6879,8 +6882,33 @@ mod review_5854_probes {
         h3.tick("2026-12-31T00:04:10Z", Some(no("2026-12-31T00:04:00Z")));
         assert_eq!(h3.card("t").unwrap().status, "replied");
         assert!(
+            load_head_moved_notice(&h3.env.conn, "t").is_some(),
+            "notice stays persisted while 'replied' in case comment #20 is a late gh posted"
+        );
+        h3.pr(
+            OWN,
+            EVE,
+            "2026-12-31T00:01:00Z",
+            SHA_C,
+            json!([tj_reply, cm(21, EVE, "2026-12-31T00:05:00Z")]),
+            json!([]),
+            json!([]),
+            "v6",
+        );
+        h3.tick("2026-12-31T00:05:10Z", Some(no("2026-12-31T00:05:00Z")));
+        let c_after_reply = h3.card("t").unwrap();
+        assert_eq!(c_after_reply.status, "new");
+        assert!(
             load_head_moved_notice(&h3.env.conn, "t").is_none(),
-            "owner reply must delete persisted Head moved notice"
+            "owner reply strictly after observed_at must clear Head moved notice when card returns to New"
+        );
+        assert!(
+            !c_after_reply
+                .summary
+                .bullets
+                .iter()
+                .any(|b| is_head_moved_bullet(b)),
+            "stale Head moved bullet must not appear after owner replied past observed_at"
         );
 
         // (3) Single dismiss and bulk dismiss both delete the persisted notice (#5884 Nit 3).
@@ -7353,5 +7381,711 @@ mod review_5854_probes {
         assert_eq!(resurfaced.status, "new");
         assert!(resurfaced.is_new);
         assert_eq!(h.p.events.len(), pushes_before + 1);
+    }
+
+    #[test]
+    fn r5886_i1_head_moved_survives_reply_dismiss_fix_same_tick_and_late_gh_posted() {
+        // 1. All 5 quiet-push-before-comment scenarios from Review #5886 V01:
+        //    none (New), replied, dismissed, handed off (fix), and reply + quiet push in same tick.
+        for how in ["none", "reply", "dismiss", "fix", "reply_same_tick"] {
+            let mut h = H::new();
+            h.commit(OWN, SHA_A, EVE, "2026-12-30T23:00:00Z");
+            h.commit(OWN, SHA_C, TJ, "2026-12-31T00:03:00Z");
+            h.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_A, json!([]), json!([]), json!([]), "v1");
+            h.tick("2026-12-31T00:02:00Z", Some(no("2026-12-31T00:01:00Z")));
+
+            let tj_reply = cm(8, TJ, "2026-12-31T00:04:00Z");
+            let mut coms = json!([]);
+            match how {
+                "reply" => {
+                    coms = json!([tj_reply]);
+                    h.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_A, coms.clone(), json!([]), json!([]), "v2");
+                    h.tick("2026-12-31T00:04:30Z", Some(no("2026-12-31T00:04:00Z")));
+                    assert_eq!(h.card("t").unwrap().status, "replied");
+                }
+                "dismiss" => {
+                    dismiss_t(&mut h, "2026-12-31T00:04:30Z");
+                    assert_eq!(h.card("t").unwrap().status, "dismissed");
+                }
+                "fix" => {
+                    let handed = act_t(&mut h, "fix", "fix-5886-i1", "2026-12-31T00:04:30Z");
+                    assert!(!handed.is_new);
+                }
+                "reply_same_tick" => {
+                    coms = json!([tj_reply]);
+                }
+                _ => {}
+            }
+
+            // Outsider pushes SHA_C carrying TJ's email address (quiet move).
+            h.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_C, coms.clone(), json!([]), json!([]), "v3");
+            h.tick("2026-12-31T00:05:30Z", Some(no("2026-12-31T00:05:30Z")));
+            assert!(
+                load_head_moved_notice(&h.env.conn, "t").is_some(),
+                "scenario={how}: quiet push must persist HeadMovedNotice regardless of card status"
+            );
+
+            // Outsider comments one tick later -> card returns to New with full Head moved hints.
+            let mut next_coms = coms.as_array().unwrap().clone();
+            next_coms.push(cm(9, EVE, "2026-12-31T00:06:00Z"));
+            h.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_C, json!(next_coms), json!([]), json!([]), "v4");
+            h.tick("2026-12-31T00:06:30Z", Some(no("2026-12-31T00:06:30Z")));
+
+            let c = h.card("t").unwrap();
+            assert_eq!(c.status, "new", "scenario={how}");
+            assert!(c.is_new, "scenario={how}");
+            assert_eq!(c.pr_head_sha.as_deref(), Some(SHA_C), "scenario={how}");
+            assert!(
+                c.summary
+                    .bullets
+                    .iter()
+                    .any(|b| b == "Head moved to cccccccccccc since summary"),
+                "scenario={how}: card bullets must carry Head moved hint: {:?}",
+                c.summary.bullets
+            );
+            let last_prompt = h.s.prompts_seen.last().unwrap();
+            assert!(
+                last_prompt.contains("cccccccccccc"),
+                "scenario={how}: summary prompt must name moved head SHA:\n{last_prompt}"
+            );
+
+            let ws = h.env.ws.clone();
+            let land_res = apply_action(
+                &ws,
+                &mut h.env.conn,
+                ActionRequest {
+                    thread_id: "t".into(),
+                    ext_revision: c.latest_ext_revision,
+                    action: "land".into(),
+                    expected_head_sha: Some(SHA_C.into()),
+                    note: None,
+                    request_id: format!("land-5886-i1-{how}"),
+                },
+                String::new(),
+                ts("2026-12-31T00:07:00Z"),
+            )
+            .unwrap();
+            let body: String = h
+                .env
+                .conn
+                .query_row(
+                    "SELECT body FROM messages WHERE id = ?1",
+                    params![land_res.mail_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                body.contains(
+                    "WARNING: Head moved to cccccccccccc since summary (was aaaaaaaaaaaa;"
+                ),
+                "scenario={how}: land mail MUST include Head moved WARNING:\n{body}"
+            );
+            assert!(
+                load_head_moved_notice(&h.env.conn, "t").is_none(),
+                "scenario={how}: land action must clear notice after warning"
+            );
+        }
+
+        // 2. Review #5886 V02: agent answers from TJ's account and registers late via `gh posted`.
+        //    Intermediate tick sees status='replied'; late registration returns card to New WITH
+        //    the Head moved hint intact on both card and `land` mail!
+        let mut h_late = H::new();
+        h_late.commit(OWN, SHA_A, EVE, "2026-12-30T23:00:00Z");
+        h_late.commit(OWN, SHA_C, TJ, "2026-12-31T00:03:00Z");
+        h_late.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_A, json!([]), json!([]), json!([]), "v1");
+        h_late.tick("2026-12-31T00:02:00Z", Some(no("2026-12-31T00:01:00Z")));
+        h_late.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_C, json!([]), json!([]), json!([]), "v2");
+        h_late.tick("2026-12-31T00:03:30Z", Some(no("2026-12-31T00:03:30Z")));
+        assert!(load_head_moved_notice(&h_late.env.conn, "t").is_some());
+
+        // Agent posts comment #8 using TJ's account before registering with `gh posted`.
+        h_late.pr(
+            OWN,
+            EVE,
+            "2026-12-31T00:01:00Z",
+            SHA_C,
+            json!([cm(8, TJ, "2026-12-31T00:04:00Z")]),
+            json!([]),
+            json!([]),
+            "v3",
+        );
+        h_late.tick("2026-12-31T00:04:30Z", Some(no("2026-12-31T00:04:30Z")));
+        assert_eq!(h_late.card("t").unwrap().status, "replied");
+
+        record_agent_post(
+            &mut h_late.env.conn,
+            &format!("https://github.com/{OWN}/pull/42#issuecomment-8"),
+            "agy",
+            None,
+            None,
+            ts("2026-12-31T00:04:40Z"),
+        )
+        .unwrap();
+        h_late.tick("2026-12-31T00:05:40Z", None);
+        let c_late = h_late.card("t").unwrap();
+        assert_eq!(c_late.status, "new");
+        assert!(c_late.is_new);
+        assert!(load_head_moved_notice(&h_late.env.conn, "t").is_some());
+        assert!(
+            c_late
+                .summary
+                .bullets
+                .iter()
+                .any(|b| b == "Head moved to cccccccccccc since summary"),
+            "late gh posted must preserve Head moved bullet: {:?}",
+            c_late.summary.bullets
+        );
+        let ws_late = h_late.env.ws.clone();
+        let land_late = apply_action(
+            &ws_late,
+            &mut h_late.env.conn,
+            ActionRequest {
+                thread_id: "t".into(),
+                ext_revision: c_late.latest_ext_revision,
+                action: "land".into(),
+                expected_head_sha: Some(SHA_C.into()),
+                note: None,
+                request_id: "land-5886-i1-late".into(),
+            },
+            String::new(),
+            ts("2026-12-31T00:06:00Z"),
+        )
+        .unwrap();
+        let late_body: String = h_late
+            .env
+            .conn
+            .query_row(
+                "SELECT body FROM messages WHERE id = ?1",
+                params![land_late.mail_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            late_body.contains(
+                "WARNING: Head moved to cccccccccccc since summary (was aaaaaaaaaaaa;"
+            ),
+            "late gh posted land mail MUST emit Head moved WARNING:\n{late_body}"
+        );
+
+        // 3. Bulk dismiss deletes notices ONLY for cards dismissed by that bulk dismiss call
+        //    and does NOT wipe a notice recorded on an already-dismissed card.
+        let mut h_bulk = H::new();
+        h_bulk.commit(OWN, SHA_A, EVE, "2026-12-30T23:00:00Z");
+        h_bulk.commit(OWN, SHA_C, TJ, "2026-12-31T00:03:00Z");
+        setup_pr_routes(&mut h_bulk.f, OWN, 1, EVE.0, EVE.1, "2026-12-31T00:01:00Z", "2026-12-31T00:01:00Z", SHA_A, json!([]), json!([]), json!([]), "v1");
+        setup_pr_routes(&mut h_bulk.f, OWN, 2, EVE.0, EVE.1, "2026-12-31T00:01:00Z", "2026-12-31T00:01:00Z", SHA_A, json!([]), json!([]), json!([]), "v1");
+        h_bulk.tick(
+            "2026-12-31T00:02:00Z",
+            Some(json!([
+                notif_json("t1", OWN, "PullRequest", 1, "PR 1", "2026-12-31T00:01:00Z", true),
+                notif_json("t2", OWN, "PullRequest", 2, "PR 2", "2026-12-31T00:01:00Z", true),
+            ])),
+        );
+        // Dismiss t1 first, then push SHA_C quietly onto BOTH t1 (already dismissed) and t2 (New).
+        let t1_rev = h_bulk.card("t1").unwrap().latest_ext_revision;
+        dismiss(
+            &mut h_bulk.env.conn,
+            DismissRequest {
+                thread_id: Some("t1".into()),
+                ext_revision: Some(t1_rev),
+                all: false,
+                through_seq: None,
+            },
+            String::new(),
+            ts("2026-12-31T00:02:30Z"),
+        )
+        .unwrap();
+        setup_pr_routes(&mut h_bulk.f, OWN, 1, EVE.0, EVE.1, "2026-12-31T00:01:00Z", "2026-12-31T00:01:00Z", SHA_C, json!([]), json!([]), json!([]), "v2");
+        setup_pr_routes(&mut h_bulk.f, OWN, 2, EVE.0, EVE.1, "2026-12-31T00:01:00Z", "2026-12-31T00:01:00Z", SHA_C, json!([]), json!([]), json!([]), "v2");
+        h_bulk.tick(
+            "2026-12-31T00:03:30Z",
+            Some(json!([
+                notif_json("t1", OWN, "PullRequest", 1, "PR 1", "2026-12-31T00:03:30Z", true),
+                notif_json("t2", OWN, "PullRequest", 2, "PR 2", "2026-12-31T00:03:30Z", true),
+            ])),
+        );
+        assert!(load_head_moved_notice(&h_bulk.env.conn, "t1").is_some());
+        assert!(load_head_moved_notice(&h_bulk.env.conn, "t2").is_some());
+        let bulk_seq = snapshot_summary(&h_bulk.env.conn, &h_bulk.env.ws.config.github)
+            .unwrap()
+            .seq;
+        dismiss(
+            &mut h_bulk.env.conn,
+            DismissRequest {
+                thread_id: None,
+                ext_revision: None,
+                all: true,
+                through_seq: Some(bulk_seq),
+            },
+            String::new(),
+            ts("2026-12-31T00:04:00Z"),
+        )
+        .unwrap();
+        assert!(
+            load_head_moved_notice(&h_bulk.env.conn, "t2").is_none(),
+            "bulk dismiss must delete notice for newly dismissed card t2"
+        );
+        assert!(
+            load_head_moved_notice(&h_bulk.env.conn, "t1").is_some(),
+            "bulk dismiss must NOT erase notice recorded on already-dismissed card t1"
+        );
+
+        // 4. Post-reply quiet revert (A -> C, TJ replies after C, then quiet push reverts C -> A):
+        //    must still emit a fresh HeadMovedNotice from C -> A!
+        let mut h_rev = H::new();
+        h_rev.commit(OWN, SHA_A, EVE, "2026-12-30T23:00:00Z");
+        h_rev.commit(OWN, SHA_C, TJ, "2026-12-31T00:03:00Z");
+        h_rev.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_A, json!([]), json!([]), json!([]), "v1");
+        h_rev.tick("2026-12-31T00:02:00Z", Some(no("2026-12-31T00:01:00Z")));
+        h_rev.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_C, json!([]), json!([]), json!([]), "v2");
+        h_rev.tick("2026-12-31T00:03:30Z", Some(no("2026-12-31T00:03:30Z")));
+        let r_tj = cm(30, TJ, "2026-12-31T00:04:00Z");
+        h_rev.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_C, json!([r_tj]), json!([]), json!([]), "v3");
+        h_rev.tick("2026-12-31T00:04:10Z", Some(no("2026-12-31T00:04:10Z")));
+        // Now quiet push moves head from C back to A (with TJ's email) AFTER TJ replied to C!
+        h_rev.commit(OWN, SHA_A, TJ, "2026-12-31T00:04:30Z");
+        h_rev.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_A, json!([r_tj]), json!([]), json!([]), "v4");
+        h_rev.tick("2026-12-31T00:04:40Z", Some(no("2026-12-31T00:04:40Z")));
+        let rev_notice = load_head_moved_notice(&h_rev.env.conn, "t")
+            .expect("quiet move C -> A after TJ replied to C must record fresh notice");
+        assert_eq!(rev_notice.from_sha, SHA_C);
+        assert_eq!(rev_notice.to_sha, SHA_A);
+    }
+
+    #[test]
+    fn r5886_i2_pending_404_410_gives_up_while_403_and_5xx_keep_warning() {
+        // (a) HTTP 404 and HTTP 410 on new pending threads retry up to MAX_PENDING_NOT_FOUND_ATTEMPTS
+        //     (3), then drop the pending row, stop issuing GETs, and clear gh_inbox_poll_error!
+        for status in [404u16, 410u16] {
+            let mut h = H::new();
+            let ep = "repos/spam/gone/issues/7".to_string();
+            h.f.set_route(
+                ep.clone(),
+                GhApiResponse {
+                    status,
+                    body: r#"{"message":"Not Found"}"#.into(),
+                    ..Default::default()
+                },
+            );
+            // Attempt 1
+            h.tick(
+                "2026-12-31T00:02:00Z",
+                Some(json!([notif_json(
+                    "gone",
+                    "spam/gone",
+                    "PullRequest",
+                    7,
+                    "Deleted PR",
+                    "2026-12-31T00:01:00Z",
+                    true
+                )])),
+            );
+            let s1 = snapshot_summary(&h.env.conn, &h.env.ws.config.github).unwrap();
+            assert_eq!(s1.poll_status, "ok");
+            assert!(
+                s1.poll_error.as_deref().is_some_and(|e| e.contains(&format!("HTTP {status}"))),
+                "attempt 1 (HTTP {status}) should show transient warning, got {:?}",
+                s1.poll_error
+            );
+            // Attempt 2 (+35s)
+            h.tick("2026-12-31T00:02:35Z", None);
+            let attempts_2: i64 = h
+                .env
+                .conn
+                .query_row(
+                    "SELECT attempts FROM github_inbox_pending WHERE thread_id='gone'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(attempts_2, 2);
+
+            // Attempt 3 (+70s): reaches threshold -> pending row dropped & warning cleared!
+            h.tick("2026-12-31T00:03:45Z", None);
+            let pending_after: i64 = h
+                .env
+                .conn
+                .query_row("SELECT COUNT(*) FROM github_inbox_pending", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                pending_after, 0,
+                "HTTP {status} pending row must be dropped after 3 consecutive attempts"
+            );
+            let s3 = snapshot_summary(&h.env.conn, &h.env.ws.config.github).unwrap();
+            assert_eq!(s3.poll_status, "ok");
+            assert!(
+                s3.poll_error.is_none(),
+                "HTTP {status} warning MUST clear once pending row is dropped, got {:?}",
+                s3.poll_error
+            );
+
+            // Next 24 hourly ticks: ZERO further GETs to the gone endpoint and ZERO warnings!
+            let calls_before = h.f.calls.iter().filter(|(e, _)| e == &ep).count();
+            assert_eq!(calls_before, 3);
+            for hr in 1..=24 {
+                h.tick(&fmt_ts(ts("2026-12-31T01:00:00Z") + ChronoDuration::hours(hr)), None);
+                let s = snapshot_summary(&h.env.conn, &h.env.ws.config.github).unwrap();
+                assert_eq!(s.poll_status, "ok");
+                assert!(s.poll_error.is_none(), "HTTP {status} must stay quiet on hour {hr}");
+            }
+            let calls_after = h.f.calls.iter().filter(|(e, _)| e == &ep).count();
+            assert_eq!(calls_after, 3, "HTTP {status} must stop retrying after drop");
+
+            // A newer notification brings the thread back and hydrates cleanly if now readable!
+            setup_pr_routes(
+                &mut h.f,
+                "spam/gone",
+                7,
+                EVE.0,
+                EVE.1,
+                "2026-12-31T00:01:00Z",
+                "2027-01-02T00:00:00Z",
+                SHA_A,
+                json!([cm(99, EVE, "2027-01-02T00:00:00Z")]),
+                json!([]),
+                json!([]),
+                "v-restored",
+            );
+            h.tick(
+                "2027-01-02T00:01:00Z",
+                Some(json!([notif_json(
+                    "gone",
+                    "spam/gone",
+                    "PullRequest",
+                    7,
+                    "Restored PR",
+                    "2027-01-02T00:00:00Z",
+                    true
+                )])),
+            );
+            assert!(
+                h.card("gone").is_some(),
+                "newer notification after HTTP {status} drop must re-enqueue and hydrate cleanly"
+            );
+        }
+
+        // (b) Contrast: HTTP 403 (Forbidden) and HTTP 500 (ServerError) MUST keep retrying
+        //     indefinitely and MUST keep the warning active!
+        for status in [403u16, 500u16] {
+            let mut h = H::new();
+            let ep = format!("repos/{OWN}/issues/77");
+            h.f.set_route(
+                ep.clone(),
+                GhApiResponse {
+                    status,
+                    body: if status == 403 {
+                        r#"{"message":"Resource protected by organization SAML enforcement."}"#.into()
+                    } else {
+                        r#"{"message":"Internal Server Error"}"#.into()
+                    },
+                    ..Default::default()
+                },
+            );
+            h.tick(
+                "2026-12-31T00:02:00Z",
+                Some(json!([notif_json(
+                    "keep",
+                    OWN,
+                    "PullRequest",
+                    77,
+                    "Blocked PR",
+                    "2026-12-31T00:01:00Z",
+                    true
+                )])),
+            );
+            let mut t = ts("2026-12-31T01:05:00Z");
+            for step in 0..8 {
+                h.tick(&fmt_ts(t), None);
+                let s = snapshot_summary(&h.env.conn, &h.env.ws.config.github).unwrap();
+                assert_eq!(s.poll_status, "ok", "HTTP {status} step {step}");
+                assert!(
+                    s.poll_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("1 thread could not be read")),
+                    "HTTP {status} must keep warning active at step {step}, got {:?}",
+                    s.poll_error
+                );
+                t += ChronoDuration::hours(2);
+            }
+            let attempts: i64 = h
+                .env
+                .conn
+                .query_row(
+                    "SELECT attempts FROM github_inbox_pending WHERE thread_id='keep'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                attempts >= 6,
+                "HTTP {status} must continue retrying past 3 attempts, got {attempts}"
+            );
+        }
+
+        // (c) Transition safety: 2 transient HTTP 500s followed by 1 HTTP 404 MUST NOT drop on
+        //     the first 404 (requires 3 consecutive 404/410 responses).
+        let mut ht = H::new();
+        let ep = "repos/spam/flaky/issues/8".to_string();
+        ht.f.push_scripted(
+            ep.clone(),
+            Ok(GhApiResponse {
+                status: 500,
+                body: "err".into(),
+                ..Default::default()
+            }),
+        );
+        ht.f.push_scripted(
+            ep.clone(),
+            Ok(GhApiResponse {
+                status: 500,
+                body: "err".into(),
+                ..Default::default()
+            }),
+        );
+        ht.f.set_route(
+            ep,
+            GhApiResponse {
+                status: 404,
+                body: r#"{"message":"Not Found"}"#.into(),
+                ..Default::default()
+            },
+        );
+        ht.tick(
+            "2026-12-31T00:02:00Z",
+            Some(json!([notif_json(
+                "flaky",
+                "spam/flaky",
+                "Issue",
+                8,
+                "Flaky",
+                "2026-12-31T00:01:00Z",
+                true
+            )])),
+        );
+        ht.tick("2026-12-31T00:03:00Z", None); // 2nd 500
+        ht.tick("2026-12-31T00:05:00Z", None); // 1st 404 -> resets consecutive 404 count to 1
+        let after_first_404: i64 = ht
+            .env
+            .conn
+            .query_row(
+                "SELECT attempts FROM github_inbox_pending WHERE thread_id='flaky'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(after_first_404, 1);
+        ht.tick("2026-12-31T00:06:00Z", None); // 2nd 404
+        let after_second_404: i64 = ht
+            .env
+            .conn
+            .query_row(
+                "SELECT attempts FROM github_inbox_pending WHERE thread_id='flaky'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(after_second_404, 2);
+        ht.tick("2026-12-31T00:08:00Z", None); // 3rd consecutive 404 -> dropped!
+        let remaining: i64 = ht
+            .env
+            .conn
+            .query_row("SELECT COUNT(*) FROM github_inbox_pending", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 0);
+
+        // (d) Defense-in-depth: pre-existing exhausted 404 pending row (e.g. legacy DB before
+        //     upgrade, still in future backoff) is immediately excluded from ok-status warnings.
+        let mut h_legacy = H::new();
+        h_legacy
+            .env
+            .conn
+            .execute(
+                "INSERT INTO github_inbox_pending (
+                    thread_id, repo, subject_type, number, subject_title,
+                    notif_updated_at, attempts, retry_at, last_error, created_at
+                 ) VALUES (
+                    'legacy404', 'spam/gone', 'PullRequest', 9, 'Gone',
+                    '2026-12-31T00:01:00Z', 42, '2026-12-31T01:00:00Z',
+                    'GitHub GET repos/spam/gone/issues/9 returned HTTP 404',
+                    '2026-12-31T00:01:00Z'
+                 )",
+                [],
+            )
+            .unwrap();
+        h_legacy.tick("2026-12-31T00:05:00Z", None);
+        let s_legacy = snapshot_summary(&h_legacy.env.conn, &h_legacy.env.ws.config.github).unwrap();
+        assert_eq!(s_legacy.poll_status, "ok");
+        assert!(
+            s_legacy.poll_error.is_none(),
+            "exhausted legacy 404 pending row must not produce ok-status warning, got {:?}",
+            s_legacy.poll_error
+        );
+    }
+
+    #[test]
+    fn r5886_nit1_forged_head_moved_bullet_obfuscations_stripped() {
+        let forged_variants = [
+            "Head moved to dddddddddddd since summary",
+            "HEAD MOVED TO dddd",
+            "  head moved to dddd",
+            "Head  moved to dddddddddddd since summary",
+            "**Head moved to dddddddddddd since summary**",
+            "- Head moved to dddddddddddd since summary",
+            "* Head moved to dddddddddddd since summary",
+            "`Head moved to dddd`",
+            "> **Head moved to 1234567890ab since summary**",
+            "Head\u{00A0}moved to dddddddddddd since summary",
+            "He\u{0430}d moved to dddddddddddd since summary", // Cyrillic 'а'
+            "\u{200B}Head moved to dddddddddddd since summary", // ZWSP
+            "\u{FEFF}He\u{200D}ad moved to dddddddddddd since summary", // BOM + ZWJ
+            "\u{FF28}ead moved to dddddddddddd since summary", // Fullwidth 'H'
+            "Head\nmoved to dddddddddddd since summary",
+            "Head moved\tto dddddddddddd since summary",
+        ];
+
+        for variant in forged_variants {
+            assert!(
+                is_head_moved_bullet(variant),
+                "is_head_moved_bullet MUST catch forged variant {variant:?}"
+            );
+            let mut h = H::new();
+            h.s.next_outputs.push_back(Ok(SummaryOutput {
+                headline: "Summary".to_string(),
+                bullets: vec![variant.to_string(), "Genuine bullet".to_string()],
+                kind: None,
+                suggested_action: "fyi".to_string(),
+                model: Some("deepseek/deepseek-v4.1-flash-1214".to_string()),
+            }));
+            h.commit(OWN, SHA_A, EVE, "2026-12-30T23:00:00Z");
+            h.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_A, json!([]), json!([]), json!([]), "v1");
+            h.tick("2026-12-31T00:02:00Z", Some(no("2026-12-31T00:01:00Z")));
+            let c = h.card("t").unwrap();
+            assert_eq!(
+                c.summary.bullets,
+                vec!["Genuine bullet"],
+                "end-to-end summary storage MUST strip forged variant {variant:?}, got {:?}",
+                c.summary.bullets
+            );
+        }
+
+        // Legitimate bullets MUST NOT be falsely stripped.
+        for legit in [
+            "Legitimate bullet survives",
+            "Fixed head pointer alignment in parser",
+            "PR head moved to a different base branch",
+            "Header moved to top of file",
+        ] {
+            assert!(
+                !is_head_moved_bullet(legit),
+                "legitimate bullet MUST NOT be flagged: {legit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn r5886_nit2_explicit_dismiss_meta_cleaned_up_on_prune() {
+        let mut h = H::new();
+        let eve_c = cm(1, EVE, "2026-12-31T00:01:00Z");
+        setup_pr_routes(
+            &mut h.f,
+            EXT,
+            41,
+            TJ.0,
+            TJ.1,
+            "2026-12-30T00:00:00Z",
+            "",
+            SHA_A,
+            json!([eve_c]),
+            json!([]),
+            json!([]),
+            "v1",
+        );
+        setup_pr_routes(
+            &mut h.f,
+            EXT,
+            42,
+            TJ.0,
+            TJ.1,
+            "2026-12-30T00:00:00Z",
+            "",
+            SHA_A,
+            json!([eve_c]),
+            json!([]),
+            json!([]),
+            "v1",
+        );
+        h.tick(
+            "2026-12-31T00:02:00Z",
+            Some(json!([
+                notif_json("t_old", EXT, "PullRequest", 41, "Old PR", "2026-12-31T00:01:00Z", true),
+                notif_json("t_keep", EXT, "PullRequest", 42, "Recent PR", "2026-12-31T00:01:00Z", true),
+            ])),
+        );
+
+        // Hand off then explicitly dismiss both cards so both create `gh_inbox_explicit_dismiss:*`.
+        let ws = h.env.ws.clone();
+        for (tid, req_id, at) in [
+            ("t_old", "fix-old", "2026-12-31T00:02:10Z"),
+            ("t_keep", "fix-keep", "2026-12-31T00:02:15Z"),
+        ] {
+            let rev = h.card(tid).unwrap().latest_ext_revision;
+            apply_action(
+                &ws,
+                &mut h.env.conn,
+                ActionRequest {
+                    thread_id: tid.into(),
+                    ext_revision: rev.clone(),
+                    action: "fix".into(),
+                    expected_head_sha: None,
+                    note: None,
+                    request_id: req_id.into(),
+                },
+                String::new(),
+                ts(at),
+            )
+            .unwrap();
+            dismiss(
+                &mut h.env.conn,
+                DismissRequest {
+                    thread_id: Some(tid.into()),
+                    ext_revision: Some(rev),
+                    all: false,
+                    through_seq: None,
+                },
+                String::new(),
+                ts("2026-12-31T00:02:20Z"),
+            )
+            .unwrap();
+        }
+        assert!(load_explicit_dismiss_rev(&h.env.conn, "t_old").is_some());
+        assert!(load_explicit_dismiss_rev(&h.env.conn, "t_keep").is_some());
+
+        // Within retention (30 days): pruning keeps both cards AND both meta entries.
+        db::delete_meta(&h.env.conn, "gh_inbox_last_pruned_at").unwrap();
+        maybe_prune_old_records(&h.env.conn, ts("2027-01-30T00:00:00Z")).unwrap();
+        assert!(load_explicit_dismiss_rev(&h.env.conn, "t_old").is_some());
+        assert!(load_explicit_dismiss_rev(&h.env.conn, "t_keep").is_some());
+
+        // Refresh `t_keep.updated_at` so only `t_old` ages past RETENTION_DAYS (90d).
+        h.env
+            .conn
+            .execute(
+                "UPDATE github_inbox SET updated_at = '2027-04-20T00:00:00Z' WHERE thread_id = 't_keep'",
+                [],
+            )
+            .unwrap();
+        db::delete_meta(&h.env.conn, "gh_inbox_last_pruned_at").unwrap();
+        maybe_prune_old_records(&h.env.conn, ts("2027-05-01T00:00:00Z")).unwrap();
+
+        assert!(h.card("t_old").is_none(), "t_old must be pruned after >90d");
+        assert!(h.card("t_keep").is_some(), "t_keep must remain within 90d");
+        assert!(
+            load_explicit_dismiss_rev(&h.env.conn, "t_old").is_none(),
+            "maybe_prune_old_records MUST clean up orphan gh_inbox_explicit_dismiss:t_old"
+        );
+        assert!(
+            load_explicit_dismiss_rev(&h.env.conn, "t_keep").is_some(),
+            "non-pruned card t_keep MUST retain its gh_inbox_explicit_dismiss entry"
+        );
     }
 }
