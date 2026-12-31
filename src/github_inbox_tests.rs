@@ -4878,7 +4878,8 @@ mod review_5854_probes {
             .unwrap();
         assert_eq!(mail_cnt2, 1, "action crash replay must send exactly 1 mail");
 
-        // 3. HTTP 403 on first pending thread aborts remaining pending queue immediately (I10).
+        // 3. HTTP 403 on pending threads backs off per-thread and trips the tick brake after 3 in a row (I10 + #5868 I1),
+        //    while HTTP 401 aborts immediately on the first thread!
         let mut h2 = H::new();
         let mut arr = vec![];
         for i in 1..=5i64 {
@@ -4902,11 +4903,45 @@ mod review_5854_probes {
         }
         let before = h2.f.calls.len();
         h2.tick("2026-12-31T00:02:00Z", Some(json!(arr)));
-        // 1 GET for /notifications + 1 GET for issues/1 (403) -> MUST abort before issues/2..5!
+        // 1 GET for /notifications + 3 consecutive 403s (issues/1..3) -> MUST abort before issues/4..5!
         assert_eq!(
             h2.f.calls.len() - before,
+            4,
+            "3 consecutive 403s on pending hydration must abort the rest of the tick"
+        );
+        assert_eq!(
+            db::get_meta(&h2.env.conn, "gh_inbox_poll_status").as_deref(),
+            Some("error")
+        );
+
+        let mut h3 = H::new();
+        for i in 1..=3i64 {
+            h3.f.set_route(
+                format!("repos/{EXT}/issues/{i}"),
+                GhApiResponse {
+                    status: 401,
+                    headers: BTreeMap::new(),
+                    body: "{\"message\":\"Bad credentials\"}".into(),
+                },
+            );
+        }
+        let before3 = h3.f.calls.len();
+        h3.tick(
+            "2026-12-31T00:02:00Z",
+            Some(json!([
+                notif_json("u1", EXT, "Issue", 1, "Issue 1", "2026-12-31T00:01:00Z", true),
+                notif_json("u2", EXT, "Issue", 2, "Issue 2", "2026-12-31T00:01:01Z", true),
+                notif_json("u3", EXT, "Issue", 3, "Issue 3", "2026-12-31T00:01:02Z", true),
+            ])),
+        );
+        assert_eq!(
+            h3.f.calls.len() - before3,
             2,
-            "first 403 on pending hydration must abort the rest of the tick"
+            "first 401 on pending hydration must abort immediately"
+        );
+        assert_eq!(
+            db::get_meta(&h3.env.conn, "gh_inbox_poll_status").as_deref(),
+            Some("missing_scope")
         );
     }
 
@@ -5163,5 +5198,541 @@ mod review_5854_probes {
         );
         let seq_3 = snapshot_summary(&h.env.conn, &h.env.ws.config.github).unwrap().seq;
         assert!(seq_3 > seq_2, "seq must strictly increase across restart + wipe ({seq_3} > {seq_2})");
+    }
+
+    // -----------------------------------------------------------------------
+    // Review #5868 regression probes (B1, I1-I4, Nit 1)
+    // -----------------------------------------------------------------------
+
+    fn act_t(h: &mut H, action: &str, req_id: &str, at: &str) -> InboxCard {
+        let c = h.card("t").unwrap();
+        let ws = h.env.ws.clone();
+        apply_action(
+            &ws,
+            &mut h.env.conn,
+            ActionRequest {
+                thread_id: "t".into(),
+                ext_revision: c.latest_ext_revision,
+                action: action.into(),
+                expected_head_sha: c.pr_head_sha,
+                note: None,
+                request_id: req_id.into(),
+            },
+            String::new(),
+            ts(at),
+        )
+        .unwrap()
+        .item
+    }
+
+    fn dismiss_t(h: &mut H, at: &str) {
+        let rev = h.card("t").unwrap().latest_ext_revision;
+        dismiss(
+            &mut h.env.conn,
+            DismissRequest {
+                thread_id: Some("t".into()),
+                ext_revision: Some(rev),
+                all: false,
+                through_seq: None,
+            },
+            String::new(),
+            ts(at),
+        )
+        .unwrap();
+    }
+
+    fn auto_mail_bodies(h: &H) -> Vec<(String, String)> {
+        let mut stmt = h
+            .env
+            .conn
+            .prepare(
+                "SELECT COALESCE(client_id, ''), body
+                 FROM messages
+                 WHERE client_id LIKE 'gh-inbox-rule-%'
+                 ORDER BY id ASC",
+            )
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn r5868_b1_s01_dismissed_then_stranger_comments_sends_zero_auto_mail() {
+        let mut h = H::new();
+        let a = cm(1, MM, "2026-12-31T00:01:00Z");
+        h.pr(EXT, TJ, "2026-12-30T00:00:00Z", SHA_A, json!([a]), json!([]), json!([]), "v1");
+        h.tick("2026-12-31T00:02:00Z", Some(n("2026-12-31T00:01:00Z")));
+        dismiss_t(&mut h, "2026-12-31T00:03:00Z");
+        h.rule(EXT, "Morrowmake", 300, "outbound_pr");
+        h.pr(
+            EXT,
+            TJ,
+            "2026-12-30T00:00:00Z",
+            SHA_A,
+            json!([a, cm(2, EVE, "2026-12-31T00:05:00Z")]),
+            json!([]),
+            json!([]),
+            "v2",
+        );
+        h.tick("2026-12-31T00:06:00Z", Some(n("2026-12-31T00:05:00Z")));
+        assert_eq!(h.mails(), 0, "stranger comment after dismiss must send 0 auto-handle mails");
+        let c = h.card("t").unwrap();
+        assert_eq!(c.status, "new");
+        assert_eq!(c.latest_ext_author, "eve");
+        assert_eq!(c.auto_dispatch_due_at, None);
+    }
+
+    #[test]
+    fn r5868_b1_s02_rejected_in_cooldown_then_stranger_comments_sends_zero_auto_mail() {
+        let mut h = H::new();
+        h.rule(EXT, "Morrowmake", 300, "outbound_pr");
+        let a = cm(1, MM, "2026-12-31T00:01:00Z");
+        let b = cm(2, MM, "2026-12-31T00:03:00Z");
+        h.pr(EXT, TJ, "2026-12-30T00:00:00Z", SHA_A, json!([a]), json!([]), json!([]), "v1");
+        h.tick("2026-12-31T00:02:00Z", Some(n("2026-12-31T00:01:00Z")));
+        assert_eq!(h.mails(), 1);
+        h.pr(EXT, TJ, "2026-12-30T00:00:00Z", SHA_A, json!([a, b]), json!([]), json!([]), "v2");
+        h.tick("2026-12-31T00:04:00Z", Some(n("2026-12-31T00:03:00Z")));
+        let before = h.mails();
+        let c = act_t(&mut h, "reject", "R-b1", "2026-12-31T00:05:00Z");
+        assert_eq!(c.action_state.as_deref(), Some("dispatched:reject"));
+        h.pr(
+            EXT,
+            TJ,
+            "2026-12-30T00:00:00Z",
+            SHA_A,
+            json!([a, b, cm(3, EVE, "2026-12-31T00:06:00Z")]),
+            json!([]),
+            json!([]),
+            "v3",
+        );
+        h.tick("2026-12-31T00:07:00Z", Some(n("2026-12-31T00:06:00Z")));
+        for m in 8..30 {
+            h.tick(&format!("2026-12-31T00:{m:02}:00Z"), None);
+        }
+        assert_eq!(
+            h.mails(),
+            before,
+            "stranger comment after Reject in cooldown must not send a contradicting auto-handle mail"
+        );
+    }
+
+    #[test]
+    fn r5868_b1_s03_preseed_rule_author_plus_stranger_sends_zero_auto_mail() {
+        let mut h = H::new();
+        h.rule(EXT, "Morrowmake", 300, "outbound_pr");
+        let mut old = cm(1, MM, "2026-06-01T00:00:00Z");
+        old["body"] = json!("OLD_JUNE_COMMENT");
+        let mut e = cm(2, EVE, "2026-12-31T00:01:00Z");
+        e["body"] = json!("EVE_TRIGGER");
+        h.pr(
+            EXT,
+            TJ,
+            "2026-05-30T00:00:00Z",
+            SHA_A,
+            json!([old, e]),
+            json!([]),
+            json!([]),
+            "v1",
+        );
+        h.tick("2026-12-31T00:02:00Z", Some(n("2026-12-31T00:01:00Z")));
+        assert_eq!(h.mails(), 0, "pre-seed rule author event must not trigger auto-handle mail");
+        assert_eq!(h.card("t").unwrap().latest_ext_author, "eve");
+        assert!(h.s.prompts_seen[0].contains("EVE_TRIGGER"));
+        assert!(!h.s.prompts_seen[0].contains("OLD_JUNE_COMMENT"));
+    }
+
+    #[test]
+    fn r5868_b1_part2_cooldown_mail_uses_matched_event_url_and_revision_across_restart() {
+        let mut h = H::new();
+        h.rule(EXT, "Morrowmake", 300, "outbound_pr");
+        let a = cm(1, MM, "2026-12-31T00:01:00Z");
+        let b = cm(2, MM, "2026-12-31T00:03:00Z");
+        let c = cm(3, EVE, "2026-12-31T00:05:00Z");
+        let expected_rev_b = sha256_hex("issue_comment|2|2026-12-31T00:03:00Z|300");
+        let stranger_rev_c = sha256_hex("issue_comment|3|2026-12-31T00:05:00Z|666");
+
+        h.pr(EXT, TJ, "2026-12-30T00:00:00Z", SHA_A, json!([a]), json!([]), json!([]), "v1");
+        h.tick("2026-12-31T00:02:00Z", Some(n("2026-12-31T00:01:00Z")));
+        assert_eq!(h.mails(), 1);
+
+        h.pr(EXT, TJ, "2026-12-30T00:00:00Z", SHA_A, json!([a, b]), json!([]), json!([]), "v2");
+        h.tick("2026-12-31T00:04:00Z", Some(n("2026-12-31T00:03:00Z")));
+        assert!(h.card("t").unwrap().auto_dispatch_due_at.is_some());
+
+        // Stranger comments while MM's comment #2 is waiting in cooldown.
+        h.pr(EXT, TJ, "2026-12-30T00:00:00Z", SHA_A, json!([a, b, c]), json!([]), json!([]), "v3");
+        h.tick("2026-12-31T00:06:00Z", Some(n("2026-12-31T00:05:00Z")));
+        assert!(h.card("t").unwrap().auto_dispatch_due_at.is_some());
+
+        // Simulate full server restart before cooldown expires: target must survive in SQLite!
+        h.env.reopen_conn();
+        h.st = InboxRuntimeState::new();
+
+        for m in 7..25 {
+            h.tick(&format!("2026-12-31T00:{m:02}:00Z"), None);
+        }
+        assert_eq!(h.mails(), 2, "I4 cooldown mail for MM comment #2 must still fire");
+        let mails = auto_mail_bodies(&h);
+        assert_eq!(mails.len(), 2);
+        let (ref cid2, ref body2) = mails[1];
+        assert!(
+            cid2.ends_with(&expected_rev_b),
+            "mail client_id must bind to matched event revision {expected_rev_b}, got {cid2}"
+        );
+        assert!(
+            body2.contains("URL: https://github.com/Morrowmake/fitq/pull/42#issuecomment-2\n"),
+            "auto-handle mail must link to matched event #issuecomment-2, got:\n{body2}"
+        );
+        assert!(
+            body2.contains(&format!("Revision: {expected_rev_b}\n")),
+            "auto-handle mail must carry matched event revision, got:\n{body2}"
+        );
+        assert!(
+            !body2.contains("#issuecomment-3") && !body2.contains(&stranger_rev_c),
+            "auto-handle mail must NEVER link to or carry stranger comment #3, got:\n{body2}"
+        );
+
+        // After dispatch, a bot bump or another stranger comment must NOT re-dispatch MM #2!
+        h.pr(
+            EXT,
+            TJ,
+            "2026-12-30T00:00:00Z",
+            SHA_A,
+            json!([a, b, c, cm(4, (9, "ci[bot]"), "2026-12-31T00:26:00Z"), cm(5, (777, "bob"), "2026-12-31T00:27:00Z")]),
+            json!([]),
+            json!([]),
+            "v4",
+        );
+        h.tick("2026-12-31T00:28:00Z", Some(n("2026-12-31T00:27:00Z")));
+        assert_eq!(h.mails(), 2, "dispatched matched event must not re-fire on later activity");
+        let leftover_targets: i64 = h
+            .env
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM schema_meta WHERE substr(key, 1, ?1) = ?2",
+                params![AUTO_TARGET_META_PREFIX.len() as i64, AUTO_TARGET_META_PREFIX],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leftover_targets, 0, "auto-target meta must be cleaned up after dispatch");
+    }
+
+    #[test]
+    fn r5868_i1_s04_single_403_or_5xx_thread_does_not_starve_rechecks_or_auto_mails() {
+        // Case 1: Single SAML-403 thread among 3 cards across 48 ticks (exact S04 probe).
+        let mut h = H::new();
+        let mut arr = vec![];
+        for i in 1..=3i64 {
+            setup_pr_routes(
+                &mut h.f, EXT, i, 100, "tpurtell", "2026-12-30T00:00:00Z", "", SHA_A,
+                json!([cm(i, EVE, "2026-12-31T00:01:00Z")]), json!([]), json!([]), "v1",
+            );
+            arr.push(notif_json(&format!("x{i:02}"), EXT, "PullRequest", i, "PR", "2026-12-31T00:01:00Z", true));
+        }
+        h.tick("2026-12-31T00:02:00Z", Some(json!(arr)));
+        let bad: Vec<String> = h
+            .f
+            .routes
+            .keys()
+            .filter(|k| k.contains("/1/") || k.ends_with("/1"))
+            .cloned()
+            .collect();
+        for k in bad {
+            h.f.set_route(
+                k,
+                GhApiResponse {
+                    status: 403,
+                    body: "{\"message\":\"Resource protected by organization SAML enforcement.\"}".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        h.rule(EXT, "eve", 666, "outbound_pr");
+        h.env
+            .conn
+            .execute(
+                "UPDATE github_inbox SET auto_dispatch_due_at='2026-12-31T00:03:00Z', matched_rule_id=1 WHERE thread_id='x03'",
+                [],
+            )
+            .unwrap();
+        for m in 10..58 {
+            h.tick(&format!("2026-12-31T00:{m:02}:00Z"), None);
+        }
+        assert_eq!(h.mails(), 1, "due mail for x03 must send despite SAML 403 on x01");
+        assert_eq!(
+            db::get_meta(&h.env.conn, "gh_inbox_poll_status").as_deref(),
+            Some("ok"),
+            "single-thread 403 must not mark global poll_status as error"
+        );
+        let x02_last: String = h
+            .env
+            .conn
+            .query_row("SELECT last_rechecked_at FROM github_inbox WHERE thread_id='x02'", [], |r| r.get(0))
+            .unwrap();
+        assert!(x02_last.as_str() > "2026-12-31T00:50", "x02 must continue rechecking, got {x02_last}");
+
+        // Case 2: Single 502 thread does not starve healthy threads or auto-handle mails.
+        let mut h2 = H::new();
+        let mut arr2 = vec![];
+        for i in 1..=3i64 {
+            setup_pr_routes(
+                &mut h2.f, EXT, i, 100, "tpurtell", "2026-12-30T00:00:00Z", "", SHA_A,
+                json!([cm(i, EVE, "2026-12-31T00:01:00Z")]), json!([]), json!([]), "v1",
+            );
+            arr2.push(notif_json(&format!("y{i:02}"), EXT, "PullRequest", i, "PR", "2026-12-31T00:01:00Z", true));
+        }
+        h2.tick("2026-12-31T00:02:00Z", Some(json!(arr2)));
+        let bad2: Vec<String> = h2
+            .f
+            .routes
+            .keys()
+            .filter(|k| k.contains("/1/") || k.ends_with("/1"))
+            .cloned()
+            .collect();
+        for k in bad2 {
+            h2.f.set_route(k, GhApiResponse { status: 502, body: "Bad Gateway".into(), ..Default::default() });
+        }
+        h2.rule(EXT, "eve", 666, "outbound_pr");
+        h2.env
+            .conn
+            .execute(
+                "UPDATE github_inbox SET auto_dispatch_due_at='2026-12-31T00:03:00Z', matched_rule_id=1 WHERE thread_id='y03'",
+                [],
+            )
+            .unwrap();
+        h2.tick("2026-12-31T00:10:00Z", None);
+        assert_eq!(h2.mails(), 1, "single-thread 502 must not block due auto-handle mail on y03");
+        assert_eq!(db::get_meta(&h2.env.conn, "gh_inbox_poll_status").as_deref(), Some("ok"));
+
+        // Case 3: Three consecutive 500s during recheck trip the tick outage brake before card #4,
+        //         AND still stamp those 3 cards so they don't jam future ticks!
+        let mut h3 = H::new();
+        let mut arr3 = vec![];
+        for i in 1..=4i64 {
+            setup_pr_routes(
+                &mut h3.f, EXT, i, 100, "tpurtell", "2026-12-30T00:00:00Z", "", SHA_A,
+                json!([cm(i, EVE, "2026-12-31T00:01:00Z")]), json!([]), json!([]), "v1",
+            );
+            arr3.push(notif_json(&format!("z{i:02}"), EXT, "PullRequest", i, "PR", "2026-12-31T00:01:00Z", true));
+        }
+        h3.tick("2026-12-31T00:02:00Z", Some(json!(arr3)));
+        for i in 1..=3i64 {
+            h3.f.set_route(
+                format!("repos/{EXT}/issues/{i}"),
+                GhApiResponse { status: 500, body: "Internal Server Error".into(), ..Default::default() },
+            );
+        }
+        h3.tick("2026-12-31T00:10:00Z", None);
+        assert_eq!(
+            db::get_meta(&h3.env.conn, "gh_inbox_poll_status").as_deref(),
+            Some("error"),
+            "3 consecutive 500s during recheck must trip the outage brake"
+        );
+        let z04_before: String = h3
+            .env
+            .conn
+            .query_row("SELECT last_rechecked_at FROM github_inbox WHERE thread_id='z04'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(z04_before, "2026-12-31T00:02:00Z", "tick brake must stop before z04");
+        // Next tick (1 min later): z01..z03 were stamped at 00:10 so z04 IS picked first and rechecked!
+        h3.tick("2026-12-31T00:11:00Z", None);
+        let z04_after: String = h3
+            .env
+            .conn
+            .query_row("SELECT last_rechecked_at FROM github_inbox WHERE thread_id='z04'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(z04_after, "2026-12-31T00:11:00Z", "z04 must be rechecked once z01..z03 are backed off");
+    }
+
+    #[test]
+    fn r5868_i2_s08_owner_push_updates_pr_head_sha_on_recheck_so_land_succeeds() {
+        let mut h = H::new();
+        h.commit(OWN, SHA_A, EVE, "2026-12-30T23:00:00Z");
+        h.commit(OWN, SHA_C, TJ, "2026-12-31T00:03:00Z");
+        h.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_A, json!([]), json!([]), json!([]), "v1");
+        h.tick("2026-12-31T00:02:00Z", Some(no("2026-12-31T00:01:00Z")));
+        let pushes_before = h.p.events.len();
+
+        // Owner/agent pushes fix-up SHA_C (issue ETag moves v1 -> v2, no notification for own push).
+        h.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_C, json!([]), json!([]), json!([]), "v2");
+        for m in 6..15 {
+            h.tick(&format!("2026-12-31T00:{m:02}:00Z"), None);
+        }
+        let c = h.card("t").unwrap();
+        assert_eq!(c.pr_head_sha.as_deref(), Some(SHA_C), "recheck must update pr_head_sha when issue ETag changes");
+        assert_eq!(h.p.events.len(), pushes_before, "owner push must not trigger an external push");
+        assert!(
+            c.summary.bullets.iter().any(|b| b.contains("Head moved to cccccccccccc since summary")),
+            "owner push must surface Head moved bullet, got {:?}",
+            c.summary.bullets
+        );
+
+        // Land with the updated SHA_C now succeeds!
+        let ws = h.env.ws.clone();
+        let landed = apply_action(
+            &ws,
+            &mut h.env.conn,
+            ActionRequest {
+                thread_id: "t".into(),
+                ext_revision: c.latest_ext_revision,
+                action: "land".into(),
+                expected_head_sha: Some(SHA_C.into()),
+                note: None,
+                request_id: "land-after-owner-push".into(),
+            },
+            String::new(),
+            ts("2026-12-31T00:16:00Z"),
+        )
+        .unwrap();
+        assert_eq!(landed.item.action_state.as_deref(), Some("dispatched:land"));
+    }
+
+    #[test]
+    fn r5868_i3_s07_inline_review_drafted_before_owner_comment_uses_review_submitted_at() {
+        let mut h = H::new();
+        let a = cm(1, MM, "2026-12-31T00:01:00Z");
+        h.pr(EXT, TJ, "2026-12-30T00:00:00Z", SHA_A, json!([a]), json!([]), json!([]), "v1");
+        h.tick("2026-12-31T00:02:00Z", Some(n("2026-12-31T00:01:00Z")));
+        assert_eq!(h.p.events.len(), 1);
+
+        // Reviewer drafts inline comment at 00:05, TJ comments at 00:10, reviewer submits empty COMMENTED review at 00:20.
+        // Also include an unsubmitted PENDING review + draft inline comment at 00:25 that MUST stay ignored.
+        let mut inl = cm(50, MM, "2026-12-31T00:05:00Z");
+        inl["pull_request_review_id"] = json!(77);
+        let mut draft_inl = cm(51, MM, "2026-12-31T00:25:00Z");
+        draft_inl["pull_request_review_id"] = json!(78);
+        let rv = json!([
+            {"id": 77, "state": "COMMENTED", "body": "", "submitted_at": "2026-12-31T00:20:00Z", "user": {"id": 300, "login": "Morrowmake", "type": "User"}},
+            {"id": 78, "state": "PENDING", "body": "", "submitted_at": null, "user": {"id": 300, "login": "Morrowmake", "type": "User"}}
+        ]);
+        h.pr(
+            EXT,
+            TJ,
+            "2026-12-30T00:00:00Z",
+            SHA_A,
+            json!([a, cm(2, TJ, "2026-12-31T00:10:00Z")]),
+            json!([inl, draft_inl]),
+            rv,
+            "v2",
+        );
+        h.tick("2026-12-31T00:21:00Z", Some(n("2026-12-31T00:20:00Z")));
+        let c = h.card("t").unwrap();
+        assert_eq!(c.status, "new", "submitted inline comment must not be cleared by earlier TJ comment");
+        assert_eq!(c.latest_ext_ts, "2026-12-31T00:20:00Z");
+        assert!(c.html_url.ends_with("#discussion_r50"), "expected #discussion_r50, got {}", c.html_url);
+        assert_eq!(h.p.events.len(), 2, "submitted inline review comment must send push");
+
+        // Editing the submitted inline comment later (updated_at changes) must NOT alter revision or re-push.
+        let mut inl_edited = cm(50, MM, "2026-12-31T00:05:00Z");
+        inl_edited["pull_request_review_id"] = json!(77);
+        inl_edited["updated_at"] = json!("2026-12-31T00:25:00Z");
+        inl_edited["body"] = json!("edited inline body");
+        h.pr(
+            EXT,
+            TJ,
+            "2026-12-30T00:00:00Z",
+            SHA_A,
+            json!([a, cm(2, TJ, "2026-12-31T00:10:00Z")]),
+            json!([inl_edited]),
+            json!([{"id": 77, "state": "COMMENTED", "body": "", "submitted_at": "2026-12-31T00:20:00Z", "user": {"id": 300, "login": "Morrowmake", "type": "User"}}]),
+            "v3",
+        );
+        h.tick("2026-12-31T00:30:00Z", None);
+        assert_eq!(h.card("t").unwrap().latest_ext_revision, c.latest_ext_revision);
+        assert_eq!(h.p.events.len(), 2);
+    }
+
+    #[test]
+    fn r5868_i4_s09_pruned_card_advances_seed_cutoff_and_never_resurrects_on_bot_bump() {
+        let mut h = H::new();
+        h.rule(EXT, "Morrowmake", 300, "outbound_pr");
+        let a = cm(1, MM, "2026-12-31T00:01:00Z");
+        h.env.conn.execute("UPDATE github_inbox_rules SET enabled=0", []).unwrap();
+        h.pr(EXT, TJ, "2026-12-30T00:00:00Z", SHA_A, json!([a]), json!([]), json!([]), "v1");
+        h.tick("2026-12-31T00:02:00Z", Some(n("2026-12-31T00:01:00Z")));
+        dismiss_t(&mut h, "2026-12-31T00:03:00Z");
+        h.env.conn.execute("UPDATE github_inbox_rules SET enabled=1", []).unwrap();
+        let p0 = h.p.events.len();
+
+        // Server keeps polling for four months -> pruning deletes closed card and advances gh_inbox_seed_cutoff!
+        let mut d = ts("2026-12-31T01:00:00Z");
+        while d < ts("2027-05-01T00:00:00Z") {
+            h.tick(&fmt_ts(d), None);
+            d += ChronoDuration::hours(12);
+        }
+        assert!(h.card("t").is_none(), "dismissed card must be pruned after 90 days");
+        let cutoff = db::get_meta(&h.env.conn, "gh_inbox_seed_cutoff").unwrap();
+        assert!(cutoff.as_str() > "2027-01-25", "seed cutoff must advance on prune, got {cutoff}");
+
+        // Bot comment bumps the pruned thread -> must NOT create a card, push, or mail!
+        h.pr(
+            EXT,
+            TJ,
+            "2026-12-30T00:00:00Z",
+            SHA_A,
+            json!([a, cm(2, (9, "ci[bot]"), "2027-05-01T00:01:00Z")]),
+            json!([]),
+            json!([]),
+            "v2",
+        );
+        h.tick("2027-05-01T00:02:00Z", Some(n("2027-05-01T00:01:00Z")));
+        assert!(h.card("t").is_none(), "pruned thread must not resurrect on bot bump");
+        assert_eq!(h.p.events.len() - p0, 0);
+        assert_eq!(h.mails(), 0);
+
+        // Stranger comment on that pruned thread creates a card for the stranger, NOT a mail for MM's 4-month-old comment!
+        h.pr(
+            EXT,
+            TJ,
+            "2026-12-30T00:00:00Z",
+            SHA_A,
+            json!([a, cm(2, (9, "ci[bot]"), "2027-05-01T00:01:00Z"), cm(3, EVE, "2027-05-01T00:03:00Z")]),
+            json!([]),
+            json!([]),
+            "v3",
+        );
+        h.tick("2027-05-01T00:04:00Z", Some(n("2027-05-01T00:03:00Z")));
+        assert_eq!(h.card("t").unwrap().latest_ext_author, "eve");
+        assert_eq!(h.mails(), 0, "4-month-old rule author comment must not auto-dispatch on stranger comment");
+    }
+
+    #[test]
+    fn r5868_nit1_s10_rate_limit_reserve_mid_predispatch_refresh_aborts_without_mailing() {
+        let mut h = H::new();
+        h.rule(EXT, "Morrowmake", 300, "outbound_pr");
+        h.s.fail_mode = true;
+        let a = cm(1, MM, "2026-12-31T00:01:00Z");
+        h.pr(EXT, TJ, "2026-12-30T00:00:00Z", SHA_A, json!([a]), json!([]), json!([]), "v1");
+        h.tick("2026-12-31T00:02:00Z", Some(n("2026-12-31T00:01:00Z")));
+        h.s.fail_mode = false;
+        // TJ has answered; first refreshed endpoint returns 304 with 900 calls left (below 1000 reserve).
+        h.pr(
+            EXT,
+            TJ,
+            "2026-12-30T00:00:00Z",
+            SHA_A,
+            json!([a, cm(2, TJ, "2026-12-31T00:02:30Z")]),
+            json!([]),
+            json!([]),
+            "v2",
+        );
+        let first = format!("repos/{EXT}/issues/42");
+        let mut hd = BTreeMap::new();
+        hd.insert("x-ratelimit-remaining".to_string(), "900".to_string());
+        for _ in 0..2 {
+            h.f.push_scripted(
+                first.clone(),
+                Ok(GhApiResponse {
+                    status: 304,
+                    headers: hd.clone(),
+                    body: String::new(),
+                }),
+            );
+        }
+        h.tick("2026-12-31T00:03:10Z", None);
+        assert_eq!(h.mails(), 0, "aborted pre-dispatch refresh must never send a stale auto-handle mail");
     }
 }

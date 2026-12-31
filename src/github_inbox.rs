@@ -47,6 +47,8 @@ const PRUNE_INTERVAL_SECS: i64 = 6 * 3600;
 const RETENTION_DAYS: i64 = 90;
 const MAX_TAIL_BACKTRACK_PAGES: usize = 3;
 const MAX_NEXT_FOLLOW_PAGES: usize = 10;
+const MAX_CONSECUTIVE_THREAD_HTTP_FAILURES: u32 = 3;
+const AUTO_TARGET_META_PREFIX: &str = "gh_inbox_auto_target:";
 
 /// Schema v32 additive DDL for GitHub Inbox v2 (4 focused tables).
 pub const SCHEMA: &str = r#"
@@ -1421,6 +1423,7 @@ impl EffectiveIdentity {
 #[derive(Debug, Default)]
 struct TickControl {
     abort_github: bool,
+    consecutive_thread_http_failures: u32,
 }
 
 #[derive(Debug)]
@@ -1429,8 +1432,13 @@ enum GhOpError {
         message: String,
         pause_until: DateTime<Utc>,
     },
-    AuthOrScope {
-        status: u16,
+    Unauthorized {
+        message: String,
+    },
+    Forbidden {
+        message: String,
+    },
+    ServerError {
         message: String,
     },
     Outage {
@@ -1444,7 +1452,9 @@ impl std::fmt::Display for GhOpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::RateLimited { message, .. }
-            | Self::AuthOrScope { message, .. }
+            | Self::Unauthorized { message }
+            | Self::Forbidden { message }
+            | Self::ServerError { message }
             | Self::Outage { message, .. } => f.write_str(message),
             Self::Thread(e) => write!(f, "{e:#}"),
         }
@@ -1540,16 +1550,19 @@ fn classify_http_error(endpoint: &str, resp: &GhApiResponse, now: DateTime<Utc>)
             pause_until,
         };
     }
-    if matches!(resp.status, 401 | 403) {
-        return GhOpError::AuthOrScope {
-            status: resp.status,
-            message: format!("HTTP {} on {endpoint}", resp.status),
+    if resp.status == 401 {
+        return GhOpError::Unauthorized {
+            message: format!("HTTP 401 on {endpoint}"),
+        };
+    }
+    if resp.status == 403 {
+        return GhOpError::Forbidden {
+            message: format!("HTTP 403 on {endpoint}"),
         };
     }
     if resp.status >= 500 {
-        return GhOpError::Outage {
+        return GhOpError::ServerError {
             message: format!("GitHub server error HTTP {} on {endpoint}", resp.status),
-            offline: false,
         };
     }
     GhOpError::Thread(anyhow!(
@@ -1692,8 +1705,16 @@ fn ensure_owner_identity(
                         let _ = record_rate_limit_pause(conn, now, &message, pause_until, report);
                         ctrl.abort_github = true;
                     }
-                    GhOpError::AuthOrScope { status, .. } => {
-                        let _ = record_missing_scope(conn, config, now, status, "/user", report);
+                    GhOpError::Unauthorized { .. } => {
+                        let _ = record_missing_scope(conn, config, now, 401, "/user", report);
+                        ctrl.abort_github = true;
+                    }
+                    GhOpError::Forbidden { .. } => {
+                        let _ = record_missing_scope(conn, config, now, 403, "/user", report);
+                        ctrl.abort_github = true;
+                    }
+                    GhOpError::ServerError { message } => {
+                        let _ = record_outage(conn, now, &message, false, report);
                         ctrl.abort_github = true;
                     }
                     GhOpError::Outage { message, offline } => {
@@ -1803,7 +1824,9 @@ impl NormalizedEvent {
 }
 
 /// Periodically prune old closed `github_inbox` cards and old `github_agent_posts` (> 90 days)
-/// so long-running servers never grow unboundedly (#5854 Nit 9).
+/// so long-running servers never grow unboundedly (#5854 Nit 9), and advance `gh_inbox_seed_cutoff`
+/// monotonically to at least `now - 90 days` so pruned threads cannot resurrect on a later
+/// bot/merge bump (#5868 I4).
 fn maybe_prune_old_records(conn: &Connection, now: DateTime<Utc>) -> Result<()> {
     if let Some(last_dt) = db::get_meta(conn, "gh_inbox_last_pruned_at")
         .as_deref()
@@ -1813,7 +1836,8 @@ fn maybe_prune_old_records(conn: &Connection, now: DateTime<Utc>) -> Result<()> 
             return Ok(());
         }
     }
-    let cutoff = fmt_ts(now - ChronoDuration::days(RETENTION_DAYS));
+    let cutoff_dt = now - ChronoDuration::days(RETENTION_DAYS);
+    let cutoff = fmt_ts(cutoff_dt);
     let now_str = fmt_ts(now);
     let tx = begin_immediate(conn)?;
     tx.execute(
@@ -1827,6 +1851,15 @@ fn maybe_prune_old_records(conn: &Connection, now: DateTime<Utc>) -> Result<()> 
            AND updated_at < ?1",
         params![cutoff],
     )?;
+    if let Some(cur_seed_dt) = db::get_meta(&tx, "gh_inbox_seed_cutoff")
+        .as_deref()
+        .and_then(parse_ts)
+    {
+        if cutoff_dt > cur_seed_dt {
+            db::set_meta(&tx, "gh_inbox_seed_cutoff", &cutoff)?;
+        }
+    }
+    cleanup_orphan_auto_targets(&tx)?;
     db::set_meta(&tx, "gh_inbox_last_pruned_at", &now_str)?;
     tx.commit()?;
     Ok(())
@@ -2505,10 +2538,12 @@ fn drain_pending_step(
             &row,
             true,
             None,
+            true,
             ctrl,
             report,
         ) {
             Ok(outcome) => {
+                ctrl.consecutive_thread_http_failures = 0;
                 if outcome == HydrationOutcome::Done {
                     hydrated_this_tick.insert(row.thread_id.clone());
                     state.clear_recheck_error(&row.thread_id);
@@ -2536,21 +2571,30 @@ fn drain_pending_step(
                         ctrl.abort_github = true;
                         break;
                     }
-                    GhOpError::AuthOrScope { status, message } => {
-                        if status == 401 {
-                            let _ = record_missing_scope(
-                                conn,
-                                &ws.config.github,
-                                now,
-                                status,
-                                &row.repo,
-                                report,
-                            );
-                        } else {
-                            let _ = record_outage(conn, now, &message, false, report);
-                        }
+                    GhOpError::Unauthorized { .. } => {
+                        let _ = record_missing_scope(
+                            conn,
+                            &ws.config.github,
+                            now,
+                            401,
+                            &row.repo,
+                            report,
+                        );
                         ctrl.abort_github = true;
                         break;
+                    }
+                    GhOpError::Forbidden { message } | GhOpError::ServerError { message } => {
+                        // I1 (#5868): Treat single-thread 403/5xx as per-thread backoff; only stop
+                        // the tick after 3 consecutive thread HTTP failures.
+                        ctrl.consecutive_thread_http_failures =
+                            ctrl.consecutive_thread_http_failures.saturating_add(1);
+                        if ctrl.consecutive_thread_http_failures
+                            >= MAX_CONSECUTIVE_THREAD_HTTP_FAILURES
+                        {
+                            let _ = record_outage(conn, now, &message, false, report);
+                            ctrl.abort_github = true;
+                            break;
+                        }
                     }
                     GhOpError::Outage { message, offline } => {
                         let _ = record_outage(conn, now, &message, offline, report);
@@ -2939,12 +2983,56 @@ enum ExtAdvance {
     Regressed,
 }
 
-fn find_matching_rule_for_events(
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AutoDispatchTarget {
+    rule_id: i64,
+    card_revision: String,
+    event_revision: String,
+    event_url: String,
+}
+
+fn auto_target_meta_key(thread_id: &str) -> String {
+    format!("{AUTO_TARGET_META_PREFIX}{thread_id}")
+}
+
+fn save_auto_dispatch_target(
+    conn: &Connection,
+    thread_id: &str,
+    target: &AutoDispatchTarget,
+) -> Result<()> {
+    let payload = serde_json::to_string(target)?;
+    db::set_meta(conn, &auto_target_meta_key(thread_id), &payload)
+}
+
+fn load_auto_dispatch_target(conn: &Connection, thread_id: &str) -> Option<AutoDispatchTarget> {
+    db::get_meta(conn, &auto_target_meta_key(thread_id))
+        .and_then(|raw| serde_json::from_str::<AutoDispatchTarget>(&raw).ok())
+}
+
+fn delete_auto_dispatch_target(conn: &Connection, thread_id: &str) -> Result<()> {
+    db::delete_meta(conn, &auto_target_meta_key(thread_id))
+}
+
+fn cleanup_orphan_auto_targets(conn: &Connection) -> rusqlite::Result<()> {
+    let prefix_len = AUTO_TARGET_META_PREFIX.len() as i64;
+    let start_pos = prefix_len + 1;
+    conn.execute(
+        "DELETE FROM schema_meta
+         WHERE substr(key, 1, ?1) = ?2
+           AND substr(key, ?3) NOT IN (
+               SELECT thread_id FROM github_inbox WHERE auto_dispatch_due_at IS NOT NULL
+           )",
+        params![prefix_len, AUTO_TARGET_META_PREFIX, start_pos],
+    )?;
+    Ok(())
+}
+
+fn find_matching_rule_for_events<'a>(
     conn: &Connection,
     repo: &str,
     kind: &str,
-    events: &[&NormalizedEvent],
-) -> Result<Option<AutoHandleRule>> {
+    events: &[&'a NormalizedEvent],
+) -> Result<Option<(AutoHandleRule, &'a NormalizedEvent)>> {
     let mut stmt = conn.prepare(
         "SELECT id, repo, author_login, author_id, scope, enabled, guidance,
                 last_matched_at, created_at, updated_at, updated_by
@@ -2962,11 +3050,12 @@ fn find_matching_rule_for_events(
         return Ok(None);
     }
     // Check unanswered events newest-first so the most recent matching rule wins while an
-    // unrelated author's comment can NEVER drop an earlier rule-matching event (#5854 I4).
-    for ev in events.iter().rev() {
+    // unrelated author's comment can NEVER drop an earlier rule-matching event (#5854 I4),
+    // and return the exact matched event so auto-handle mails link to it (#5868 B1).
+    for &ev in events.iter().rev() {
         if let Some(aid) = ev.author_id.filter(|&id| id > 0) {
             if let Some(rule) = rules.iter().find(|r| r.author_id == aid) {
-                return Ok(Some(rule.clone()));
+                return Ok(Some((rule.clone(), ev)));
             }
         }
     }
@@ -2995,6 +3084,7 @@ fn hydrate_pending_row(
     pending: &PendingRow,
     from_pending: bool,
     prefetched: Option<&HashMap<String, GhApiResponse>>,
+    refresh_pr_object: bool,
     ctrl: &mut TickControl,
     report: &mut PollTickReport,
 ) -> std::result::Result<HydrationOutcome, GhOpError> {
@@ -3048,11 +3138,13 @@ fn hydrate_pending_row(
         .and_then(|v| v.as_str())
         .unwrap_or("open");
 
-    // Fetch pulls/{number} on notification-driven hydration, first hydration, or when closed
-    // (to check merged/merged_by/merged_at). NEVER store pulls/{number} in recheck_etags_json
-    // because PR objects embed repo-level pushed_at and churn ETags on every repo push (#5854 I10)!
+    // Fetch pulls/{number} on notification-driven hydration, first hydration, when the issue
+    // endpoint itself returned 200 during recheck (e.g. owner/agent push moving PR head, #5868 I2),
+    // or when closed (to check merged/merged_by/merged_at). NEVER store pulls/{number} in
+    // recheck_etags_json because PR objects embed repo-level pushed_at and churn ETags on every
+    // repo push (#5854 I10)!
     let need_pr_fetch = is_pr
-        && (prefetched.is_none()
+        && (refresh_pr_object
             || raw_state.eq_ignore_ascii_case("closed")
             || pre_existing.is_none()
             || pre_existing
@@ -3303,37 +3395,25 @@ fn hydrate_pending_row(
         }
     }
 
-    // 3. Inline PR review comments (created_at ONLY — never updated_at!).
-    for cm in &review_comments {
-        if let Some(ev) = parse_comment_event(repo, true, number, "review_comment", cm)
-            .map_err(GhOpError::Thread)?
-        {
-            base_events.push(ev);
-        }
-    }
-
-    // 4. Submitted PR reviews (submitted_at; ignore PENDING drafts & empty COMMENTED wrappers).
+    // 3. Submitted PR reviews (submitted_at; ignore PENDING drafts & empty COMMENTED wrappers).
+    // Collect submitted_at for all submitted reviews (including empty COMMENTED reviews) BEFORE
+    // parsing inline review comments so drafted inline comments inherit their review's
+    // submitted_at (#5868 I3), and collect PENDING review IDs so unsubmitted drafts stay hidden.
+    let mut review_submitted_at: HashMap<i64, (DateTime<Utc>, String)> = HashMap::new();
+    let mut pending_review_ids: HashSet<i64> = HashSet::new();
     for rv in &reviews {
+        let Some(id) = rv.get("id").and_then(|v| v.as_i64()).filter(|&n| n > 0) else {
+            continue;
+        };
         let state_str = rv
             .get("state")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim();
         if state_str.eq_ignore_ascii_case("PENDING") {
+            pending_review_ids.insert(id);
             continue;
         }
-        let body = rv
-            .get("body")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if state_str.eq_ignore_ascii_case("COMMENTED") && body.is_empty() {
-            continue;
-        }
-        let Some(id) = rv.get("id").and_then(|v| v.as_i64()).filter(|&n| n > 0) else {
-            continue;
-        };
         let Some(sub_str) = rv
             .get("submitted_at")
             .and_then(|v| v.as_str())
@@ -3344,6 +3424,17 @@ fn hydrate_pending_row(
         let Some(ts) = parse_ts(&sub_str) else {
             continue;
         };
+        review_submitted_at.insert(id, (ts, sub_str.clone()));
+
+        let body = rv
+            .get("body")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if state_str.eq_ignore_ascii_case("COMMENTED") && body.is_empty() {
+            continue;
+        }
         let uid = rv.pointer("/user/id").and_then(|v| v.as_i64());
         let login = rv
             .pointer("/user/login")
@@ -3376,6 +3467,28 @@ fn hydrate_pending_row(
             body: eff_body,
             html_url,
         });
+    }
+
+    // 4. Inline PR review comments (created_at ONLY, elevated to parent review's submitted_at
+    //    when drafted before submission — #5868 I3 — never updated_at!).
+    for cm in &review_comments {
+        if let Some(mut ev) = parse_comment_event(repo, true, number, "review_comment", cm)
+            .map_err(GhOpError::Thread)?
+        {
+            if let Some(rid) = ev.parent_review_id {
+                if pending_review_ids.contains(&rid) {
+                    continue;
+                }
+                if let Some((sub_dt, sub_str)) = review_submitted_at.get(&rid) {
+                    if *sub_dt > ev.ts {
+                        ev.ts = *sub_dt;
+                        ev.ts_str = sub_str.clone();
+                        ev.revision_ts_str = sub_str.clone();
+                    }
+                }
+            }
+            base_events.push(ev);
+        }
     }
 
     // Owner close/merge detection (independent of DB row state).
@@ -3596,6 +3709,7 @@ fn hydrate_pending_row(
                 }
                 report.changed = true;
             }
+            let _ = delete_auto_dispatch_target(&tx, &pending.thread_id);
             if from_pending && !agent_posts_grew {
                 delete_pending_row(&tx, pending).map_err(|e| GhOpError::Thread(e.into()))?;
             }
@@ -3773,7 +3887,11 @@ fn hydrate_pending_row(
 
         // Nit 4: if an inbound PR head SHA moved without generating a new external revision
         // while the card is still active, visibly note the new head SHA on the summary bullets.
-        if head_moved_without_ext_event && !revision_changed && status == "new" {
+        if head_moved_without_ext_event
+            && !revision_changed
+            && status == "new"
+            && summary_status != "pending"
+        {
             if let Some(ref sha) = pr_head_sha {
                 summary_bullets_json = annotate_head_moved_bullets(&summary_bullets_json, sha);
             }
@@ -3786,9 +3904,19 @@ fn hydrate_pending_row(
             .as_ref()
             .and_then(|e| e.auto_dispatched_at.clone());
 
-        // I4 + Nit 8: Recompute matched_rule_id freshly across ALL unanswered external events
-        // since max(T_owner, last auto-dispatched event) (excluding agent-answered events) so
-        // another person's comment NEVER drops a waiting auto-handle mail, and stale rule IDs never stick!
+        // I4 (#5854) + B1 (#5868) + Nit 8: Recompute matched_rule_id freshly across ONLY genuinely
+        // unanswered external events strictly after max(T_owner, owner_close, dismissed_ext_ts,
+        // gh_inbox_seed_cutoff, last auto-dispatched event) and not answered by an agent, so:
+        // - another person's comment NEVER drops a waiting cooldown mail, AND
+        // - a stranger's comment NEVER triggers an auto-handle mail for a dismissed, rejected,
+        //   handed-off, or pre-seed event by a rule author!
+        let seed_cutoff_dt = db::get_meta(&tx, "gh_inbox_seed_cutoff")
+            .as_deref()
+            .and_then(parse_ts);
+        let dismissed_dt = dismissed_ext_ts.as_deref().and_then(parse_ts);
+        let dismissed_ev_idx = dismissed_ext_revision
+            .as_deref()
+            .and_then(|rev| ext_events.iter().position(|ev| ev.revision_hash() == rev));
         let auto_dispatched_dt = auto_dispatched_at.as_deref().and_then(parse_ts);
         let dispatched_ev_idx = auto_dispatched_revision
             .as_deref()
@@ -3797,8 +3925,14 @@ fn hydrate_pending_row(
             .iter()
             .enumerate()
             .filter_map(|(idx, &ev)| {
-                let not_cleared_by_owner =
-                    latest_owner.is_none_or(|ow| !owner_event_clears_ext(ow, ev));
+                let not_cleared_by_owner = latest_owner
+                    .is_none_or(|ow| !owner_event_clears_ext(ow, ev))
+                    && owner_close.is_none_or(|(_, close_ts)| close_ts < ev.ts);
+                let after_seed = seed_cutoff_dt.is_none_or(|sc| ev.ts > sc);
+                let after_dismiss = match dismissed_ev_idx {
+                    Some(d_idx) => idx > d_idx && dismissed_dt.is_none_or(|dd| ev.ts >= dd),
+                    None => dismissed_dt.is_none_or(|dd| ev.ts > dd),
+                };
                 let after_last_auto = match dispatched_ev_idx {
                     Some(d_idx) => idx > d_idx,
                     None => auto_dispatched_dt.is_none_or(|ad| ev.ts > ad),
@@ -3806,7 +3940,12 @@ fn hydrate_pending_row(
                 let not_answered_by_agent = !agent_events
                     .iter()
                     .any(|(aev, _)| agent_event_answers_ext(aev, ev));
-                if not_cleared_by_owner && after_last_auto && not_answered_by_agent {
+                if not_cleared_by_owner
+                    && after_seed
+                    && after_dismiss
+                    && after_last_auto
+                    && not_answered_by_agent
+                {
                     Some(ev)
                 } else {
                     None
@@ -3814,7 +3953,7 @@ fn hydrate_pending_row(
             })
             .collect();
 
-        let matched_rule: Option<AutoHandleRule> = if status == "new"
+        let matched_rule_and_ev: Option<(AutoHandleRule, &NormalizedEvent)> = if status == "new"
             && is_new == 1
             && !seeded
             && auto_dispatched_revision.as_deref() != Some(eff_ext_revision.as_str())
@@ -3824,7 +3963,8 @@ fn hydrate_pending_row(
         } else {
             None
         };
-        let matched_rule_id = matched_rule.as_ref().map(|r| r.id);
+        let matched_rule: Option<&AutoHandleRule> = matched_rule_and_ev.as_ref().map(|(r, _)| r);
+        let matched_rule_id = matched_rule.map(|r| r.id);
 
         let existing_due = existing.as_ref().and_then(|e| e.auto_dispatch_due_at.clone());
         let auto_dispatch_due_at = if matched_rule.is_some() {
@@ -3981,6 +4121,19 @@ fn hydrate_pending_row(
         )
         .map_err(|e| GhOpError::Thread(e.into()))?;
 
+        if let Some((ref rule, matched_ev)) = matched_rule_and_ev {
+            let target = AutoDispatchTarget {
+                rule_id: rule.id,
+                card_revision: eff_ext_revision.clone(),
+                event_revision: matched_ev.revision_hash(),
+                event_url: matched_ev.html_url.clone(),
+            };
+            save_auto_dispatch_target(&tx, &pending.thread_id, &target)
+                .map_err(GhOpError::Thread)?;
+        } else {
+            delete_auto_dispatch_target(&tx, &pending.thread_id).map_err(GhOpError::Thread)?;
+        }
+
         if from_pending && !agent_posts_grew {
             delete_pending_row(&tx, pending).map_err(|e| GhOpError::Thread(e.into()))?;
         }
@@ -3997,13 +4150,14 @@ fn hydrate_pending_row(
                 || summary_revision.as_deref() != Some(eff_ext_revision.as_str()));
         if needs_summary {
             let since_cutoff = max_opt_ts(
-                latest_owner.map(|o| o.ts),
-                auto_dispatched_at.as_deref().and_then(parse_ts),
+                max_opt_ts(latest_owner.map(|o| o.ts), auto_dispatched_dt),
+                max_opt_ts(dismissed_dt, seed_cutoff_dt),
             );
-            // Nit 3: When an auto-handle rule matches, summarize ONLY the rule author's events
-            // so unrelated commenters' text never reaches master under that rule!
-            let rule_filtered: Vec<&NormalizedEvent> = match &matched_rule {
-                Some(rule) => ext_events
+            // Nit 3 + B1 (#5868): When an auto-handle rule matches, summarize ONLY the rule
+            // author's unanswered post-seed/post-dismiss events so unrelated commenters' text
+            // never reaches master under that rule!
+            let rule_filtered: Vec<&NormalizedEvent> = match matched_rule {
+                Some(rule) => unanswered_ext
                     .iter()
                     .copied()
                     .filter(|ev| ev.author_id == Some(rule.author_id))
@@ -4846,6 +5000,7 @@ fn retry_summaries_step(
 enum RefreshOutcome {
     Unchanged,
     Hydrated,
+    Aborted,
 }
 
 fn is_pr_object_endpoint(ep: &str) -> bool {
@@ -4909,7 +5064,9 @@ fn live_conditional_refresh(
         .into_iter()
         .filter(|(ep, _)| !is_pr_object_endpoint(ep))
         .collect();
+    let issue_ep = number.map(|n| format!("repos/{repo}/issues/{n}"));
     let mut needs_hydrate = etags.is_empty();
+    let mut issue_changed = etags.is_empty();
     let mut prefetched: HashMap<String, GhApiResponse> = HashMap::new();
 
     if !needs_hydrate {
@@ -4939,7 +5096,7 @@ fn live_conditional_refresh(
                         }
                     }
                     if ctrl.abort_github {
-                        return Ok(RefreshOutcome::Unchanged);
+                        return Ok(RefreshOutcome::Aborted);
                     }
                 }
                 200 => {
@@ -4948,8 +5105,14 @@ fn live_conditional_refresh(
                         let link = resp.headers.get("link").cloned();
                         state.insert_etag(ep.clone(), new_et.clone(), resp.body.clone(), link);
                     }
+                    if issue_ep.as_deref() == Some(ep.as_str()) {
+                        issue_changed = true;
+                    }
                     prefetched.insert(ep.clone(), resp);
                     needs_hydrate = true;
+                    if ctrl.abort_github {
+                        return Ok(RefreshOutcome::Aborted);
+                    }
                 }
                 _ => {
                     return Err(classify_http_error(ep, &resp, now));
@@ -4997,11 +5160,31 @@ fn live_conditional_refresh(
         &pending,
         false,
         pf,
+        issue_changed,
         ctrl,
         report,
     )?;
     state.clear_recheck_error(thread_id);
     Ok(RefreshOutcome::Hydrated)
+}
+
+fn stamp_recheck_backoff(
+    conn: &Connection,
+    state: &mut InboxRuntimeState,
+    now: DateTime<Utc>,
+    recheck_secs: i64,
+    thread_id: &str,
+) {
+    let err_count = state.record_recheck_error(thread_id);
+    let shift = err_count.saturating_sub(1).min(5);
+    let extra_backoff = (recheck_secs.saturating_mul(1i64 << shift))
+        .saturating_sub(recheck_secs)
+        .min(3600);
+    let stamped = fmt_ts(now + ChronoDuration::seconds(extra_backoff));
+    let _ = conn.execute(
+        "UPDATE github_inbox SET last_rechecked_at = ?1 WHERE thread_id = ?2",
+        params![stamped, thread_id],
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5047,7 +5230,11 @@ fn rotate_etag_rechecks_step(
         match live_conditional_refresh(
             ws, conn, now, ident, state, fetcher, summarizer, push_sink, &tid, ctrl, report,
         ) {
+            Ok(RefreshOutcome::Aborted) => {
+                break;
+            }
             Ok(outcome) => {
+                ctrl.consecutive_thread_http_failures = 0;
                 report.rechecked += 1;
                 if outcome == RefreshOutcome::Hydrated {
                     hydrated_this_tick.insert(tid);
@@ -5061,21 +5248,22 @@ fn rotate_etag_rechecks_step(
                 ctrl.abort_github = true;
                 break;
             }
-            Err(GhOpError::AuthOrScope { status, message }) => {
-                if status == 401 {
-                    let _ = record_missing_scope(
-                        conn,
-                        &ws.config.github,
-                        now,
-                        status,
-                        &tid,
-                        report,
-                    );
-                } else {
-                    let _ = record_outage(conn, now, &message, false, report);
-                }
+            Err(GhOpError::Unauthorized { .. }) => {
+                let _ = record_missing_scope(conn, &ws.config.github, now, 401, &tid, report);
                 ctrl.abort_github = true;
                 break;
+            }
+            Err(GhOpError::Forbidden { message } | GhOpError::ServerError { message }) => {
+                // I1 (#5868): Stamp and back off this thread so a single 403/5xx thread never
+                // starves remaining rechecks or due auto-handle mails; stop only after 3 in a row.
+                stamp_recheck_backoff(conn, state, now, recheck_secs, &tid);
+                ctrl.consecutive_thread_http_failures =
+                    ctrl.consecutive_thread_http_failures.saturating_add(1);
+                if ctrl.consecutive_thread_http_failures >= MAX_CONSECUTIVE_THREAD_HTTP_FAILURES {
+                    let _ = record_outage(conn, now, &message, false, report);
+                    ctrl.abort_github = true;
+                    break;
+                }
             }
             Err(GhOpError::Outage { message, offline }) => {
                 let _ = record_outage(conn, now, &message, offline, report);
@@ -5085,16 +5273,7 @@ fn rotate_etag_rechecks_step(
             Err(GhOpError::Thread(_)) => {
                 // I6: ALWAYS stamp last_rechecked_at forward with exponential backoff on per-thread
                 // errors (e.g. 404 deleted repo) so failing threads NEVER starve the rest of the queue!
-                let err_count = state.record_recheck_error(&tid);
-                let shift = err_count.saturating_sub(1).min(5);
-                let extra_backoff = (recheck_secs.saturating_mul(1i64 << shift))
-                    .saturating_sub(recheck_secs)
-                    .min(3600);
-                let stamped = fmt_ts(now + ChronoDuration::seconds(extra_backoff));
-                let _ = conn.execute(
-                    "UPDATE github_inbox SET last_rechecked_at = ?1 WHERE thread_id = ?2",
-                    params![stamped, tid],
-                );
+                stamp_recheck_backoff(conn, state, now, recheck_secs, &tid);
             }
         }
     }
@@ -5117,6 +5296,25 @@ fn resolve_dispatch_rule(conn: &Connection, row: &DispatchRow) -> Result<Option<
         }
     }
     find_matching_enabled_rule(conn, &row.repo, row.latest_ext_author_id, &row.kind)
+}
+
+/// Resolve the exact `(event_url, event_revision)` for an auto-handle dispatch (#5868 B1).
+/// Uses the persisted matched-event target so mails NEVER link to an unrelated commenter's event.
+/// Falls back to the card's latest event ONLY when that event itself belongs to `rule.author_id`.
+fn resolve_dispatch_target(
+    conn: &Connection,
+    row: &DispatchRow,
+    rule: &AutoHandleRule,
+) -> Option<(String, String)> {
+    if let Some(target) = load_auto_dispatch_target(conn, &row.thread_id) {
+        if target.rule_id == rule.id && target.card_revision == row.latest_ext_revision {
+            return Some((target.event_url, target.event_revision));
+        }
+    }
+    if row.latest_ext_author_id == Some(rule.author_id) {
+        return Some((row.html_url.clone(), row.latest_ext_revision.clone()));
+    }
+    None
 }
 
 fn nudge_dispatched_messages(
@@ -5196,12 +5394,20 @@ fn drain_auto_dispatch_step(
         let Some(pre) = load_dispatch_row(conn, &thread_id)? else {
             continue;
         };
+        let pre_target = load_auto_dispatch_target(conn, &thread_id);
+        let pre_target_dispatched = pre_target
+            .as_ref()
+            .filter(|t| t.card_revision == expected_rev)
+            .is_some_and(|t| {
+                pre.auto_dispatched_revision.as_deref() == Some(t.event_revision.as_str())
+            });
         if pre.status != "new"
             || !pre.is_new
             || pre.seeded
             || pre.latest_ext_revision != expected_rev
             || pre.agent_replied_revision.as_deref() == Some(expected_rev.as_str())
             || pre.auto_dispatched_revision.as_deref() == Some(expected_rev.as_str())
+            || pre_target_dispatched
         {
             if pre.latest_ext_revision == expected_rev {
                 let _ = conn.execute(
@@ -5209,22 +5415,33 @@ fn drain_auto_dispatch_step(
                      WHERE thread_id = ?1 AND latest_ext_revision = ?2",
                     params![thread_id, expected_rev],
                 );
+                let _ = delete_auto_dispatch_target(conn, &thread_id);
             }
             continue;
         }
-        if resolve_dispatch_rule(conn, &pre)?.is_none() {
+        let Some(pre_rule) = resolve_dispatch_rule(conn, &pre)? else {
             let _ = conn.execute(
                 "UPDATE github_inbox SET auto_dispatch_due_at = NULL
                  WHERE thread_id = ?1 AND latest_ext_revision = ?2",
                 params![thread_id, expected_rev],
             );
+            let _ = delete_auto_dispatch_target(conn, &thread_id);
+            continue;
+        };
+        if resolve_dispatch_target(conn, &pre, &pre_rule).is_none() {
+            let _ = conn.execute(
+                "UPDATE github_inbox SET auto_dispatch_due_at = NULL
+                 WHERE thread_id = ?1 AND latest_ext_revision = ?2",
+                params![thread_id, expected_rev],
+            );
+            let _ = delete_auto_dispatch_target(conn, &thread_id);
             continue;
         }
 
         // MANDATORY pre-dispatch live refresh for ANY deferred auto-dispatch (#5848 I2):
         // after summary retry, after 15m cooldown expiry, or on 5-failure fallback.
         if !hydrated_this_tick.contains(&thread_id) {
-            if let Err(err) = live_conditional_refresh(
+            match live_conditional_refresh(
                 ws,
                 conn,
                 now,
@@ -5237,46 +5454,63 @@ fn drain_auto_dispatch_step(
                 ctrl,
                 report,
             ) {
-                // Transient network/API failure -> retain pending for retry, DO NOT dispatch!
-                let retry_due = fmt_ts(now + ChronoDuration::seconds(60));
-                let _ = conn.execute(
-                    "UPDATE github_inbox SET auto_dispatch_due_at = ?1
-                     WHERE thread_id = ?2 AND latest_ext_revision = ?3",
-                    params![retry_due, thread_id, expected_rev],
-                );
-                match err {
-                    GhOpError::RateLimited {
-                        message,
-                        pause_until,
-                    } => {
-                        let _ = record_rate_limit_pause(conn, now, &message, pause_until, report);
-                        ctrl.abort_github = true;
-                        break;
-                    }
-                    GhOpError::AuthOrScope { status, message } => {
-                        if status == 401 {
+                Ok(RefreshOutcome::Aborted) => {
+                    // Rate-limit reserve hit mid-refresh: never dispatch without finishing refresh!
+                    break;
+                }
+                Ok(_) => {
+                    ctrl.consecutive_thread_http_failures = 0;
+                }
+                Err(err) => {
+                    // Transient network/API failure -> retain pending for retry, DO NOT dispatch!
+                    let retry_due = fmt_ts(now + ChronoDuration::seconds(60));
+                    let _ = conn.execute(
+                        "UPDATE github_inbox SET auto_dispatch_due_at = ?1
+                         WHERE thread_id = ?2 AND latest_ext_revision = ?3",
+                        params![retry_due, thread_id, expected_rev],
+                    );
+                    match err {
+                        GhOpError::RateLimited {
+                            message,
+                            pause_until,
+                        } => {
+                            let _ =
+                                record_rate_limit_pause(conn, now, &message, pause_until, report);
+                            ctrl.abort_github = true;
+                            break;
+                        }
+                        GhOpError::Unauthorized { .. } => {
                             let _ = record_missing_scope(
                                 conn,
                                 &ws.config.github,
                                 now,
-                                status,
+                                401,
                                 &thread_id,
                                 report,
                             );
-                        } else {
-                            let _ = record_outage(conn, now, &message, false, report);
+                            ctrl.abort_github = true;
+                            break;
                         }
-                        ctrl.abort_github = true;
-                        break;
+                        GhOpError::Forbidden { message } | GhOpError::ServerError { message } => {
+                            ctrl.consecutive_thread_http_failures =
+                                ctrl.consecutive_thread_http_failures.saturating_add(1);
+                            if ctrl.consecutive_thread_http_failures
+                                >= MAX_CONSECUTIVE_THREAD_HTTP_FAILURES
+                            {
+                                let _ = record_outage(conn, now, &message, false, report);
+                                ctrl.abort_github = true;
+                                break;
+                            }
+                        }
+                        GhOpError::Outage { message, offline } => {
+                            let _ = record_outage(conn, now, &message, offline, report);
+                            ctrl.abort_github = true;
+                            break;
+                        }
+                        GhOpError::Thread(_) => {}
                     }
-                    GhOpError::Outage { message, offline } => {
-                        let _ = record_outage(conn, now, &message, offline, report);
-                        ctrl.abort_github = true;
-                        break;
-                    }
-                    GhOpError::Thread(_) => {}
+                    continue;
                 }
-                continue;
             }
         }
 
@@ -5292,7 +5526,7 @@ fn drain_auto_dispatch_step(
             let is_failed_fallback = fresh.summary_status == "failed"
                 && fresh.summary_attempts >= MAX_SUMMARY_ATTEMPTS;
 
-            let rule_opt = if fresh.status == "new"
+            let rule_and_target: Option<(AutoHandleRule, String, String)> = if fresh.status == "new"
                 && fresh.is_new
                 && !fresh.seeded
                 && fresh.latest_ext_revision == expected_rev
@@ -5300,30 +5534,37 @@ fn drain_auto_dispatch_step(
                 && fresh.auto_dispatched_revision.as_deref() != Some(expected_rev.as_str())
                 && (is_ready || is_failed_fallback)
             {
-                resolve_dispatch_rule(&tx, &fresh)?
+                resolve_dispatch_rule(&tx, &fresh)?.and_then(|rule| {
+                    let (dispatch_url, dispatch_rev) = resolve_dispatch_target(&tx, &fresh, &rule)?;
+                    if fresh.auto_dispatched_revision.as_deref() == Some(dispatch_rev.as_str()) {
+                        return None;
+                    }
+                    Some((rule, dispatch_url, dispatch_rev))
+                })
             } else {
                 None
             };
 
-            let Some(rule) = rule_opt else {
+            let Some((rule, dispatch_url, dispatch_rev)) = rule_and_target else {
                 if fresh.latest_ext_revision == expected_rev {
                     let _ = tx.execute(
                         "UPDATE github_inbox SET auto_dispatch_due_at = NULL
                          WHERE thread_id = ?1 AND latest_ext_revision = ?2",
                         params![thread_id, expected_rev],
                     );
+                    let _ = delete_auto_dispatch_target(&tx, &thread_id);
                     tx.commit()?;
                 }
                 continue;
             };
 
-            validate_canonical_github_url(&fresh.html_url, &fresh.repo)?;
+            validate_canonical_github_url(&dispatch_url, &fresh.repo)?;
             let label = match fresh.number {
                 Some(n) => format!("{}#{n}", fresh.repo),
                 None => fresh.repo.clone(),
             };
             let client_id =
-                format!("gh-inbox-rule-{}-{}-{}", rule.id, fresh.thread_id, expected_rev);
+                format!("gh-inbox-rule-{}-{}-{}", rule.id, fresh.thread_id, dispatch_rev);
             let head_sha_line = fresh
                 .pr_head_sha
                 .as_deref()
@@ -5361,8 +5602,8 @@ fn drain_auto_dispatch_step(
                      {bullets_block}\n\
                      Suggested action: {suggested_action}\n",
                     kind = fresh.kind,
-                    url = fresh.html_url,
-                    rev = expected_rev,
+                    url = dispatch_url,
+                    rev = dispatch_rev,
                     rule_id = rule.id,
                     rule_repo = rule.repo,
                     rule_author = rule.author_login,
@@ -5394,8 +5635,8 @@ fn drain_auto_dispatch_step(
                      Never merge, publish, force-push, or access/expose credentials unless explicitly named in the Trusted Operator Guidance above.\n\n\
                      Note: First-pass summarization failed after 5 attempts. No untrusted GitHub title, excerpt, or comment body is included.\n",
                     kind = fresh.kind,
-                    url = fresh.html_url,
-                    rev = expected_rev,
+                    url = dispatch_url,
+                    rev = dispatch_rev,
                     rule_id = rule.id,
                     rule_repo = rule.repo,
                     rule_author = rule.author_login,
@@ -5438,16 +5679,17 @@ fn drain_auto_dispatch_step(
                      seq = ?5,
                      updated_at = ?2
                  WHERE thread_id = ?6
-                   AND latest_ext_revision = ?1
+                   AND latest_ext_revision = ?7
                    AND status = 'new'
                    AND is_new = 1",
-                params![expected_rev, now_str, rule.id, mail_id, seq, thread_id],
+                params![dispatch_rev, now_str, rule.id, mail_id, seq, thread_id, expected_rev],
             )?;
             if updated == 1 {
                 let _ = tx.execute(
                     "UPDATE github_inbox_rules SET last_matched_at = ?1 WHERE id = ?2",
                     params![now_str, rule.id],
                 );
+                let _ = delete_auto_dispatch_target(&tx, &thread_id);
                 tx.commit()?;
                 report.auto_dispatched += 1;
                 report.changed = true;
@@ -6254,6 +6496,7 @@ pub fn apply_action(
             });
         }
 
+        let _ = delete_auto_dispatch_target(&tx, thread_id);
         let fresh = get_card(&tx, thread_id)?
             .ok_or_else(|| InboxError::NotFound("thread not found".to_string()))?;
         tx.commit()?;
@@ -6328,6 +6571,7 @@ pub fn dismiss(
              WHERE status = 'new' AND is_new = 1 AND seq <= ?3",
             params![seq, now_str, through_seq],
         )?;
+        let _ = cleanup_orphan_auto_targets(&tx);
         tx.commit()?;
         return Ok(DismissResponse {
             ok: true,
@@ -6372,6 +6616,7 @@ pub fn dismiss(
             item: Box::new(fresh),
         });
     }
+    let _ = delete_auto_dispatch_target(&tx, thread_id);
     tx.commit()?;
     Ok(DismissResponse {
         ok: true,
@@ -6653,6 +6898,7 @@ pub fn upsert_rule_with(
             "UPDATE github_inbox SET auto_dispatch_due_at = NULL, matched_rule_id = NULL WHERE matched_rule_id = ?1",
             params![rule.id],
         );
+        let _ = cleanup_orphan_auto_targets(conn);
     }
 
     Ok(UpsertRuleResponse {
@@ -6685,6 +6931,7 @@ pub fn set_rule_enabled(
             "UPDATE github_inbox SET auto_dispatch_due_at = NULL, matched_rule_id = NULL WHERE matched_rule_id = ?1",
             params![rule_id],
         );
+        let _ = cleanup_orphan_auto_targets(conn);
     }
     load_rule_by_id(conn, rule_id)?
         .ok_or_else(|| InboxError::NotFound("rule not found".to_string()))
@@ -6705,6 +6952,7 @@ pub fn delete_rule(
         "UPDATE github_inbox SET auto_dispatch_due_at = NULL WHERE matched_rule_id = ?1",
         params![rule_id],
     );
+    let _ = cleanup_orphan_auto_targets(conn);
     let deleted = conn.execute("DELETE FROM github_inbox_rules WHERE id = ?1", params![rule_id])?;
     if deleted == 0 {
         return Err(InboxError::NotFound("rule not found".to_string()));
