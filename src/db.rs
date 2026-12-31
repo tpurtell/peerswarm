@@ -299,7 +299,7 @@ pub fn sleep_poll_loop_sqlite_busy(
 // Forward-only schema rule: every schema or column change (including any ensure_column) MUST bump SCHEMA_VERSION.
 // Keep migrations strictly additive while pre-guard v23 binaries may still open the DB: pre-guard v23 runs
 // CREATE/ALTER in autocommit before writing schema_meta.version, so destructive drops require retiring pre-guard binaries first.
-pub const SCHEMA_VERSION: &str = "31";
+pub const SCHEMA_VERSION: &str = "32";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -1212,6 +1212,7 @@ fn declared_table_names() -> Vec<&'static str> {
     for sql in [
         SCHEMA_SQL,
         crate::github_intake::SCHEMA,
+        crate::github_inbox::SCHEMA,
         crate::colab::SCHEMA,
         crate::watch::SCHEMA,
         TRAILING_SCHEMA_SQL,
@@ -1337,6 +1338,7 @@ fn run_schema_migrations(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA_SQL)?;
     conn.execute_batch(crate::github_intake::SCHEMA)?;
     crate::github_intake::verify_receipt_schema(conn)?;
+    conn.execute_batch(crate::github_inbox::SCHEMA)?;
     conn.execute_batch(crate::colab::SCHEMA)?;
     conn.execute_batch(crate::watch::SCHEMA)?;
     for &(table, column, col_def) in ENSURED_COLUMNS {
@@ -3028,6 +3030,100 @@ capacity = 1
         assert_eq!(review(2).request_summary.as_deref(), Some("\nSecond question"));
         assert_eq!(review(3).request_summary, None);
         assert_eq!(review(3).summary, "Verdict");
+    }
+
+    #[test]
+    fn v31_to_v32_migration_adds_github_inbox_v2_tables_and_preserves_legacy_intake() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("v31.db");
+        {
+            let conn = open_db(&path).unwrap();
+            conn.execute_batch(
+                "DROP TRIGGER trg_schema_meta_no_downgrade_insert;
+                 DROP TRIGGER trg_schema_meta_no_downgrade_update;
+                 DROP TABLE github_agent_posts;
+                 DROP TABLE github_inbox_pending;
+                 DROP TABLE github_inbox;
+                 DROP TABLE github_inbox_rules;
+                 INSERT INTO gh_intake_poll(repo, feed, last_attempt, last_error)
+                 VALUES ('demo/project', 'issues', '2026-12-30T00:00:00Z', '');
+                 UPDATE schema_meta SET value = '31' WHERE key = 'version';",
+            )
+            .unwrap();
+            conn.execute_batch(VERSION_GUARD_TRIGGERS_SQL).unwrap();
+            assert_eq!(get_meta(&conn, "version").as_deref(), Some("31"));
+        }
+
+        // Reopening migrates cleanly 31 -> 32, creates all 4 tables, keeps legacy gh_intake* intact.
+        let conn = open_db(&path).unwrap();
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some(SCHEMA_VERSION));
+        for table in [
+            "github_inbox",
+            "github_inbox_pending",
+            "github_inbox_rules",
+            "github_agent_posts",
+        ] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                    params![table],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(exists, "v32 migration must create table '{table}'");
+        }
+        let legacy_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM gh_intake_poll WHERE repo = 'demo/project'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_rows, 1, "legacy gh_intake_poll row must stay intact");
+        drop(conn);
+
+        // Subsequent same-version open must pass verify_same_version_schema cleanly.
+        let reopened = open_db(&path).unwrap();
+        assert_eq!(get_meta(&reopened, "version").as_deref(), Some(SCHEMA_VERSION));
+    }
+
+    #[test]
+    fn v30_to_v31_to_v32_migration_succeeds_cleanly() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("v30.db");
+        {
+            let conn = open_db(&path).unwrap();
+            conn.execute_batch(
+                "DROP TRIGGER trg_schema_meta_no_downgrade_insert;
+                 DROP TRIGGER trg_schema_meta_no_downgrade_update;
+                 DROP TABLE github_agent_posts;
+                 DROP TABLE github_inbox_pending;
+                 DROP TABLE github_inbox;
+                 DROP TABLE github_inbox_rules;
+                 ALTER TABLE reviews DROP COLUMN request_summary;
+                 INSERT INTO reviews(id, author_peer, reviewer_peer, status, summary, created_at, updated_at)
+                 VALUES (10, 'agy', 'claude', 'pending', 'Please review v32', '', '');
+                 UPDATE schema_meta SET value = '30' WHERE key = 'version';",
+            )
+            .unwrap();
+            conn.execute_batch(VERSION_GUARD_TRIGGERS_SQL).unwrap();
+            assert_eq!(get_meta(&conn, "version").as_deref(), Some("30"));
+        }
+
+        let conn = open_db(&path).unwrap();
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some(SCHEMA_VERSION));
+        assert_eq!(
+            crate::review::get_review(&conn, 10).unwrap().request_summary.as_deref(),
+            Some("Please review v32")
+        );
+        let has_inbox: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'github_inbox')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(has_inbox);
     }
 
     #[test]

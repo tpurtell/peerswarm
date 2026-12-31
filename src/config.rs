@@ -1290,7 +1290,7 @@ fn default_idle_alert_cooldown_mins() -> u64 {
     60
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GithubConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -1319,6 +1319,122 @@ pub struct GithubConfig {
     /// Optional display-only login classification when no owner IDs are configured.
     #[serde(default)]
     pub intake_owner_logins: Vec<String>,
+
+    // --- GitHub Inbox v2 (#1696) ---
+    /// Enable read-only GitHub Inbox v2 (`/notifications` + DeepSeek first-pass summary + Web Push).
+    /// When enabled, retires legacy `poll_watched_repos` and `github_intake` self-alerts.
+    #[serde(default)]
+    pub inbox_v2_enabled: bool,
+    /// Base polling interval in seconds for `/notifications` (honors `X-Poll-Interval` floor; default 60s).
+    #[serde(default = "default_gh_inbox_poll_interval_secs")]
+    pub inbox_poll_interval_secs: u64,
+    /// Interval in seconds before rechecking active `status = 'new'` threads via ETag (default 180s).
+    #[serde(default = "default_gh_inbox_reply_recheck_secs")]
+    pub inbox_reply_recheck_secs: u64,
+    /// Safety overlap window in seconds subtracted from `poll_cursor` for `since=` queries (default 300s).
+    #[serde(default = "default_gh_inbox_overlap_secs")]
+    pub inbox_overlap_secs: u64,
+    /// Max `/notifications` pages fetched per tick before checkpointing progress (default 10 = 500 threads).
+    #[serde(default = "default_gh_inbox_max_notification_pages")]
+    pub inbox_max_notification_pages: usize,
+    /// Max pending threads hydrated per tick (default 30).
+    #[serde(default = "default_gh_inbox_hydrate_per_tick")]
+    pub inbox_hydrate_per_tick: usize,
+    /// Max active `new` threads ETag-rechecked per tick in round-robin order (default 25).
+    #[serde(default = "default_gh_inbox_recheck_per_tick")]
+    pub inbox_recheck_per_tick: usize,
+    /// Cooldown in seconds between auto-handle dispatches on the same thread (default 900s = 15m).
+    #[serde(default = "default_gh_inbox_auto_cooldown_secs")]
+    pub inbox_auto_cooldown_secs: u64,
+    /// Lookback horizon in hours for the initial seed sweep (default 72h).
+    #[serde(default = "default_gh_inbox_initial_lookback_hours")]
+    pub inbox_initial_lookback_hours: u64,
+    /// Send Web Push alerts for new post-seed external events (default true).
+    #[serde(default = "default_true")]
+    pub inbox_push_enabled: bool,
+    /// Exclude `[bot]` accounts and `user.type == "Bot"` from external events (default true).
+    #[serde(default = "default_true")]
+    pub inbox_ignore_bots: bool,
+    /// Optional bot logins allowed through even when `inbox_ignore_bots = true`.
+    #[serde(default)]
+    pub inbox_bot_allowlist: Vec<String>,
+    /// If true, registered agent replies (`github_agent_posts`) auto-clear cards; default false keeps card `new` with "Answered by <peer>".
+    #[serde(default)]
+    pub inbox_agent_reply_clears: bool,
+    /// Owner GitHub account IDs for Inbox v2 (falls back to `intake_owner_ids` and cached `GET /user`).
+    #[serde(default)]
+    pub inbox_owner_ids: Vec<i64>,
+    /// Owner GitHub logins for Inbox v2 (falls back to `intake_owner_logins` U `watch_ignore_authors` and cached `GET /user`).
+    #[serde(default)]
+    pub inbox_owner_logins: Vec<String>,
+    /// Repositories owned by the operator for inbound vs outbound classification (falls back to `[github].repo` U `watch_repos`).
+    #[serde(default)]
+    pub inbox_owned_repos: Vec<String>,
+}
+
+impl Default for GithubConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            repo: None,
+            issue_kinds: default_gh_issue_kinds(),
+            pr_on_merge: true,
+            watch_repos: Vec::new(),
+            watch_interval_secs: default_gh_watch_interval_secs(),
+            watch_ignore_authors: Vec::new(),
+            intake_enabled: false,
+            intake_owner_ids: Vec::new(),
+            intake_owner_logins: Vec::new(),
+            inbox_v2_enabled: false,
+            inbox_poll_interval_secs: default_gh_inbox_poll_interval_secs(),
+            inbox_reply_recheck_secs: default_gh_inbox_reply_recheck_secs(),
+            inbox_overlap_secs: default_gh_inbox_overlap_secs(),
+            inbox_max_notification_pages: default_gh_inbox_max_notification_pages(),
+            inbox_hydrate_per_tick: default_gh_inbox_hydrate_per_tick(),
+            inbox_recheck_per_tick: default_gh_inbox_recheck_per_tick(),
+            inbox_auto_cooldown_secs: default_gh_inbox_auto_cooldown_secs(),
+            inbox_initial_lookback_hours: default_gh_inbox_initial_lookback_hours(),
+            inbox_push_enabled: true,
+            inbox_ignore_bots: true,
+            inbox_bot_allowlist: Vec::new(),
+            inbox_agent_reply_clears: false,
+            inbox_owner_ids: Vec::new(),
+            inbox_owner_logins: Vec::new(),
+            inbox_owned_repos: Vec::new(),
+        }
+    }
+}
+
+fn default_gh_inbox_poll_interval_secs() -> u64 {
+    60
+}
+
+fn default_gh_inbox_reply_recheck_secs() -> u64 {
+    180
+}
+
+fn default_gh_inbox_overlap_secs() -> u64 {
+    300
+}
+
+fn default_gh_inbox_max_notification_pages() -> usize {
+    10
+}
+
+fn default_gh_inbox_hydrate_per_tick() -> usize {
+    30
+}
+
+fn default_gh_inbox_recheck_per_tick() -> usize {
+    25
+}
+
+fn default_gh_inbox_auto_cooldown_secs() -> u64 {
+    900
+}
+
+fn default_gh_inbox_initial_lookback_hours() -> u64 {
+    72
 }
 
 fn default_gh_watch_interval_secs() -> u64 {

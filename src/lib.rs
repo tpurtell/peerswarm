@@ -20,6 +20,7 @@ pub mod host_detail;
 pub mod host_gc;
 pub mod host_health;
 pub mod github;
+pub mod github_inbox;
 pub mod github_intake;
 mod github_pr_proof;
 pub mod jobs;
@@ -3329,8 +3330,222 @@ pub fn run(cli: Cli) -> Result<i32> {
         }
 
         Commands::Gh { cmd } => {
-            let conn = db::open_workspace_db(&ws)?;
+            let mut conn = db::open_workspace_db(&ws)?;
             match cmd {
+                GhCmd::Inbox {
+                    view,
+                    kind,
+                    repo,
+                    thread,
+                    limit,
+                } => {
+                    if let Some(tid) = thread.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        let card = github_inbox::get_card(&conn, tid)?
+                            .ok_or_else(|| anyhow::anyhow!("GitHub inbox thread '{tid}' not found"))?;
+                        if json_mode {
+                            println!("{}", serde_json::to_string_pretty(&card)?);
+                        } else {
+                            let label = match card.number {
+                                Some(n) => format!("{}#{n}", card.repo),
+                                None => card.repo.clone(),
+                            };
+                            println!(
+                                "[{}] {} ({}) by @{} [{}] seq/rev={}",
+                                card.status,
+                                label,
+                                card.kind,
+                                card.latest_ext_author,
+                                card.summary.status,
+                                &card.latest_ext_revision[..card.latest_ext_revision.len().min(12)]
+                            );
+                            println!("  URL: {}", card.html_url);
+                            if !card.summary.headline.is_empty() {
+                                println!("  Summary: {}", card.summary.headline);
+                            }
+                            for b in &card.summary.bullets {
+                                println!("    - {b}");
+                            }
+                            if let Some(peer) = card.agent_replied_by.as_deref() {
+                                if card.agent_answered_current {
+                                    println!("  Answered by: {peer}");
+                                }
+                            }
+                        }
+                    } else {
+                        let resp = github_inbox::list_inbox(
+                            &conn,
+                            &ws.config.github,
+                            &view,
+                            kind.as_deref(),
+                            repo.as_deref(),
+                            limit,
+                            0,
+                        )?;
+                        if json_mode {
+                            println!("{}", serde_json::to_string_pretty(&resp)?);
+                        } else {
+                            println!(
+                                "GitHub Inbox v2 (view={view}, new={}, dispatched={}, all={}, poll={}):",
+                                resp.counts.new, resp.counts.dispatched, resp.counts.all, resp.poll.poll_status
+                            );
+                            for c in &resp.items {
+                                let label = match c.number {
+                                    Some(n) => format!("{}#{n}", c.repo),
+                                    None => c.repo.clone(),
+                                };
+                                let ans = if c.agent_answered_current {
+                                    format!(" [Answered by {}]", c.agent_replied_by.as_deref().unwrap_or("agent"))
+                                } else {
+                                    String::new()
+                                };
+                                println!(
+                                    "  {} [{}] {} ({}) @{} — {}{}",
+                                    c.thread_id,
+                                    c.status,
+                                    label,
+                                    c.kind,
+                                    c.latest_ext_author,
+                                    c.summary.headline,
+                                    ans
+                                );
+                            }
+                        }
+                    }
+                }
+                GhCmd::Rule { cmd } => match cmd {
+                    GhRuleCmd::List => {
+                        let rules = github_inbox::list_rules(&conn)?;
+                        if json_mode {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({ "rules": rules }))?
+                            );
+                        } else if rules.is_empty() {
+                            println!("No GitHub Inbox v2 auto-handle rules configured.");
+                        } else {
+                            for r in &rules {
+                                println!(
+                                    "#{} [{}] {} @{} (id={}) scope={} — {}",
+                                    r.id,
+                                    if r.enabled { "enabled" } else { "disabled" },
+                                    r.repo,
+                                    r.author_login,
+                                    r.author_id,
+                                    r.scope,
+                                    r.guidance
+                                );
+                            }
+                        }
+                    }
+                    GhRuleCmd::Set {
+                        repo,
+                        author,
+                        author_id,
+                        scope,
+                        guidance,
+                        disabled,
+                    } => {
+                        let res = github_inbox::upsert_rule(
+                            &mut conn,
+                            github_inbox::UpsertRuleRequest {
+                                repo,
+                                author_login: author,
+                                author_id,
+                                scope: Some(scope),
+                                enabled: Some(!disabled),
+                                guidance,
+                            },
+                            "cli",
+                            String::new(),
+                            chrono::Utc::now(),
+                        )?;
+                        if json_mode {
+                            println!("{}", serde_json::to_string_pretty(&res)?);
+                        } else {
+                            println!(
+                                "{} rule #{}: {} @{} (author_id={}, scope={}, enabled={})",
+                                if res.created { "Created" } else { "Updated" },
+                                res.rule.id,
+                                res.rule.repo,
+                                res.rule.author_login,
+                                res.rule.author_id,
+                                res.rule.scope,
+                                res.rule.enabled
+                            );
+                        }
+                    }
+                    GhRuleCmd::Enable { id, repo, author } => {
+                        let rule = github_inbox::set_rule_enabled(
+                            &mut conn,
+                            id,
+                            repo.as_deref(),
+                            author.as_deref(),
+                            true,
+                            "cli",
+                            chrono::Utc::now(),
+                        )?;
+                        if json_mode {
+                            println!("{}", serde_json::to_string_pretty(&rule)?);
+                        } else {
+                            println!("Enabled rule #{} ({} @{})", rule.id, rule.repo, rule.author_login);
+                        }
+                    }
+                    GhRuleCmd::Disable { id, repo, author } => {
+                        let rule = github_inbox::set_rule_enabled(
+                            &mut conn,
+                            id,
+                            repo.as_deref(),
+                            author.as_deref(),
+                            false,
+                            "cli",
+                            chrono::Utc::now(),
+                        )?;
+                        if json_mode {
+                            println!("{}", serde_json::to_string_pretty(&rule)?);
+                        } else {
+                            println!("Disabled rule #{} ({} @{})", rule.id, rule.repo, rule.author_login);
+                        }
+                    }
+                    GhRuleCmd::Rm { id, repo, author } => {
+                        let res = github_inbox::delete_rule(
+                            &mut conn,
+                            github_inbox::DeleteRuleRequest {
+                                id,
+                                repo,
+                                author_login: author,
+                            },
+                            String::new(),
+                        )?;
+                        if json_mode {
+                            println!("{}", serde_json::to_string_pretty(&res)?);
+                        } else {
+                            println!("Deleted GitHub Inbox rule.");
+                        }
+                    }
+                },
+                GhCmd::Posted {
+                    target,
+                    peer,
+                    repo,
+                    number,
+                } => {
+                    let rec = github_inbox::record_agent_post(
+                        &mut conn,
+                        &target,
+                        &peer,
+                        repo.as_deref(),
+                        number,
+                        chrono::Utc::now(),
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&rec)?);
+                    } else {
+                        println!(
+                            "Recorded agent post {} on {}#{} by {} (re-queued {} thread(s))",
+                            rec.comment_key, rec.repo, rec.number, rec.peer, rec.requeued_threads
+                        );
+                    }
+                }
                 GhCmd::Intake { role, unread, limit } => {
                     let rows=github_intake::list(&conn,role.as_deref(),unread,limit,0)?;
                     if json_mode {

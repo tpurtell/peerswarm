@@ -44011,3 +44011,451 @@ model = "gpt-6.2-sol"
         "merge list must render char-safe truncated UTF-8 reviewed_sha in both stale & match arms: {list_out}"
     );
 }
+
+#[test]
+fn github_inbox_v2_http_api_csrf_auth_retirement_and_cli_contract() {
+    use peerswarm::{config::Workspace, db, server};
+    use serde_json::{json, Value};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(repo_dir.join("peerswarm.state/work")).unwrap();
+    std::fs::write(
+        repo_dir.join("peerswarm.toml"),
+        r#"
+[project]
+name = "gh-inbox-int"
+master = "agy"
+
+[health]
+auto_nudge_on_mail = false
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[github]
+intake_enabled = true
+inbox_v2_enabled = false
+inbox_owner_ids = [100]
+inbox_owner_logins = ["tpurtell"]
+inbox_owned_repos = ["tpurtell/cuteafd"]
+"#,
+    )
+    .unwrap();
+    let ws = Workspace::load_from_root(repo_dir.clone()).unwrap();
+    let conn = db::open_workspace_db(&ws).unwrap();
+    let keys = peerswarm::push::ensure_operator_keys(&ws).unwrap();
+
+    // Seed two hydrated cards (one outbound_pr_review, one inbound_pr with head SHA).
+    let sha_a = "1111111111111111111111111111111111111111";
+    conn.execute(
+        "INSERT INTO github_inbox (
+            thread_id, repo, subject_type, number, subject_title, thread_state, kind, html_url,
+            pr_head_sha, latest_ext_author, latest_ext_author_id, latest_ext_ts, latest_ext_revision,
+            latest_ext_excerpt, status, is_new, summary_status, summary_revision, summary_headline,
+            summary_bullets_json, suggested_action, summary_model, seeded, seq, updated_at
+         ) VALUES
+         ('t-out', 'Morrowmake/fitq', 'PullRequest', 42, 'Export H_out', 'open', 'outbound_pr_review',
+          'https://github.com/Morrowmake/fitq/pull/42#pullrequestreview-99', NULL,
+          'Morrowmake', 300, '2026-12-31T00:10:00Z', 'rev-out-1', 'Add empty layer test',
+          'new', 1, 'ready', 'rev-out-1', 'Requested empty-layer test', '[\"Guard empty layer\"]',
+          'fix', 'deepseek/deepseek-v4.1-flash-1214', 0, 1, '2026-12-31T00:10:00Z'),
+         ('t-in', 'tpurtell/cuteafd', 'PullRequest', 7, 'External PR', 'open', 'inbound_pr',
+          'https://github.com/tpurtell/cuteafd/pull/7', ?1,
+          'contrib', 500, '2026-12-31T00:11:00Z', 'rev-in-1', 'Adds helper',
+          'new', 1, 'ready', 'rev-in-1', 'Clean helper PR', '[\"Includes unit tests\"]',
+          'land', 'deepseek/deepseek-v4.1-flash-1214', 0, 2, '2026-12-31T00:11:00Z')",
+        rusqlite::params![sha_a],
+    )
+    .unwrap();
+    db::set_meta(&conn, "gh_inbox_seq", "2").unwrap();
+    db::set_meta(&conn, "gh_inbox_poll_status", "ok").unwrap();
+    drop(conn);
+
+    let launch = |v2_enabled: bool| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let mut w = ws.clone();
+        w.config.github.inbox_v2_enabled = v2_enabled;
+        let handle = thread::spawn(move || {
+            server::serve_listener(listener, w, stop_bg, Arc::new(AtomicU64::new(1))).unwrap()
+        });
+        (addr, stop, handle)
+    };
+
+    let req_with_head = |addr: std::net::SocketAddr,
+                         method: &str,
+                         path: &str,
+                         headers: &str,
+                         body: Option<&str>|
+     -> (u16, String, Value) {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let b = body.unwrap_or("");
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+            b.len()
+        )
+        .unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = std::str::from_utf8(&raw[..end]).unwrap().to_string();
+        let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let parsed = serde_json::from_slice(&raw[end + 4..]).unwrap_or(Value::Null);
+        (status, head, parsed)
+    };
+    let req = |addr: std::net::SocketAddr,
+               method: &str,
+               path: &str,
+               headers: &str,
+               body: Option<&str>|
+     -> (u16, Value) {
+        let (st, _, v) = req_with_head(addr, method, path, headers, body);
+        (st, v)
+    };
+    let tok_hdr = format!("X-Operator-Token: {}\r\n", keys.operator_token);
+
+    // 1. Disabled mode: all inbox v2 routes return 404, snapshot omits capabilities & github_inbox is null,
+    //    while legacy github.intake remains active!
+    let (addr, stop, handle) = launch(false);
+    assert_eq!(req(addr, "GET", "/api/github-inbox", &tok_hdr, None).0, 404);
+    assert_eq!(req(addr, "GET", "/api/github-inbox/rules", &tok_hdr, None).0, 404);
+    assert_eq!(
+        req(addr, "POST", "/api/operator/github-inbox/dismiss", &tok_hdr, Some("{}")).0,
+        404
+    );
+    let (st, snap_off) = req(addr, "GET", "/api/snapshot", &tok_hdr, None);
+    assert_eq!(st, 200);
+    assert!(snap_off["github_inbox"].is_null());
+    assert!(!snap_off["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "github.inbox.v2"));
+    assert!(snap_off["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "github.intake"));
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+
+    // 2. Enabled mode: capabilities advertised, SNAP.github_inbox present (full + slim), legacy github.intake retired!
+    let (addr, stop, handle) = launch(true);
+    for snap_path in ["/api/snapshot", "/api/snapshot?slim=1"] {
+        let (st, snap) = req(addr, "GET", snap_path, &tok_hdr, None);
+        assert_eq!(st, 200);
+        let caps = snap["capabilities"].as_array().unwrap();
+        assert!(caps.iter().any(|v| v == "github.inbox.v2"));
+        assert!(caps.iter().any(|v| v == "github.inbox.rules"));
+        assert!(
+            !caps.iter().any(|v| v == "github.intake"),
+            "legacy github.intake capability must be retired when inbox_v2_enabled = true"
+        );
+        assert!(snap["github_intake"].is_null());
+        assert_eq!(snap["github_inbox"]["enabled"], true);
+        assert_eq!(snap["github_inbox"]["new_count"], 2);
+        assert_eq!(snap["github_inbox"]["outbound_new"], 1);
+        assert_eq!(snap["github_inbox"]["inbound_new"], 1);
+    }
+
+    // 3. Auth & CSRF matrix (401 unauth, 403 cookie without X-PeerSwarm-Session, 403 cross-site, 413 >64 KiB).
+    let (st_sess, sess_head, _) = req_with_head(
+        addr,
+        "POST",
+        "/api/operator/session",
+        &format!("{tok_hdr}X-PeerSwarm-Auth-Epoch: 0\r\n"),
+        Some(r#"{"label":"test-browser"}"#),
+    );
+    assert_eq!(st_sess, 200, "minting browser session must succeed: {sess_head}");
+    let cookie_pair = sess_head
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .unwrap()
+        .split_once(':')
+        .unwrap()
+        .1
+        .trim()
+        .split(';')
+        .next()
+        .unwrap()
+        .trim()
+        .to_string();
+
+    assert_eq!(req(addr, "GET", "/api/github-inbox", "", None).0, 401);
+    assert_eq!(req(addr, "GET", "/api/github-inbox/rules", "", None).0, 401);
+    assert_eq!(
+        req(addr, "POST", "/api/operator/github-inbox/dismiss", "", Some("{}")).0,
+        401
+    );
+    let cookie_only = format!("Cookie: {cookie_pair}\r\n");
+    let (st_csrf, body_csrf) = req(
+        addr,
+        "POST",
+        "/api/operator/github-inbox/dismiss",
+        &cookie_only,
+        Some(r#"{"thread_id":"t-out","ext_revision":"wrong"}"#),
+    );
+    assert_eq!(st_csrf, 403);
+    assert_eq!(body_csrf["code"], "session_header_required");
+
+    let cross_site = format!("{tok_hdr}Sec-Fetch-Site: cross-site\r\n");
+    assert_eq!(
+        req(
+            addr,
+            "POST",
+            "/api/operator/github-inbox/action",
+            &cross_site,
+            Some("{}")
+        )
+        .0,
+        403
+    );
+
+    let big_body = format!("{{\"note\":\"{}\"}}", "x".repeat(70 * 1024));
+    assert_eq!(
+        req(
+            addr,
+            "POST",
+            "/api/operator/github-inbox/dismiss",
+            &tok_hdr,
+            Some(&big_body)
+        )
+        .0,
+        413
+    );
+
+    // 4. GET /api/github-inbox queries + validation.
+    assert_eq!(
+        req(addr, "GET", "/api/github-inbox?view=bogus", &tok_hdr, None).0,
+        400
+    );
+    assert_eq!(
+        req(addr, "GET", "/api/github-inbox?limit=101", &tok_hdr, None).0,
+        400
+    );
+    let (st, list) = req(addr, "GET", "/api/github-inbox?view=new&limit=10", &tok_hdr, None);
+    assert_eq!(st, 200);
+    assert_eq!(list["items"].as_array().unwrap().len(), 2);
+    assert_eq!(list["counts"]["new"], 2);
+    assert_eq!(list["more"], false);
+
+    // 5. POST /api/operator/github-inbox/action: 400 non-inbound land, 409 stale_revision, 409 stale_head_sha, 200 + idempotent replay!
+    assert_eq!(
+        req(
+            addr,
+            "POST",
+            "/api/operator/github-inbox/action",
+            &tok_hdr,
+            Some(&json!({
+                "thread_id": "t-out", "ext_revision": "rev-out-1", "action": "land",
+                "expected_head_sha": sha_a, "request_id": "r-bad-kind"
+            }).to_string())
+        )
+        .0,
+        400
+    );
+    let (st_stale, b_stale) = req(
+        addr,
+        "POST",
+        "/api/operator/github-inbox/action",
+        &tok_hdr,
+        Some(&json!({
+            "thread_id": "t-out", "ext_revision": "old-rev", "action": "fix", "request_id": "r-stale"
+        }).to_string()),
+    );
+    assert_eq!(st_stale, 409);
+    assert_eq!(b_stale["code"], "stale_revision");
+    assert_eq!(b_stale["item"]["latest_ext_revision"], "rev-out-1");
+
+    let (st_sha, b_sha) = req(
+        addr,
+        "POST",
+        "/api/operator/github-inbox/action",
+        &tok_hdr,
+        Some(&json!({
+            "thread_id": "t-in", "ext_revision": "rev-in-1", "action": "land",
+            "expected_head_sha": "2222222222222222222222222222222222222222", "request_id": "r-sha"
+        }).to_string()),
+    );
+    assert_eq!(st_sha, 409);
+    assert_eq!(b_sha["code"], "stale_head_sha");
+
+    let (st_ok, b_ok) = req(
+        addr,
+        "POST",
+        "/api/operator/github-inbox/action",
+        &tok_hdr,
+        Some(&json!({
+            "thread_id": "t-in", "ext_revision": "rev-in-1", "action": "land",
+            "expected_head_sha": sha_a, "note": "Ship it", "request_id": "r-land-ok"
+        }).to_string()),
+    );
+    assert_eq!(st_ok, 200);
+    assert_eq!(b_ok["ok"], true);
+    assert_eq!(b_ok["already_received"], false);
+    let mid = b_ok["mail_id"].as_i64().unwrap();
+    assert!(mid > 0);
+
+    let (st_dup, b_dup) = req(
+        addr,
+        "POST",
+        "/api/operator/github-inbox/action",
+        &tok_hdr,
+        Some(&json!({
+            "thread_id": "t-in", "ext_revision": "rev-in-1", "action": "land",
+            "expected_head_sha": sha_a, "request_id": "r-land-ok"
+        }).to_string()),
+    );
+    assert_eq!(st_dup, 200);
+    assert_eq!(b_dup["already_received"], true);
+    assert_eq!(b_dup["mail_id"], mid);
+
+    // 6. Rules CRUD over HTTP (verified local author_id skips network!) + delete.
+    let (st_ru, b_ru) = req(
+        addr,
+        "POST",
+        "/api/operator/github-inbox/rules/upsert",
+        &tok_hdr,
+        Some(&json!({
+            "repo": "Morrowmake/fitq", "author_login": "Morrowmake", "author_id": 300,
+            "scope": "outbound_pr", "enabled": true, "guidance": "Run pytest before replying"
+        }).to_string()),
+    );
+    assert_eq!(st_ru, 200);
+    assert_eq!(b_ru["created"], true);
+    let rule_id = b_ru["rule"]["id"].as_i64().unwrap();
+
+    let (st_rl, b_rl) = req(addr, "GET", "/api/github-inbox/rules", &tok_hdr, None);
+    assert_eq!(st_rl, 200);
+    assert_eq!(b_rl["rules"].as_array().unwrap().len(), 1);
+
+    let (st_rd, _) = req(
+        addr,
+        "POST",
+        "/api/operator/github-inbox/rules/delete",
+        &tok_hdr,
+        Some(&json!({ "id": rule_id }).to_string()),
+    );
+    assert_eq!(st_rd, 200);
+    assert_eq!(
+        req(
+            addr,
+            "POST",
+            "/api/operator/github-inbox/rules/delete",
+            &tok_hdr,
+            Some(&json!({ "id": rule_id }).to_string()),
+        )
+        .0,
+        404
+    );
+
+    // 7. Refresh 15s cooldown -> 429 with retry_after_secs (zero network!).
+    {
+        let conn = db::open_workspace_db(&ws).unwrap();
+        db::set_meta(&conn, "gh_inbox_manual_refresh_at", &peerswarm::models::now_iso()).unwrap();
+    }
+    let (st_cd, b_cd) = req(
+        addr,
+        "POST",
+        "/api/operator/github-inbox/refresh",
+        &tok_hdr,
+        Some("{}"),
+    );
+    assert_eq!(st_cd, 429);
+    assert!(b_cd["retry_after_secs"].as_u64().unwrap() >= 1);
+
+    // 8. Dismiss via session cookie + X-PeerSwarm-Session: 1 (passes CSRF) + bulk dismiss.
+    let cookie_csrf = format!("Cookie: {cookie_pair}\r\nX-PeerSwarm-Session: 1\r\n");
+    let (st_d1, b_d1) = req(
+        addr,
+        "POST",
+        "/api/operator/github-inbox/dismiss",
+        &cookie_csrf,
+        Some(&json!({ "thread_id": "t-out", "ext_revision": "rev-out-1" }).to_string()),
+    );
+    assert_eq!(st_d1, 200);
+    assert_eq!(b_d1["dismissed"], 1);
+
+    let (st_da, b_da) = req(
+        addr,
+        "POST",
+        "/api/operator/github-inbox/dismiss",
+        &tok_hdr,
+        Some(&json!({ "all": true, "through_seq": 999 }).to_string()),
+    );
+    assert_eq!(st_da, 200);
+    assert_eq!(b_da["dismissed"], 1);
+
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+
+    // 9. CLI contract smoke (zero network): gh inbox, gh posted (atomic requeue), gh rule set/list/disable/enable/rm!
+    let run_cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_peerswarm"))
+            .arg("--root")
+            .arg(&repo_dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let out_inbox = run_cli(&["gh", "inbox", "--view", "all", "--json"]);
+    assert!(out_inbox.status.success(), "{}", String::from_utf8_lossy(&out_inbox.stderr));
+    let parsed_inbox: Value = serde_json::from_slice(&out_inbox.stdout).unwrap();
+    assert_eq!(parsed_inbox["items"].as_array().unwrap().len(), 2);
+
+    let out_posted = run_cli(&[
+        "gh",
+        "posted",
+        "https://github.com/Morrowmake/fitq/pull/42#issuecomment-555",
+        "--peer",
+        "agy",
+        "--json",
+    ]);
+    assert!(out_posted.status.success(), "{}", String::from_utf8_lossy(&out_posted.stderr));
+    let parsed_posted: Value = serde_json::from_slice(&out_posted.stdout).unwrap();
+    assert_eq!(parsed_posted["comment_key"], "issue_comment:555");
+    assert_eq!(parsed_posted["requeued_threads"], 1);
+
+    let out_rset = run_cli(&[
+        "gh",
+        "rule",
+        "set",
+        "--repo",
+        "Morrowmake/fitq",
+        "--author",
+        "Morrowmake",
+        "--author-id",
+        "300",
+        "--scope",
+        "outbound_pr",
+        "--guidance",
+        "CLI guidance",
+        "--json",
+    ]);
+    assert!(out_rset.status.success(), "{}", String::from_utf8_lossy(&out_rset.stderr));
+    let r_set_json: Value = serde_json::from_slice(&out_rset.stdout).unwrap();
+    let cli_rule_id = r_set_json["rule"]["id"].as_i64().unwrap().to_string();
+
+    assert!(run_cli(&["gh", "rule", "disable", "--id", &cli_rule_id, "--json"]).status.success());
+    assert!(run_cli(&["gh", "rule", "enable", "--id", &cli_rule_id, "--json"]).status.success());
+    let out_rlist = run_cli(&["gh", "rule", "list", "--json"]);
+    assert!(out_rlist.status.success());
+    let rlist: Value = serde_json::from_slice(&out_rlist.stdout).unwrap();
+    assert_eq!(rlist["rules"].as_array().unwrap().len(), 1);
+    assert!(run_cli(&["gh", "rule", "rm", "--id", &cli_rule_id, "--json"]).status.success());
+}

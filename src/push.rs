@@ -492,6 +492,40 @@ pub fn build_chat_push_payload(from_peer: &str, preview: &str, message_id: i64) 
     })
 }
 
+/// Build deep-link Web Push JSON payload for a GitHub Inbox v2 external event (#1696).
+/// Applies secret redaction BEFORE truncation (#160) and strips bidi/control characters.
+pub fn build_github_inbox_push_payload(
+    ws: &Workspace,
+    thread_id: &str,
+    repo: &str,
+    number: Option<i64>,
+    author: &str,
+    headline: &str,
+) -> serde_json::Value {
+    let clean_headline = crate::github_inbox::sanitize_display_text(ws, headline, 140);
+    let clean_author = crate::github_inbox::sanitize_display_text(ws, author, 40);
+    let label = match number {
+        Some(n) => format!("{repo}#{n}"),
+        None => repo.to_string(),
+    };
+    let title = if clean_author.is_empty() {
+        format!("GitHub: {label}")
+    } else {
+        format!("GitHub: {label} ({clean_author})")
+    };
+    let body = if clean_headline.is_empty() {
+        format!("New external activity on {label}")
+    } else {
+        clean_headline
+    };
+    serde_json::json!({
+        "title": title,
+        "body": body,
+        "url": format!("/#gh-inbox/{thread_id}"),
+        "tag": format!("peerswarm-gh-inbox-{thread_id}"),
+    })
+}
+
 /// Deliver a Web Push JSON notification synchronously to all registered subscriptions.
 pub fn send_push_to_all(
     ws: &Workspace,
@@ -512,7 +546,7 @@ fn log_name(tag: &str, ask_id: Option<i64>) -> String {
     if let Some(id) = ask_id {
         return format!("ask #{id}");
     }
-    ["chat", "asking", "budget", "storage", "auth", "test"]
+    ["gh-inbox", "chat", "asking", "budget", "storage", "auth", "test"]
         .into_iter()
         .find(|kind| tag.strip_prefix("peerswarm-").is_some_and(|rest| rest.starts_with(kind)))
         .unwrap_or("other")
@@ -1087,5 +1121,10 @@ mod tests {
             0,
             "push client must never follow any 3xx redirect"
         );
+    }
+
+    #[test]
+    fn gh_inbox_push_tag_maps_to_gh_inbox_log_name() {
+        assert_eq!(log_name("peerswarm-gh-inbox-123456", None), "gh-inbox");
     }
 }

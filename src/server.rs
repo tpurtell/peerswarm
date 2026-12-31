@@ -204,8 +204,16 @@ pub fn run_server(ws: Workspace, opts: ServeOptions) -> Result<()> {
         collector_loop(collector_ws, collector_opts, collector_stop, collector_ver);
     });
 
-    // Read-only GitHub intake is independent of telemetry/watchdog and has bounded requests.
-    if ws.config.github.intake_enabled {
+    // GitHub Inbox v2 (#1696): read-only /notifications worker; when enabled, retires legacy github_intake & poll_watched_repos.
+    if ws.config.github.inbox_v2_enabled {
+        let inbox_ws = ws.clone();
+        let inbox_stop = Arc::clone(&stop);
+        let inbox_ver = Arc::clone(&version);
+        let poll_enabled = opts.enable_gh_watch;
+        thread::spawn(move || {
+            crate::github_inbox::run_loop(&inbox_ws, &inbox_stop, &inbox_ver, poll_enabled)
+        });
+    } else if ws.config.github.intake_enabled {
         let intake_ws = ws.clone();
         let intake_stop = Arc::clone(&stop);
         let poll_enabled = opts.enable_gh_watch;
@@ -743,6 +751,7 @@ fn collector_loop(
     while !stop.load(Ordering::Relaxed) {
         let do_gpu = first_pass || last_gpu.elapsed() >= gpu_every;
         let do_gh_watch = opts.enable_gh_watch
+            && !ws.config.github.inbox_v2_enabled
             && !ws.config.github.intake_enabled
             && !ws.config.github.watch_repos.is_empty()
             && (first_pass || last_gh_watch.elapsed() >= gh_watch_every);
@@ -1561,6 +1570,11 @@ fn handle_request(
                     | "/api/operator/github-intake/work-item"
                     | "/api/operator/github-intake/thread-seen"
                     | "/api/operator/github-intake/clear"
+                    | "/api/operator/github-inbox/action"
+                    | "/api/operator/github-inbox/dismiss"
+                    | "/api/operator/github-inbox/refresh"
+                    | "/api/operator/github-inbox/rules/upsert"
+                    | "/api/operator/github-inbox/rules/delete"
                     | "/api/push/subscribe"
                     | "/api/push/unsubscribe"
                     | "/api/push/status"
@@ -2229,6 +2243,97 @@ fn handle_request(
                     )
                 }
                 Err(e) => write_json_error(&mut stream, 404, &e.to_string()),
+            }
+        }
+        "/api/github-inbox" | "/api/github-inbox/rules" => {
+            if !ws.config.github.inbox_v2_enabled {
+                return write_json_error(&mut stream, 404, "GitHub inbox v2 disabled");
+            }
+            let conn = match db::open_workspace_db(&ws) {
+                Ok(c) => c,
+                Err(_) => return write_json_error(&mut stream, 500, "GitHub inbox storage error"),
+            };
+            if path.ends_with("/rules") {
+                match crate::github_inbox::list_rules(&conn) {
+                    Ok(rules) => {
+                        let body = serde_json::json!({ "rules": rules }).to_string();
+                        write_response_with_opt_cookie(
+                            &mut stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            body.as_bytes(),
+                            accept_gzip,
+                            renew_cookie.as_deref(),
+                        )
+                    }
+                    Err(e) => {
+                        let (status, body) = crate::github_inbox::error_response_parts(&e);
+                        write_response(
+                            &mut stream,
+                            status,
+                            status_reason(status),
+                            "application/json",
+                            body.as_bytes(),
+                        )
+                    }
+                }
+            } else {
+                let view = parse_query_param(query, "view")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "new".to_string());
+                let kind = parse_query_param(query, "kind").filter(|s| !s.is_empty());
+                let repo = parse_query_param(query, "repo").filter(|s| !s.is_empty());
+                let limit = match parse_query_param(query, "limit").filter(|s| !s.is_empty()) {
+                    None => 50usize,
+                    Some(raw) => match raw.parse::<usize>() {
+                        Ok(v) => v,
+                        Err(_) => {
+                            return write_json_error(&mut stream, 400, "invalid integer limit");
+                        }
+                    },
+                };
+                let offset = match parse_query_param(query, "offset").filter(|s| !s.is_empty()) {
+                    None => 0usize,
+                    Some(raw) => match raw.parse::<usize>() {
+                        Ok(v) => v,
+                        Err(_) => {
+                            return write_json_error(&mut stream, 400, "invalid integer offset");
+                        }
+                    },
+                };
+                match crate::github_inbox::list_inbox(
+                    &conn,
+                    &ws.config.github,
+                    &view,
+                    kind.as_deref(),
+                    repo.as_deref(),
+                    limit,
+                    offset,
+                ) {
+                    Ok(resp) => {
+                        let body = serde_json::to_string(&resp)?;
+                        write_response_with_opt_cookie(
+                            &mut stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            body.as_bytes(),
+                            accept_gzip,
+                            renew_cookie.as_deref(),
+                        )
+                    }
+                    Err(e) => {
+                        let (status, body) = crate::github_inbox::error_response_parts(&e);
+                        write_response(
+                            &mut stream,
+                            status,
+                            status_reason(status),
+                            "application/json",
+                            body.as_bytes(),
+                        )
+                    }
+                }
             }
         }
         "/api/github-intake" | "/api/github-intake/entry" |
@@ -3922,7 +4027,10 @@ fn build_snapshot_variant(ws: &Workspace, variant: snapshot_hub::Variant) -> Res
     if ws.config.dashboard.parsed_public_origin().is_some() {
         capabilities.push("auth.passkey");
     }
-    if ws.config.github.intake_enabled {
+    if ws.config.github.inbox_v2_enabled {
+        capabilities.push(crate::github_inbox::CAPABILITY_V2);
+        capabilities.push(crate::github_inbox::CAPABILITY_RULES);
+    } else if ws.config.github.intake_enabled {
         capabilities.push("github.intake");
         capabilities.push("github.intake.threads");
         capabilities.push("github.intake.filters");
@@ -3940,9 +4048,16 @@ fn build_snapshot_variant(ws: &Workspace, variant: snapshot_hub::Variant) -> Res
             capabilities.push("reviews.ocr_fallback");
         }
     }
-    let github_intake=if ws.config.github.intake_enabled{
+    let github_inbox = if ws.config.github.inbox_v2_enabled {
+        Some(crate::github_inbox::snapshot_summary(&conn, &ws.config.github)?)
+    } else {
+        None
+    };
+    let github_intake = if ws.config.github.intake_enabled && !ws.config.github.inbox_v2_enabled {
         Some(crate::github_intake::tile_counts(&conn)?)
-    }else{None};
+    } else {
+        None
+    };
     let colab = crate::colab::build_colab_overview(ws, &conn)?;
     let ocr_overview = crate::ocr::build_ocr_overview(ws, &conn)?;
 
@@ -3991,6 +4106,7 @@ fn build_snapshot_variant(ws: &Workspace, variant: snapshot_hub::Variant) -> Res
         "ocr": ocr_overview,
     });
     payload["host_cleanup"] = host_cleanup;
+    payload["github_inbox"] = serde_json::to_value(&github_inbox)?;
     if slim {
         apply_slim_transform(&mut payload, include_series);
     }
@@ -4026,7 +4142,11 @@ fn change_fingerprint(conn: &Connection) -> String {
                         COALESCE(SUM(status = 'running'), 0) || ':' || COALESCE(SUM(status = 'queued'), 0) FROM jobs) || '/' ||
                 (SELECT COALESCE(MAX(seq), 0) || ':' || COUNT(granted_at) || ':' || COUNT(released_at) FROM resource_tickets) || '/' ||
                 (SELECT COUNT(*) || ':' || COALESCE(MAX(drained_at), '') FROM resource_drains) || '/' ||
-                (SELECT COALESCE(value, '') FROM schema_meta WHERE key = 'pools_active')",
+                (SELECT COALESCE(value, '') FROM schema_meta WHERE key = 'pools_active') || '/' ||
+                (SELECT COUNT(*) || ':' || COALESCE(MAX(seq), 0) FROM github_inbox) || '/' ||
+                (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), '') FROM github_inbox_rules) || '/' ||
+                COALESCE((SELECT value FROM schema_meta WHERE key = 'gh_inbox_poll_status'), '') || ':' ||
+                COALESCE((SELECT value FROM schema_meta WHERE key = 'gh_inbox_last_poll_at'), '')",
         [],
         |r| r.get::<_, String>(0),
     )
@@ -4709,6 +4829,160 @@ fn handle_operator_post(
                         500
                     };
                     write_json_error(stream, status, &msg)
+                }
+            }
+        }
+        "/api/operator/github-inbox/action" => {
+            if !ws.config.github.inbox_v2_enabled {
+                return write_json_error(stream, 404, "GitHub inbox v2 disabled");
+            }
+            let req = match serde_json::from_value::<crate::github_inbox::ActionRequest>(v) {
+                Ok(r) => r,
+                Err(e) => {
+                    return write_json_error(stream, 400, &format!("invalid action request: {e}"));
+                }
+            };
+            let snapshot_id = next_snapshot_id();
+            match crate::github_inbox::apply_action(ws, &mut conn, req, snapshot_id, chrono::Utc::now()) {
+                Ok(resp) => {
+                    version.fetch_add(1, Ordering::Relaxed);
+                    let body = serde_json::to_string(&resp)?;
+                    write_response_with_opt_cookie(
+                        stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                        renew_cookie,
+                    )
+                }
+                Err(e) => {
+                    let (status, body) = crate::github_inbox::error_response_parts(&e);
+                    write_response(stream, status, status_reason(status), "application/json", body.as_bytes())
+                }
+            }
+        }
+        "/api/operator/github-inbox/dismiss" => {
+            if !ws.config.github.inbox_v2_enabled {
+                return write_json_error(stream, 404, "GitHub inbox v2 disabled");
+            }
+            let req = match serde_json::from_value::<crate::github_inbox::DismissRequest>(v) {
+                Ok(r) => r,
+                Err(e) => {
+                    return write_json_error(stream, 400, &format!("invalid dismiss request: {e}"));
+                }
+            };
+            let snapshot_id = next_snapshot_id();
+            match crate::github_inbox::dismiss(&mut conn, req, snapshot_id, chrono::Utc::now()) {
+                Ok(resp) => {
+                    version.fetch_add(1, Ordering::Relaxed);
+                    let body = serde_json::to_string(&resp)?;
+                    write_response_with_opt_cookie(
+                        stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                        renew_cookie,
+                    )
+                }
+                Err(e) => {
+                    let (status, body) = crate::github_inbox::error_response_parts(&e);
+                    write_response(stream, status, status_reason(status), "application/json", body.as_bytes())
+                }
+            }
+        }
+        "/api/operator/github-inbox/refresh" => {
+            if !ws.config.github.inbox_v2_enabled {
+                return write_json_error(stream, 404, "GitHub inbox v2 disabled");
+            }
+            match crate::github_inbox::manual_refresh(ws, &mut conn, chrono::Utc::now()) {
+                Ok(resp) => {
+                    version.fetch_add(1, Ordering::Relaxed);
+                    let body = serde_json::to_string(&resp)?;
+                    write_response_with_opt_cookie(
+                        stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                        renew_cookie,
+                    )
+                }
+                Err(e) => {
+                    let (status, body) = crate::github_inbox::error_response_parts(&e);
+                    write_response(stream, status, status_reason(status), "application/json", body.as_bytes())
+                }
+            }
+        }
+        "/api/operator/github-inbox/rules/upsert" => {
+            if !ws.config.github.inbox_v2_enabled {
+                return write_json_error(stream, 404, "GitHub inbox v2 disabled");
+            }
+            let req = match serde_json::from_value::<crate::github_inbox::UpsertRuleRequest>(v) {
+                Ok(r) => r,
+                Err(e) => {
+                    return write_json_error(stream, 400, &format!("invalid rule upsert request: {e}"));
+                }
+            };
+            let snapshot_id = next_snapshot_id();
+            match crate::github_inbox::upsert_rule(
+                &mut conn,
+                req,
+                "operator-ui",
+                snapshot_id,
+                chrono::Utc::now(),
+            ) {
+                Ok(resp) => {
+                    version.fetch_add(1, Ordering::Relaxed);
+                    let body = serde_json::to_string(&resp)?;
+                    write_response_with_opt_cookie(
+                        stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                        renew_cookie,
+                    )
+                }
+                Err(e) => {
+                    let (status, body) = crate::github_inbox::error_response_parts(&e);
+                    write_response(stream, status, status_reason(status), "application/json", body.as_bytes())
+                }
+            }
+        }
+        "/api/operator/github-inbox/rules/delete" => {
+            if !ws.config.github.inbox_v2_enabled {
+                return write_json_error(stream, 404, "GitHub inbox v2 disabled");
+            }
+            let req = match serde_json::from_value::<crate::github_inbox::DeleteRuleRequest>(v) {
+                Ok(r) => r,
+                Err(e) => {
+                    return write_json_error(stream, 400, &format!("invalid rule delete request: {e}"));
+                }
+            };
+            let snapshot_id = next_snapshot_id();
+            match crate::github_inbox::delete_rule(&mut conn, req, snapshot_id) {
+                Ok(resp) => {
+                    version.fetch_add(1, Ordering::Relaxed);
+                    let body = serde_json::to_string(&resp)?;
+                    write_response_with_opt_cookie(
+                        stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                        renew_cookie,
+                    )
+                }
+                Err(e) => {
+                    let (status, body) = crate::github_inbox::error_response_parts(&e);
+                    write_response(stream, status, status_reason(status), "application/json", body.as_bytes())
                 }
             }
         }
@@ -7192,6 +7466,10 @@ mod tests {
         step("INSERT INTO resource_tickets (resources_json, state, pid, pid_start_ticks, created_at) VALUES ('[\"sparks\"]', 'queued', 1, 1, 'a')");
         step("UPDATE resource_tickets SET state = 'held', granted_at = 'b'");
         step("UPDATE resource_tickets SET state = 'released', released_at = 'c'");
+        step("INSERT INTO github_inbox (thread_id, repo, subject_type, number, subject_title, kind, html_url, latest_ext_author, latest_ext_ts, latest_ext_revision, latest_ext_excerpt, status, is_new, seq, updated_at) VALUES ('t1', 'o/r', 'PullRequest', 1, 'T', 'outbound_pr_review', 'https://github.com/o/r/pull/1', 'ext', '2026-12-31T00:00:00Z', 'rev1', 'hi', 'new', 1, 1, '2026-12-31T00:00:00Z')");
+        step("UPDATE github_inbox SET status = 'dismissed', is_new = 0, seq = 2 WHERE thread_id = 't1'");
+        step("INSERT INTO github_inbox_rules (repo, author_login, author_id, scope, enabled, guidance, created_at, updated_at, updated_by) VALUES ('o/r', 'ext', 123, 'outbound_pr', 1, 'fix it', '2026-12-31T00:00:00Z', '2026-12-31T00:00:00Z', 'cli')");
+        step("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('gh_inbox_poll_status', 'missing_scope')");
     }
 
     /// #543 (reviews #1495 finding 8, #1496 finding 2): `/api/history` pages come from SQLite (status, cursor, order and

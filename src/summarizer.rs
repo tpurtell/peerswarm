@@ -1525,6 +1525,30 @@ pub fn call_utility_json_with_fallback(
     max_tokens: u32,
     timeout_secs: u64,
 ) -> Result<serde_json::Value> {
+    call_utility_json_with_fallback_with_model(
+        ws,
+        conn,
+        area,
+        sub_kind,
+        system_prompt,
+        user_prompt,
+        max_tokens,
+        timeout_secs,
+    )
+    .map(|(v, _)| v)
+}
+
+/// Same as `call_utility_json_with_fallback`, also returning the exact model identifier that succeeded.
+pub fn call_utility_json_with_fallback_with_model(
+    ws: &Workspace,
+    conn: &Connection,
+    area: &str,
+    sub_kind: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_tokens: u32,
+    timeout_secs: u64,
+) -> Result<(serde_json::Value, String)> {
     let routes = available_routes(ws);
     if routes.is_empty() {
         bail!("no DeepSeek utility LLM routes configured");
@@ -1608,7 +1632,7 @@ pub fn call_utility_json_with_fallback(
                             None,
                             None,
                         );
-                        return Ok(parsed);
+                        return Ok((parsed, route.model.to_string()));
                     }
                     Err(err) => {
                         let _ = record_utility_usage(

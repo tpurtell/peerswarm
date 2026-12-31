@@ -1418,6 +1418,43 @@ pub enum ArtifactCmd {
 pub enum GhCmd {
     /// Check GitHub CLI auth & connectivity (non-blocking)
     Status,
+    /// List or inspect GitHub Inbox v2 cards (local SQLite cache, zero network)
+    Inbox {
+        /// Filter view: new | dispatched | all
+        #[arg(long, default_value = "new")]
+        view: String,
+        /// Optional kind filter (outbound_pr_review|outbound_issue_reply|inbound_pr|inbound_issue|mention)
+        #[arg(long)]
+        kind: Option<String>,
+        /// Optional repo filter (owner/repo)
+        #[arg(long)]
+        repo: Option<String>,
+        /// Inspect a single thread card by thread_id
+        #[arg(long)]
+        thread: Option<String>,
+        /// Maximum cards to return (1..=100)
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Manage GitHub Inbox v2 auto-handle rules (exact repo + immutable author_id)
+    Rule {
+        #[command(subcommand)]
+        cmd: GhRuleCmd,
+    },
+    /// Register a GitHub comment/review posted by an agent under TJ's account and re-queue thread recheck
+    Posted {
+        /// Canonical GitHub comment/review URL or key (e.g. https://github.com/o/r/pull/42#issuecomment-123 or issue_comment:123)
+        target: String,
+        /// Coordinator peer that posted the comment (e.g. agy, claude, codex)
+        #[arg(long)]
+        peer: String,
+        /// Repository (owner/repo); required only when target is a bare key without URL/prefix
+        #[arg(long)]
+        repo: Option<String>,
+        /// Issue/PR number; required only when target is a bare key without URL/prefix
+        #[arg(long)]
+        number: Option<i64>,
+    },
     /// List cached read-only GitHub intake (does not call GitHub)
     Intake {
         #[arg(long)]
@@ -1477,8 +1514,63 @@ pub enum GhCmd {
         /// File with public PR body (required for local-only intake items).
         #[arg(long)]
         body_file: Option<PathBuf>,
+        /// Create as draft PR
         #[arg(long)]
         draft: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GhRuleCmd {
+    /// List all configured GitHub Inbox v2 auto-handle rules
+    List,
+    /// Create or update an auto-handle rule (resolves & enforces immutable GitHub author_id)
+    Set {
+        /// Exact GitHub repository (owner/repo, no wildcards)
+        #[arg(long)]
+        repo: String,
+        /// Exact GitHub login (no wildcards)
+        #[arg(long)]
+        author: String,
+        /// Optional numeric GitHub author_id (resolved via GET /users/<login> if omitted)
+        #[arg(long)]
+        author_id: Option<i64>,
+        /// Scope: outbound_pr | outbound_issue | inbound_pr | inbound_issue | any
+        #[arg(long, default_value = "outbound_pr")]
+        scope: String,
+        /// Standing operator guidance for auto-handle dispatches (1..=2000 chars)
+        #[arg(long)]
+        guidance: String,
+        /// Create or update the rule in disabled state
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// Enable an existing rule by --id or (--repo + --author)
+    Enable {
+        #[arg(long)]
+        id: Option<i64>,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        author: Option<String>,
+    },
+    /// Disable an existing rule by --id or (--repo + --author)
+    Disable {
+        #[arg(long)]
+        id: Option<i64>,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        author: Option<String>,
+    },
+    /// Remove an existing rule by --id or (--repo + --author)
+    Rm {
+        #[arg(long)]
+        id: Option<i64>,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        author: Option<String>,
     },
 }
 
