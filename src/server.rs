@@ -2279,38 +2279,50 @@ fn handle_request(
                     }
                 }
             } else {
-                let view = parse_query_param(query, "view")
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "new".to_string());
-                let kind = parse_query_param(query, "kind").filter(|s| !s.is_empty());
-                let repo = parse_query_param(query, "repo").filter(|s| !s.is_empty());
-                let limit = match parse_query_param(query, "limit").filter(|s| !s.is_empty()) {
-                    None => 50usize,
-                    Some(raw) => match raw.parse::<usize>() {
-                        Ok(v) => v,
-                        Err(_) => {
-                            return write_json_error(&mut stream, 400, "invalid integer limit");
-                        }
-                    },
+                let res = if let Some(tid) =
+                    parse_query_param(query, "thread_id").filter(|s| !s.is_empty())
+                {
+                    crate::github_inbox::lookup_inbox_thread(&conn, &ws.config.github, &tid)
+                } else {
+                    let view = parse_query_param(query, "view")
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "new".to_string());
+                    let kind = parse_query_param(query, "kind").filter(|s| !s.is_empty());
+                    let repo = parse_query_param(query, "repo").filter(|s| !s.is_empty());
+                    let limit = match parse_query_param(query, "limit").filter(|s| !s.is_empty()) {
+                        None => 50usize,
+                        Some(raw) => match raw.parse::<usize>() {
+                            Ok(v) => v,
+                            Err(_) => {
+                                return write_json_error(&mut stream, 400, "invalid integer limit");
+                            }
+                        },
+                    };
+                    let offset = match parse_query_param(query, "offset").filter(|s| !s.is_empty())
+                    {
+                        None => 0usize,
+                        Some(raw) => match raw.parse::<usize>() {
+                            Ok(v) => v,
+                            Err(_) => {
+                                return write_json_error(
+                                    &mut stream,
+                                    400,
+                                    "invalid integer offset",
+                                );
+                            }
+                        },
+                    };
+                    crate::github_inbox::list_inbox(
+                        &conn,
+                        &ws.config.github,
+                        &view,
+                        kind.as_deref(),
+                        repo.as_deref(),
+                        limit,
+                        offset,
+                    )
                 };
-                let offset = match parse_query_param(query, "offset").filter(|s| !s.is_empty()) {
-                    None => 0usize,
-                    Some(raw) => match raw.parse::<usize>() {
-                        Ok(v) => v,
-                        Err(_) => {
-                            return write_json_error(&mut stream, 400, "invalid integer offset");
-                        }
-                    },
-                };
-                match crate::github_inbox::list_inbox(
-                    &conn,
-                    &ws.config.github,
-                    &view,
-                    kind.as_deref(),
-                    repo.as_deref(),
-                    limit,
-                    offset,
-                ) {
+                match res {
                     Ok(resp) => {
                         let body = serde_json::to_string(&resp)?;
                         write_response_with_opt_cookie(

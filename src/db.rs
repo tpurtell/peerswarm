@@ -1402,7 +1402,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     open_db_for_version(path, SCHEMA_VERSION)
 }
 
-fn open_db_for_version(path: &Path, target_version: &str) -> Result<Connection> {
+pub(crate) fn open_db_for_version(path: &Path, target_version: &str) -> Result<Connection> {
     open_db_for_version_with_busy_timeout(path, target_version, DEFAULT_SQLITE_BUSY_TIMEOUT)
 }
 

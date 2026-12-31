@@ -44307,8 +44307,55 @@ inbox_owned_repos = ["tpurtell/cuteafd"]
     assert_eq!(st_ok, 200);
     assert_eq!(b_ok["ok"], true);
     assert_eq!(b_ok["already_received"], false);
+    assert_eq!(b_ok["item"]["is_new"], false);
+    assert_eq!(b_ok["item"]["action_state"], "dispatched:land");
     let mid = b_ok["mail_id"].as_i64().unwrap();
     assert!(mid > 0);
+
+    // Handoff immediately drops card from view=new & new_count and surfaces it in view=handed_off & view=dispatched (#56098 #1)!
+    let (st_after_new, b_after_new) = req(addr, "GET", "/api/github-inbox?view=new&limit=10", &tok_hdr, None);
+    assert_eq!(st_after_new, 200);
+    assert_eq!(b_after_new["counts"]["new"], 1);
+    assert_eq!(b_after_new["items"].as_array().unwrap().len(), 1);
+    assert_eq!(b_after_new["items"][0]["thread_id"], "t-out");
+
+    for ho_view in ["handed_off", "dispatched"] {
+        let (st_ho, b_ho) = req(
+            addr,
+            "GET",
+            &format!("/api/github-inbox?view={ho_view}&limit=10"),
+            &tok_hdr,
+            None,
+        );
+        assert_eq!(st_ho, 200);
+        assert_eq!(b_ho["items"].as_array().unwrap().len(), 1);
+        assert_eq!(b_ho["items"][0]["thread_id"], "t-in");
+    }
+
+    // Single-card lookup GET /api/github-inbox?thread_id=... ignores view filter and hits cards in any view/page (#56098 #2)!
+    let (st_tid, b_tid) = req(
+        addr,
+        "GET",
+        "/api/github-inbox?view=new&limit=1&thread_id=t-in",
+        &tok_hdr,
+        None,
+    );
+    assert_eq!(st_tid, 200);
+    assert_eq!(b_tid["items"].as_array().unwrap().len(), 1);
+    assert_eq!(b_tid["items"][0]["thread_id"], "t-in");
+    assert_eq!(b_tid["more"], false);
+    assert_eq!(b_tid["counts"]["new"], 1);
+
+    let (st_tid_miss, b_tid_miss) = req(
+        addr,
+        "GET",
+        "/api/github-inbox?thread_id=does-not-exist",
+        &tok_hdr,
+        None,
+    );
+    assert_eq!(st_tid_miss, 200);
+    assert_eq!(b_tid_miss["items"].as_array().unwrap().len(), 0);
+    assert_eq!(b_tid_miss["more"], false);
 
     let (st_dup, b_dup) = req(
         addr,
@@ -44379,6 +44426,26 @@ inbox_owned_repos = ["tpurtell/cuteafd"]
     assert!(b_cd["retry_after_secs"].as_u64().unwrap() >= 1);
 
     // 8. Dismiss via session cookie + X-PeerSwarm-Session: 1 (passes CSRF) + bulk dismiss.
+    // Insert a fresh third active card so bulk dismiss still exercises dismissing a remaining `new` card
+    // after `t-in` already left `view=new` via `land` handoff!
+    {
+        let conn = db::open_workspace_db(&ws).unwrap();
+        conn.execute(
+            "INSERT INTO github_inbox (
+                thread_id, repo, subject_type, number, subject_title, thread_state, kind, html_url,
+                latest_ext_author, latest_ext_author_id, latest_ext_ts, latest_ext_revision,
+                latest_ext_excerpt, status, is_new, summary_status, summary_revision, summary_headline,
+                summary_bullets_json, suggested_action, seeded, seq, updated_at
+             ) VALUES (
+                't-bulk', 'Morrowmake/fitq', 'Issue', 99, 'Bulk dismiss target', 'open', 'outbound_issue_reply',
+                'https://github.com/Morrowmake/fitq/issues/99', 'Morrowmake', 300,
+                '2026-12-31T00:09:00Z', 'rev-bulk-1', 'Question', 'new', 1, 'ready', 'rev-bulk-1',
+                'Bulk target', '[]', 'fyi', 0, 50, '2026-12-31T00:09:00Z'
+             )",
+            [],
+        )
+        .unwrap();
+    }
     let cookie_csrf = format!("Cookie: {cookie_pair}\r\nX-PeerSwarm-Session: 1\r\n");
     let (st_d1, b_d1) = req(
         addr,
@@ -44416,7 +44483,7 @@ inbox_owned_repos = ["tpurtell/cuteafd"]
     let out_inbox = run_cli(&["gh", "inbox", "--view", "all", "--json"]);
     assert!(out_inbox.status.success(), "{}", String::from_utf8_lossy(&out_inbox.stderr));
     let parsed_inbox: Value = serde_json::from_slice(&out_inbox.stdout).unwrap();
-    assert_eq!(parsed_inbox["items"].as_array().unwrap().len(), 2);
+    assert_eq!(parsed_inbox["items"].as_array().unwrap().len(), 3);
 
     let out_posted = run_cli(&[
         "gh",
