@@ -17,18 +17,19 @@ const helpers = part('function esc(s) {', '\n}\n') + part('function ms(iso) {', 
 
 const SHA = '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b';
 const card = (o = {}) => Object.assign({
-  thread_id: '101', repo: 'Morrowmake/fitq', subject_type: 'PullRequest', number: 42, subject_title: 'Add H_out upper-triangle exporter', thread_state: 'open', kind: 'outbound_pr_review',
-  html_url: 'https://github.com/Morrowmake/fitq/pull/42#pullrequestreview-999', pr_head_sha: SHA, latest_ext_author: 'Morrowmake', latest_ext_author_id: 12345, latest_ext_ts: '2026-12-31T00:20:00Z',
+  thread_id: '101', repo: 'example-org/tool', subject_type: 'PullRequest', number: 42, subject_title: 'Add H_out upper-triangle exporter', thread_state: 'open', kind: 'outbound_pr_review',
+  html_url: 'https://github.com/example-org/tool/pull/42#pullrequestreview-999', pr_head_sha: SHA, latest_ext_author: 'sample-dev', latest_ext_author_id: 12345, latest_ext_ts: '2026-12-31T00:20:00Z',
   latest_ext_revision: 'a1b2c3', status: 'new', is_new: true, cleared_reason: null, agent_replied_by: null, agent_replied_at: null, agent_answered_current: false,
   summary: { status: 'ready', headline: 'Requested unit test for empty H_out edge case', bullets: ['Asks for empty-layer guard'], suggested_action: 'fix', model: 'm' },
-  action_state: null, action_mail_id: null, matched_rule: null, auto_dispatch_due_at: null, chat_seed: 'Re: Morrowmake/fitq#42\nhttps://github.com/Morrowmake/fitq/pull/42#pullrequestreview-999\n\n',
+  action_state: null, action_mail_id: null, matched_rule: null, auto_dispatch_due_at: null, chat_seed: 'Re: example-org/tool#42\nhttps://github.com/example-org/tool/pull/42#pullrequestreview-999\n\n',
 }, o);
 
 // One page: its snapshot, what the server answers, and everything the inbox did.
-function world({ caps = ['github.inbox.v2', 'github.inbox.rules'], inbox = { enabled: true, new_count: 1, seq: 42, poll_status: 'ok', rules_enabled_count: 0 }, items = [card()], undo = 1, answer } = {}) {
+function world({ ls = {}, caps = ['github.inbox.v2', 'github.inbox.rules'], inbox = { enabled: true, new_count: 1, seq: 42, poll_status: 'ok', rules_enabled_count: 0 }, items = [card()], undo = 1, answer } = {}) {
   const w = { posts: [], gets: [], toasts: [], timers: [], html: {}, chats: [], drafts: {}, sheet: null };
   const el = { dataset: {}, contains: () => false, querySelectorAll: () => [], querySelector: () => null };
   const ctx = {
+    LS: { get: (k, d) => (k in ls ? JSON.parse(ls[k]) : d), set: (k, v) => { ls[k] = JSON.stringify(v); } },
     SNAP: { capabilities: caps, github_inbox: inbox, master: 'agy', peers: [{ id: 'agy' }, { id: 'claude' }] }, UI: { undo }, DRAFTS: w.drafts, DOC: null, CHAT_PEER: null, CHEV: '<chev>',
     cap: (n) => ctx.SNAP.capabilities.includes(n), peerOf: (id) => ctx.SNAP.peers.find(p => p.id === id) || null, clock: () => '14:32', isUnlocked: () => true,
     $: (id) => id === 'composeBody' ? null : el, put: (id, html) => { const ch = w.html[id] !== html; w.html[id] = html; return ch; }, holdsFocus: () => false,
@@ -76,7 +77,7 @@ let n = 0; const ok = (name) => { n++; console.log('ok   ' + name); };
   for (const bad of ['http://github.com/a/b', 'https://github.com.evil.example/a', 'https://evil.example/github.com/', 'https://user@github.com/a', 'https://github.com:444/a', 'https://www.github.com/a/b', 'javascript:alert(1)', '//github.com/a', 'https://gist.github.com/a', '', null, undefined, 5, {}])
     assert.equal(w.ghxUrl(bad), '', 'refused: ' + JSON.stringify(bad));
   const html = w.ghxRowHtml(card());
-  assert.match(html, /<a class="ghx-go" href="https:\/\/github\.com\/Morrowmake\/fitq\/pull\/42#pullrequestreview-999" target="_blank" rel="noopener noreferrer"/);
+  assert.match(html, /<a class="ghx-go" href="https:\/\/github\.com\/example-org\/tool\/pull\/42#pullrequestreview-999" target="_blank" rel="noopener noreferrer"/);
   for (const bad of ['javascript:alert(1)', 'https://github.com.evil.example/x']) assert.ok(!w.ghxRowHtml(card({ html_url: bad })).includes('<a '), 'no link is drawn for ' + bad);
   ok('the link is https://github.com/ only, in a new tab, noopener noreferrer; anything else gets no link');
 }
@@ -165,8 +166,21 @@ let n = 0; const ok = (name) => { n++; console.log('ok   ' + name); };
   let w = await loaded({ items: [pr], answer: (m, p, b) => m === 'POST' ? { status: 200, body: { ok: true, mail_id: 9, item: Object.assign({}, pr, { action_state: 'dispatched:' + b.action }) } } : null });
   w.ghxPress('101', 'fix'); await tick();
   assert.deepEqual(w.posts[0], { path: '/api/operator/github-inbox/action', body: { thread_id: '101', ext_revision: 'a1b2c3', action: 'fix', request_id: 'rid-1' } });
-  assert.equal(w.GHX.lists.new.items[0].action_state, 'dispatched:fix');
-  assert.equal(w.toasts.at(-1).text, 'Sent to agy: fix.');
+  assert.equal(w.toasts.at(-1).text, 'Sent to agy: fix. It is under Handed off.');
+  assert.equal(w.ghxShown('new').length, 0, 'handed off: it leaves New at once');
+  assert.deepEqual([w.ghxCount(), w.ctx.SNAP.github_inbox.new_count], [1, 1], 'a server that still counts it as new keeps its number: the server\'s count wins');
+  assert.equal(w.GHX.lists.new.asked === undefined || w.GHX.lists.dispatched.asked === undefined, true, 'Handed off is read again');
+  w.ctx.SNAP.github_inbox.seq = 43; w.ghxSync(); await tick();   // the server still lists it under New
+  assert.equal(w.GHX.lists.new.items.length, 1); assert.equal(w.ghxShown('new').length, 0, 'and it stays out of New after the list is read again');
+  { const ls = {}; const a = await loaded({ ls, items: [pr] }); await a.ghxSend('101', 'fix', '');
+    const b = await loaded({ ls, items: [pr] }); assert.equal(b.ghxShown('new').length, 0, 'also after the page is loaded again on this device');
+    const c = await loaded({ ls, items: [Object.assign({}, pr, { latest_ext_revision: 'newer', action_state: 'dispatched:fix' })] });
+    assert.equal(c.ghxShown('new').length, 1, 'something new on the thread brings it back under New'); }
+  { const moved = await loaded({ items: [pr], answer: (m, p, b) => m === 'POST' ? { status: 200, body: { ok: true, mail_id: 9, item: Object.assign({}, pr, { is_new: false, action_state: 'dispatched:' + b.action }) } } : null });
+    await moved.ghxSend('101', 'reject', '');
+    assert.deepEqual([moved.ghxShown('new').length, moved.ghxCount()], [0, 0], 'a server that takes it out of New itself: its answer is taken over at once'); }
+  { const other = await loaded({ items: [Object.assign({}, pr, { action_state: 'dispatched:fix' })] });
+    assert.equal(other.ghxShown('new').length, 1, 'an item the server lists under New that was not handed off here is shown, dimmed'); }
 
   w = await loaded({ items: [pr] });
   w.ghxPress('101', 'land'); await tick();
@@ -193,7 +207,7 @@ let n = 0; const ok = (name) => { n++; console.log('ok   ' + name); };
   await w.ghxSend('101', 'fix', '');
   assert.equal(w.GHX.lists.new.items[0].latest_ext_revision, 'zzz', 'a stale press shows the item as it is now');
   assert.match(w.toasts.at(-1).text, /changed on GitHub\. Nothing was sent/);
-  ok('fix is one press; land and reject ask once more; land carries expected_head_sha; 409 shows the new state');
+  ok('fix is one press; land and reject ask once more; land carries expected_head_sha; a handed-off item leaves New; 409 shows the new state');
 }
 
 // ---------- Chat ----------
@@ -235,7 +249,7 @@ let n = 0; const ok = (name) => { n++; console.log('ok   ' + name); };
   w = await loaded({ undo: 0, answer: (m) => m === 'POST' ? { status: 409, body: { error: 'stale', code: 'stale_revision', item: newer } } : null });
   w.ghxDismiss('101'); assert.equal(w.ghxShown('new').length, 0); await tick();
   assert.deepEqual(w.ghxShown('new').map(i => i.latest_ext_revision), ['zzz'], 'refused as stale: back, in its new state');
-  assert.match(w.toasts.at(-1).text, /Something new arrived on Morrowmake\/fitq#42, so it is back/);
+  assert.match(w.toasts.at(-1).text, /Something new arrived on example-org\/tool#42, so it is back/);
   w = await loaded({ undo: 0, answer: (m) => m === 'POST' ? { status: 500, body: { error: 'boom' } } : null });
   w.ghxDismiss('101'); await tick();
   assert.equal(w.ghxShown('new').length, 1, 'a failed dismiss puts the row back');
@@ -249,17 +263,17 @@ let n = 0; const ok = (name) => { n++; console.log('ok   ' + name); };
   const w = await loaded({ items: [card({ kind: 'inbound_pr' })] });
   w.ghxRuleFor('101');
   const f = w.GHX.form;
-  assert.deepEqual([f.repo, f.author_login, f.author_id, f.scope, f.enabled, f.id], ['Morrowmake/fitq', 'Morrowmake', 12345, 'inbound_pr', true, null], 'the shortcut fills in repository, author, author id and scope');
+  assert.deepEqual([f.repo, f.author_login, f.author_id, f.scope, f.enabled, f.id], ['example-org/tool', 'sample-dev', 12345, 'inbound_pr', true, null], 'the shortcut fills in repository, author, author id and scope');
   for (const [kind, scope] of [['outbound_pr_review', 'outbound_pr'], ['outbound_issue_reply', 'outbound_issue'], ['inbound_issue', 'inbound_issue'], ['mention', 'any']]) { w.ghxRuleNew(card({ kind })); assert.equal(w.GHX.form.scope, scope); }
   assert.equal(typeof w.ghxRuleBody(Object.assign({}, f, { guidance: '' })), 'string', 'guidance is required');
   assert.equal(typeof w.ghxRuleBody(Object.assign({}, f, { guidance: 'x', repo: 'norepo' })), 'string');
-  assert.deepEqual(J(w.ghxRuleBody(Object.assign({}, f, { guidance: ' do it ' }))), { repo: 'Morrowmake/fitq', author_login: 'Morrowmake', scope: 'inbound_pr', enabled: true, guidance: 'do it', author_id: 12345 });
+  assert.deepEqual(J(w.ghxRuleBody(Object.assign({}, f, { guidance: ' do it ' }))), { repo: 'example-org/tool', author_login: 'sample-dev', scope: 'inbound_pr', enabled: true, guidance: 'do it', author_id: 12345 });
   assert.equal('author_id' in w.ghxRuleBody(Object.assign({}, f, { guidance: 'x', author_login: '@someone-else' })), false, 'another name is looked up by the server, not sent with this one\'s id');
-  const rule = { id: 7, repo: 'Morrowmake/fitq', author_login: 'Morrowmake', author_id: 12345, scope: 'outbound_pr', enabled: true, guidance: 'g' };
+  const rule = { id: 7, repo: 'example-org/tool', author_login: 'sample-dev', author_id: 12345, scope: 'outbound_pr', enabled: true, guidance: 'g' };
   const e = await loaded({ items: [card({ matched_rule: rule })] });
   e.ghxRuleFor('101'); assert.deepEqual([e.GHX.form.id, e.GHX.form.fixed], [7, true], 'an item that already has a rule opens that rule');
   e.GHX.rules.list = [rule]; e.GHX_ACT['ghx-rule-toggle']({ id: '7' }, {}); await tick();
-  assert.deepEqual(e.posts[0], { path: '/api/operator/github-inbox/rules/upsert', body: { repo: 'Morrowmake/fitq', author_login: 'Morrowmake', author_id: 12345, scope: 'outbound_pr', enabled: false, guidance: 'g' } });
+  assert.deepEqual(e.posts[0], { path: '/api/operator/github-inbox/rules/upsert', body: { repo: 'example-org/tool', author_login: 'sample-dev', author_id: 12345, scope: 'outbound_pr', enabled: false, guidance: 'g' } });
   e.GHX_ACT['ghx-rule-edit']({ id: '7' }); e.GHX_ACT['ghx-rule-del'](); assert.equal(e.posts.length, 1, 'delete asks once more'); e.GHX_ACT['ghx-rule-del-yes'](); await tick();
   assert.deepEqual(e.posts[1], { path: '/api/operator/github-inbox/rules/delete', body: { id: 7 } });
   const bad = await loaded({ answer: (m) => m === 'POST' ? { status: 422, body: { error: 'x', code: 'unresolvable_author_id' } } : null });

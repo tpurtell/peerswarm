@@ -1076,6 +1076,7 @@
      right end is the way to GitHub. Everything else appears only on the one row that is open. */
   .ghx { border-bottom: 1px solid var(--line); min-width: 0; }
   #needsCard:has(.ghx-list) .allclear { display: none; }   /* new items on GitHub: Needs you does not also say that nothing needs you */
+  .toast .btn { min-height: 44px; margin: -4px 0; }   /* 44 px to press; the margin keeps every toast the height it had */
   .ghx-h { display: flex; align-items: center; gap: 9px; padding: 0 14px; min-height: 48px; min-width: 0; cursor: pointer; }
   .ghx-h:hover, .ghx-m:hover, .ghx-go:hover, .ghx-more:hover { background: var(--surf2); }
   .ghx-h .xp-chev, .ghx-more .xp-chev { margin-top: 0; display: flex; }
@@ -8780,7 +8781,7 @@ const GHX = {
   rids: {},            // one request id per press, kept while that same press may be sent again
   hidden: new Set(),   // dismissed here and not yet confirmed by the server
   pending: [],         // dismissals inside their undo window
-  counts: null, hideAll: false, kept: null, refreshing: false, want: null, wantAll: false, note: '', dirty: false, focus: '',
+  counts: null, hideAll: false, sent: {}, refreshing: false, want: null, wantAll: false, note: '', dirty: false, focus: '',
   rules: { list: null, loading: false, error: '' }, form: null,
 };
 function ghxSnap() { return (SNAP && SNAP.github_inbox) || {}; }
@@ -8805,7 +8806,7 @@ function ghxStates(it) {
   const out = [], m = ghxMaster(), act = /^dispatched:(fix|land|reject)$/.exec(it.action_state || '');
   if (it.status === 'dismissed') out.push(['', 'Dismissed']);
   else if (it.status === 'replied') out.push(['ok', it.cleared_reason === 'owner_merged' ? 'You merged it' : it.cleared_reason === 'owner_closed' ? 'You closed it' : 'You answered on GitHub']);
-  else if (it.status && it.status !== 'new') out.push(['', String(it.status)]);
+  else if (it.status && it.status !== 'new' && !it.action_state) out.push(['', String(it.status)]);
   if (it.action_state === 'auto_handled') out.push(['auto', `Sent to ${m} by your rule`]);
   else if (act) out.push(['sent', `${m} has it: ${act[1]}`]);
   else if (it.action_state) out.push(['sent', `${m} has it`]);
@@ -8816,10 +8817,21 @@ function ghxStates(it) {
 function ghxNeedsYou(it) { return it.status === 'new' && !ghxStates(it).length; }
 function ghxStateHtml(s) { return `<div class="ghx-st">${s[0] === 'auto' ? tag('auto', 'viol') : s[0] === 'ok' ? '<b aria-hidden="true">✓</b>' : s[0] === 'sent' ? '<b aria-hidden="true">→</b>' : ''}<span>${esc(s[1])}</span></div>`; }
 function ghxHeadline(it) { const s = it.summary || {}; return String((s.status === 'ready' && s.headline) || s.headline || it.subject_title || 'No title'); }
+// Handed off here: the item leaves New at once and is found under Handed off. A server that takes it out of New itself
+// is simply believed. One that still lists it under New is not shown it there on this device, for as long as nothing new
+// has arrived on the thread: what was handed off is remembered by thread and by the activity it was handed off for.
+try { const v = LS.get('ps_ghx_sent', {}); if (v && typeof v === 'object' && !Array.isArray(v)) GHX.sent = v; } catch {}
+function ghxSentHere(it) { return !!it.latest_ext_revision && GHX.sent[it.thread_id] === it.latest_ext_revision; }
+function ghxSentKeep(id, rev) {
+  delete GHX.sent[id]; GHX.sent[id] = rev;
+  const keys = Object.keys(GHX.sent); for (const k of keys.slice(0, Math.max(0, keys.length - 200))) delete GHX.sent[k];
+  try { LS.set('ps_ghx_sent', GHX.sent); } catch {}
+}
 function ghxShown(view) { // what a list shows: nothing that was just dismissed here; under New, what waits for the operator comes first
   const rows = GHX.lists[view].items.filter(it => !GHX.hidden.has(it.thread_id));
-  const first = (it) => ghxNeedsYou(it) || it.thread_id === GHX.kept;   // a row that was just handed off stays where it is while it is open
-  return view === 'new' ? rows.filter(first).concat(rows.filter(it => !first(it))) : rows;
+  if (view !== 'new') return rows;
+  const mine = rows.filter(it => !ghxSentHere(it));
+  return mine.filter(ghxNeedsYou).concat(mine.filter(it => !ghxNeedsYou(it)));
 }
 function ghxCount() { // the number beside New: the snapshot's, less what was dismissed here a moment ago
   const g = ghxSnap(), n = Number(g.new_count) || 0, gone = GHX.lists.new.items.filter(it => GHX.hidden.has(it.thread_id)).length;
@@ -8841,7 +8853,7 @@ function ghxDetailHtml(it, st) {
   const id = esc(it.thread_id), s = it.summary || {}, ready = s.status === 'ready', k = GHX_KIND[it.kind], m = ghxMaster(), busy = GHX.busy[it.thread_id], off = busy ? ' disabled' : '';
   const title = String(it.subject_title || ''), bullets = ready && Array.isArray(s.bullets) ? s.bullets.filter(b => typeof b === 'string' && b.trim()).slice(0, 3) : [];
   const sum = ready ? `<span class="ai-tag">✦ AI summary</span>` : s.status === 'failed' ? 'no summary could be made' : 'summary not ready yet';
-  const live = it.status === 'new', hint = ready && live ? s.suggested_action : '', sha = String(it.pr_head_sha || ''), canLand = it.kind === 'inbound_pr' && /^[0-9a-f]{40}$/i.test(sha);
+  const live = it.status !== 'replied' && it.status !== 'dismissed', hint = ready && live ? s.suggested_action : '', sha = String(it.pr_head_sha || ''), canLand = it.kind === 'inbound_pr' && /^[0-9a-f]{40}$/i.test(sha);
   const sent = !!it.action_state && GHX.again !== it.thread_id, c = GHX.confirm && GHX.confirm.id === it.thread_id ? GHX.confirm : null;
   const btn = (a, label, say) => `<button class="btn${hint === a ? ' hint' : ''}" data-act="ghx-act" data-id="${id}" data-k="${a}" data-fk="a:${id}:${a}" aria-label="${esc(say)}${hint === a ? ' (suggested by the summary)' : ''}"${hint === a ? ' title="Suggested by the summary"' : ''}${off}>${hint === a ? '<span class="ai-tag" aria-hidden="true">✦</span>' : ''}${busy === a ? 'Sending…' : label}</button>`;
   const bot = !live ? '' : c
@@ -8990,7 +9002,7 @@ function ghxOpenLink(id) {
 function ghxSeek() {
   const id = GHX.want; if (!id || !ghxSheetOn()) return;
   const L = GHX.lists[GHX.view];
-  if (L.items.some(it => it.thread_id === id)) {
+  if (ghxShown(GHX.view).some(it => it.thread_id === id)) {
     GHX.want = null; GHX.open = id; ghxPaint();
     requestAnimationFrame(() => { const el = $('modalView').querySelector(`[data-row="${CSS.escape(id)}"]`); if (el) { el.scrollIntoView({ block: 'center' }); ghxFocus(el, 'r:' + id); } });
   } else if (L.loaded && !L.loading && GHX.view === 'new' && !GHX.wantAll) { GHX.wantAll = true; GHX.view = 'all'; GHX.lists.all.asked = undefined; ghxSync(); ghxPaint(); }
@@ -9081,11 +9093,20 @@ async function ghxSend(id, action, note) {
   try {
     const res = await operatorPost('/api/operator/github-inbox/action', body, { quiet: true });
     delete GHX.rids[key];
-    if (res.item && res.item.thread_id === id) ghxReplace(res.item); else Object.assign(it, { action_state: 'dispatched:' + action, action_mail_id: res.mail_id == null ? null : res.mail_id });
+    const had = !!it.action_state, now = res.item && res.item.thread_id === id ? res.item : null, g = SNAP && SNAP.github_inbox;
+    if (now) ghxReplace(now); else Object.assign(it, { action_state: 'dispatched:' + action, action_mail_id: res.mail_id == null ? null : res.mail_id });
     if (GHX.confirm && GHX.confirm.id === id) GHX.confirm = null;
     if (GHX.again === id) GHX.again = null;
-    GHX.kept = id; ghxStale('dispatched');
-    toast(res.already_received ? `${m} already had this.` : `Sent to ${m}: ${action}.`);
+    ghxSentKeep(id, (now && now.latest_ext_revision) || body.ext_revision);
+    if (GHX.view === 'new' && GHX.open === id) GHX.open = null;
+    // The numbers are the server's. Only what its own answer says is taken over before the next snapshot: an item it no longer counts as new.
+    if (now && (now.status !== 'new' || now.is_new === false)) {
+      if (g && typeof g.new_count === 'number') g.new_count = Math.max(0, g.new_count - 1);
+      if (GHX.counts && typeof GHX.counts.new === 'number') GHX.counts.new = Math.max(0, GHX.counts.new - 1);
+    }
+    if (!had && GHX.counts && typeof GHX.counts.dispatched === 'number') GHX.counts.dispatched += 1;
+    ghxStale('dispatched'); if (ghxSheetOn()) GHX.focus = 'v:dispatched';
+    toast(res.already_received ? `${m} already had this. It is under Handed off.` : `Sent to ${m}: ${action}. It is under Handed off.`, { ms: 5000 });
   } catch (e) {
     if (e.status === 409 && e.data && e.data.item && e.data.item.thread_id === id) {
       delete GHX.rids[key]; ghxReplace(e.data.item);
@@ -9245,7 +9266,7 @@ document.addEventListener('keydown', (e) => { // Enter in the note box is the se
 });
 const GHX_ACT = {
   'ghx-sheet'() { GHX.want = null; ghxOpenSheet('list'); },
-  'ghx-open'(d) { GHX.open = GHX.open === d.id ? null : d.id; GHX.kept = null; GHX.confirm = null; GHX.again = null; GHX.focus = 'r:' + d.id; ghxPaint(); },
+  'ghx-open'(d) { GHX.open = GHX.open === d.id ? null : d.id; GHX.confirm = null; GHX.again = null; GHX.focus = 'r:' + d.id; ghxPaint(); },
   'ghx-view'(d) { if (!GHX_VIEWS.some(v => v[0] === d.k)) return; GHX.view = d.k; GHX.want = null; GHX.note = ''; GHX.focus = 'v:' + d.k; ghxSync(); ghxPaint(); },
   'ghx-more'() { const L = GHX.lists[GHX.view]; if (!L.loading) { ghxLoad(GHX.view, true); ghxPaint(); } },
   'ghx-retry'() { const sheet = ghxSheetOn() && DOC.ghx === 'list'; for (const v of sheet ? ['new', GHX.view] : ['new']) if (GHX.lists[v].error && !GHX.lists[v].loading) ghxLoad(v, false); ghxPaint(); },
