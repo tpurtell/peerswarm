@@ -1,0 +1,281 @@
+// The GitHub inbox on the dashboard (item #1696): what it shows, what it sends, and what it refuses to do.
+// The part of the page between "[ghx:start]" and "[ghx:end]" runs here as it is, with the rest of the page stood in for.
+// Run: node tests/dashboard_github_inbox.mjs
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+
+const page = readFileSync(new URL('../src/dashboard.html', import.meta.url), 'utf8');
+const part = (start, end) => {
+  const a = page.indexOf(start), b = page.indexOf(end, a);
+  assert.ok(a >= 0 && b > a && page.indexOf(start, a + 1) < 0, start);
+  return page.slice(a, b + end.length);
+};
+const block = part('// [ghx:start]', '// [ghx:end]');
+const helpers = part('function esc(s) {', '\n}\n') + part('function ms(iso) {', '\n') + part('function ago(iso) {', '\n}\n') + part('function agoWords(iso) {', '\n')
+  + part('function pill(cls, text) {', '\n') + part('function tag(text, cls = \'\') {', '\n') + part('function ghUrl(e) {', '\n}\n');
+
+const SHA = '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b';
+const card = (o = {}) => Object.assign({
+  thread_id: '101', repo: 'Morrowmake/fitq', subject_type: 'PullRequest', number: 42, subject_title: 'Add H_out upper-triangle exporter', thread_state: 'open', kind: 'outbound_pr_review',
+  html_url: 'https://github.com/Morrowmake/fitq/pull/42#pullrequestreview-999', pr_head_sha: SHA, latest_ext_author: 'Morrowmake', latest_ext_author_id: 12345, latest_ext_ts: '2026-12-31T00:20:00Z',
+  latest_ext_revision: 'a1b2c3', status: 'new', is_new: true, cleared_reason: null, agent_replied_by: null, agent_replied_at: null, agent_answered_current: false,
+  summary: { status: 'ready', headline: 'Requested unit test for empty H_out edge case', bullets: ['Asks for empty-layer guard'], suggested_action: 'fix', model: 'm' },
+  action_state: null, action_mail_id: null, matched_rule: null, auto_dispatch_due_at: null, chat_seed: 'Re: Morrowmake/fitq#42\nhttps://github.com/Morrowmake/fitq/pull/42#pullrequestreview-999\n\n',
+}, o);
+
+// One page: its snapshot, what the server answers, and everything the inbox did.
+function world({ caps = ['github.inbox.v2', 'github.inbox.rules'], inbox = { enabled: true, new_count: 1, seq: 42, poll_status: 'ok', rules_enabled_count: 0 }, items = [card()], undo = 1, answer } = {}) {
+  const w = { posts: [], gets: [], toasts: [], timers: [], html: {}, chats: [], drafts: {}, sheet: null };
+  const el = { dataset: {}, contains: () => false, querySelectorAll: () => [], querySelector: () => null };
+  const ctx = {
+    SNAP: { capabilities: caps, github_inbox: inbox, master: 'agy', peers: [{ id: 'agy' }, { id: 'claude' }] }, UI: { undo }, DRAFTS: w.drafts, DOC: null, CHAT_PEER: null, CHEV: '<chev>',
+    cap: (n) => ctx.SNAP.capabilities.includes(n), peerOf: (id) => ctx.SNAP.peers.find(p => p.id === id) || null, clock: () => '14:32', isUnlocked: () => true,
+    $: (id) => id === 'composeBody' ? null : el, put: (id, html) => { const ch = w.html[id] !== html; w.html[id] = html; return ch; }, holdsFocus: () => false,
+    docLive: (d) => !!d && d === ctx.DOC && !!w.sheet, openDoc: (d) => { ctx.DOC = d; w.sheet = d; }, renderDoc: () => {}, closeAllSheets: () => { w.sheet = null; },
+    openChat: (peer) => { w.chats.push(peer); ctx.CHAT_PEER = peer; }, saveDraft: (k, v) => { if (v) w.drafts[k] = v; else delete w.drafts[k]; }, autoGrow: () => {}, openSettings: () => {},
+    toast: (text, opts = {}) => { w.toasts.push({ text, ...opts }); },
+    api: async (url) => { w.gets.push(url); const a = answer && answer('GET', url); if (a instanceof Error) throw a; if (a) return { ok: a.status < 400, status: a.status, json: async () => a.body };
+      const view = /view=(\w+)/.exec(url)[1]; return { ok: true, status: 200, json: async () => ({ items: view === 'new' ? items.filter(i => i.status === 'new') : items, counts: { new: items.length, dispatched: 0, replied: 0, dismissed: 0, all: items.length }, seq: ctx.SNAP.github_inbox.seq, more: false }) }; },
+    operatorPost: async (path, body) => { w.posts.push({ path, body: JSON.parse(JSON.stringify(body)) }); const a = answer && answer('POST', path, body); if (a instanceof Error) throw a;
+      if (a && a.status >= 400) throw Object.assign(new Error(a.body.error || 'HTTP ' + a.status), { status: a.status, code: a.body.code, data: a.body }); return a ? a.body : { ok: true, dismissed: 1, seq: 43 }; },
+    document: { addEventListener: () => {}, activeElement: null }, window: { addEventListener: () => {} }, history: { replaceState: () => {}, state: null }, requestAnimationFrame: () => {},
+    setTimeout: (fn, t) => { w.timers.push({ fn, t }); return w.timers.length; }, clearTimeout: (n) => { if (w.timers[n - 1]) w.timers[n - 1].cleared = true; },
+    crypto: { randomUUID: () => 'rid-' + (++w.rid) }, CSS: { escape: (s) => s }, Date, Math, JSON, String, Number, Array, Object, Set, Promise, Error, URL, console,
+  };
+  w.rid = 0; w.ctx = ctx;
+  vm.runInNewContext(helpers + block + '\n;globalThis.T = { GHX, GHX_ACT, ghxOn, ghxRulesOn, ghxUrl, ghxRowHtml, ghxTileHtml, ghxListHtml, ghxStates, ghxSync, ghxLoad, ghxSend, ghxPress, ghxChat, ghxDismiss, ghxDismissAll, ghxRuleNew, ghxRuleBody, ghxRuleFor, ghxOpenLink, ghxFormHtml, ghxRulesHtml, ghxShown, ghxCount, ghxFlush };', ctx);
+  Object.assign(w, ctx.T);
+  w.fire = async () => { for (const t of w.timers.splice(0)) if (!t.cleared) await t.fn(); await tick(); };
+  return w;
+}
+const tick = () => new Promise(r => setImmediate(r));
+const J = (x) => JSON.parse(JSON.stringify(x));   // a value made inside the page's context, as a plain one to compare
+async function loaded(opts) { const w = world(opts); w.ghxSync(); await tick(); return w; }
+let n = 0; const ok = (name) => { n++; console.log('ok   ' + name); };
+
+// ---------- Only with the capability ----------
+{
+  assert.equal(world().ghxOn(), true);
+  assert.equal(world({ caps: ['github.intake'] }).ghxOn(), false, 'a server without github.inbox.v2 keeps its view');
+  assert.equal(world({ inbox: { enabled: false, seq: 1 } }).ghxOn(), false, 'switched off on the server');
+  assert.equal(world({ inbox: null }).ghxOn(), false);
+  assert.equal(world({ caps: ['github.inbox.v2'] }).ghxRulesOn(), false);
+  const w = world({ caps: ['github.intake'] }); w.ghxSync(); await tick();
+  assert.equal(w.gets.length, 0, 'nothing is asked of a server without the inbox');
+  assert.match(page, /function renderGhInbound\(\) \{[^\n]*\n  if \(ghxOn\(\)\) \{ ghxPaint\(\); return; \}/, 'the old tile is drawn unless the inbox is on');
+  assert.match(page, /else if \(a === 'gh-inbox'\) \{[^\n]*if \(ghxOn\(\)\) ghxOpenLink\(b\);/, 'a phone alert\'s link opens its row');
+  assert.match(readFileSync(new URL('../src/push.rs', import.meta.url), 'utf8'), /\/#gh-inbox\/\{thread_id\}/, 'the link the server sends is the one the page reads');
+  ok('shown only with github.inbox.v2; rules only with github.inbox.rules');
+}
+
+// ---------- The way to GitHub ----------
+{
+  const w = world();
+  for (const good of ['https://github.com/a/b/pull/1', 'https://github.com/a/b/issues/2#issuecomment-3', 'HTTPS://GitHub.com/a/b']) assert.ok(w.ghxUrl(good).startsWith('https://github.com/'), good);
+  for (const bad of ['http://github.com/a/b', 'https://github.com.evil.example/a', 'https://evil.example/github.com/', 'https://user@github.com/a', 'https://github.com:444/a', 'https://www.github.com/a/b', 'javascript:alert(1)', '//github.com/a', 'https://gist.github.com/a', '', null, undefined, 5, {}])
+    assert.equal(w.ghxUrl(bad), '', 'refused: ' + JSON.stringify(bad));
+  const html = w.ghxRowHtml(card());
+  assert.match(html, /<a class="ghx-go" href="https:\/\/github\.com\/Morrowmake\/fitq\/pull\/42#pullrequestreview-999" target="_blank" rel="noopener noreferrer"/);
+  for (const bad of ['javascript:alert(1)', 'https://github.com.evil.example/x']) assert.ok(!w.ghxRowHtml(card({ html_url: bad })).includes('<a '), 'no link is drawn for ' + bad);
+  ok('the link is https://github.com/ only, in a new tab, noopener noreferrer; anything else gets no link');
+}
+
+// ---------- Outside text is text ----------
+{
+  const w = world();
+  const evil = card({ subject_title: '<img src=x onerror=alert(1)>', latest_ext_author: '<b>x</b>', repo: 'a/"><script>alert(2)</script>', number: '<i>',
+    summary: { status: 'ready', headline: '<script>alert(3)</script>', bullets: ['<a href="javascript:alert(4)">x</a>', '"><svg onload=alert(5)>'], suggested_action: '"><b>', model: '<m>' },
+    agent_replied_by: '<u>agy</u>', agent_answered_current: true, thread_state: '<s>', kind: '<k>' });
+  w.GHX.open = evil.thread_id; w.GHX.lists.new.items = [evil];
+  for (const html of [w.ghxRowHtml(evil), w.ghxTileHtml(), w.ghxListHtml()]) {
+    const tags = [...html.matchAll(/<([a-zA-Z][\w-]*)/g)].map(m => m[1].toLowerCase());
+    for (const t of tags) assert.ok(['div', 'span', 'b', 'i', 'bdi', 'a', 'svg', 'path', 'button', 'ul', 'li', 'section', 'label', 'input', 'chev'].includes(t), 'unexpected element <' + t + '>');
+    assert.ok(!/<[^>]*\son\w+\s*=|<script|href="javascript/i.test(html), 'no handler, script or javascript: link');
+    assert.ok(html.includes('&lt;script&gt;alert(3)&lt;/script&gt;'));
+  }
+  const f = world(); f.GHX.rules.list = [{ id: 1, repo: '<r>', author_login: '<img src=x>', author_id: 1, scope: '<s>', enabled: true, guidance: '<script>g</script>', last_matched_at: null }];
+  assert.ok(!/<img|<script|<r>|<s>/.test(f.ghxRulesHtml()));
+  f.ghxRuleNew(evil); assert.ok(!/<img|<script|<b>x/.test(f.ghxFormHtml()));
+  ok('titles, names, summaries and rule text are escaped everywhere they are drawn');
+}
+
+// ---------- What a row offers ----------
+{
+  const w = world();
+  const open = (c) => { w.GHX.open = c.thread_id; return w.ghxRowHtml(c); };
+  assert.ok(!/data-act="ghx-(act|chat|dismiss|rule)"/.test(w.ghxRowHtml(card({ thread_id: 'closed' }))), 'a closed row has no buttons, only the way to GitHub');
+  const acts = (html) => [...html.matchAll(/data-act="ghx-act" data-id="[^"]*" data-k="(\w+)"/g)].map(m => m[1]);
+  assert.deepEqual(acts(open(card())), ['fix', 'reject'], 'no land on a review of our own pull request');
+  assert.deepEqual(acts(open(card({ kind: 'inbound_pr' }))), ['fix', 'land', 'reject']);
+  assert.deepEqual(acts(open(card({ kind: 'inbound_pr', pr_head_sha: null }))), ['fix', 'reject'], 'no land without the commit');
+  assert.deepEqual(acts(open(card({ kind: 'inbound_pr', pr_head_sha: 'abc' }))), ['fix', 'reject']);
+  assert.deepEqual(acts(open(card({ kind: 'inbound_issue' }))), ['fix', 'reject']);
+  assert.match(open(card()), /class="btn hint" data-act="ghx-act" data-id="101" data-k="fix"[^>]*\(suggested by the summary\)/, 'the suggestion is a hint on its button');
+  assert.ok(!open(card({ summary: { status: 'fallback', headline: '', bullets: [], suggested_action: 'fix' } })).includes('btn hint'), 'no hint from a summary that is not ready');
+  assert.deepEqual(acts(open(card({ action_state: 'dispatched:fix' }))), [], 'handed off: the actions step back');
+  assert.match(open(card({ action_state: 'dispatched:fix' })), /agy has it: fix/);
+  assert.deepEqual(acts(open(card({ status: 'replied', is_new: false, cleared_reason: 'owner_reply' }))), [], 'answered: nothing to hand off');
+  assert.ok(!open(card({ status: 'dismissed', is_new: false })).includes('ghx-dismiss'));
+  assert.match(open(card()), /data-act="ghx-rule"/);
+  assert.ok(!world({ caps: ['github.inbox.v2'] }).ghxRowHtml(Object.assign(card(), {})).includes('ghx-rule'));
+  { const v = world({ caps: ['github.inbox.v2'] }); v.GHX.open = '101'; assert.ok(!v.ghxRowHtml(card()).includes('data-act="ghx-rule"'), 'no rule shortcut without github.inbox.rules'); }
+  ok('buttons only on the open row; land only for an inbound pull request with its commit; the suggestion is a hint');
+}
+
+// ---------- Quiet states ----------
+{
+  const w = world(), words = (c) => J(w.ghxStates(c).map(s => s[1]));
+  assert.deepEqual(words(card()), []);
+  assert.match(words(card({ agent_replied_by: 'agy', agent_replied_at: '2026-12-31T00:30:00Z', agent_answered_current: true }))[0], /^Answered by agy/);
+  assert.deepEqual(words(card({ agent_replied_by: 'agy', agent_answered_current: false })), [], 'an older answer does not cover a newer comment');
+  assert.deepEqual(words(card({ action_state: 'auto_handled' })), ['Sent to agy by your rule']);
+  assert.match(words(card({ auto_dispatch_due_at: new Date(Date.now() + 10 * 60000).toISOString() }))[0], /^Goes to agy by your rule in 10 min$/);
+  assert.deepEqual(words(card({ status: 'replied', cleared_reason: 'owner_merged' })), ['You merged it']);
+  assert.deepEqual(words(card({ status: 'dismissed' })), ['Dismissed']);
+  w.GHX.lists.new.items = [card({ thread_id: 'a', agent_replied_by: 'agy', agent_answered_current: true }), card({ thread_id: 'b' }), card({ thread_id: 'c', action_state: 'dispatched:fix' }), card({ thread_id: 'd' })];
+  assert.deepEqual(w.ghxShown('new').map(i => i.thread_id), ['b', 'd', 'a', 'c'], 'what waits for the operator comes first, each group in the server\'s order');
+  ok('answered by a coordinator, handed off, auto-handled and due are quiet states; untouched items come first');
+}
+
+// ---------- Reading follows SNAP.github_inbox.seq ----------
+{
+  const w = await loaded();
+  assert.deepEqual(w.gets, ['/api/github-inbox?view=new&limit=50&offset=0']);
+  w.ghxSync(); w.ghxSync(); await tick();
+  assert.equal(w.gets.length, 1, 'the same sequence number: not read again');
+  w.ctx.SNAP.github_inbox.seq = 43; w.ghxSync(); await tick();
+  assert.equal(w.gets.length, 2, 'the number moved: read again');
+  w.GHX.lists.new.seq = 50; w.ghxSync(); w.ctx.SNAP.github_inbox.seq = 44; w.ghxSync(); await tick();
+  assert.equal(w.gets.length, 2, 'a list that is already newer than the snapshot is not read in a loop');
+  const e = await loaded({ answer: (m) => m === 'GET' ? { status: 500, body: { error: 'x' } } : null });
+  assert.equal(e.GHX.lists.new.error.status, 500);
+  assert.match(e.ghxTileHtml(), /could not be loaded \(HTTP 500\)[\s\S]*data-act="ghx-retry"/);
+  e.ghxSync(); await tick(); assert.equal(e.gets.length, 1, 'a failed read is not repeated at once');
+  const off = await loaded({ answer: (m) => m === 'GET' ? new Error('net') : null });
+  assert.match(off.ghxTileHtml(), /No connection\./);
+  const sc = await loaded({ inbox: { enabled: true, new_count: 1, seq: 42, poll_status: 'missing_scope', scope_hint: 'Token <b>cannot</b> read notifications.' } });
+  assert.match(sc.ghxTileHtml(), /class="ghx-line warn"[^>]*><span class="clamp2">Token &lt;b&gt;cannot&lt;\/b&gt; read notifications\.<\/span>/);
+  ok('reads once per sequence number; a failure is a calm line with Retry; missing_scope is one line');
+}
+
+// ---------- Acting ----------
+{
+  const pr = card({ kind: 'inbound_pr' });
+  let w = await loaded({ items: [pr], answer: (m, p, b) => m === 'POST' ? { status: 200, body: { ok: true, mail_id: 9, item: Object.assign({}, pr, { action_state: 'dispatched:' + b.action }) } } : null });
+  w.ghxPress('101', 'fix'); await tick();
+  assert.deepEqual(w.posts[0], { path: '/api/operator/github-inbox/action', body: { thread_id: '101', ext_revision: 'a1b2c3', action: 'fix', request_id: 'rid-1' } });
+  assert.equal(w.GHX.lists.new.items[0].action_state, 'dispatched:fix');
+  assert.equal(w.toasts.at(-1).text, 'Sent to agy: fix.');
+
+  w = await loaded({ items: [pr] });
+  w.ghxPress('101', 'land'); await tick();
+  assert.equal(w.posts.length, 0, 'land asks once more first');
+  assert.deepEqual([w.GHX.confirm.id, w.GHX.confirm.action], ['101', 'land']);
+  w.GHX.open = '101'; assert.match(w.ghxRowHtml(w.GHX.lists.new.items[0]), /land this pull request at commit <span class="mono">9f86d08<\/span>/);
+  w.GHX.confirm.note = '  after CI  '; w.GHX_ACT['ghx-confirm']({}, {}); await tick();
+  assert.deepEqual(w.posts[0].body, { thread_id: '101', ext_revision: 'a1b2c3', action: 'land', expected_head_sha: SHA, note: 'after CI', request_id: 'rid-1' }, 'land always names the commit that was on screen');
+  w.ghxPress('101', 'reject'); await tick(); assert.equal(w.posts.length, 1, 'reject asks once more first');
+  w.GHX_ACT['ghx-cancel'](); assert.equal(w.GHX.confirm, null);
+
+  w = await loaded();   // a review on our own pull request
+  await w.ghxSend('101', 'land', ''); assert.equal(w.posts.length, 0, 'land is never sent for anything but an inbound pull request');
+  w = await loaded({ items: [card({ kind: 'inbound_pr', pr_head_sha: 'short' })] });
+  await w.ghxSend('101', 'land', ''); assert.equal(w.posts.length, 0, 'or without a whole commit id');
+
+  let fail = true;
+  w = await loaded({ answer: (m) => m === 'POST' && fail ? new Error('net') : null });
+  await w.ghxSend('101', 'fix', ''); fail = false; await w.ghxSend('101', 'fix', ''); await w.ghxSend('101', 'fix', '');
+  assert.deepEqual(w.posts.map(p => p.body.request_id), ['rid-1', 'rid-1', 'rid-2'], 'a press sent again after a lost connection keeps its request id; a new press gets a new one');
+
+  const newer = Object.assign({}, card(), { latest_ext_revision: 'zzz', summary: { status: 'ready', headline: 'Pushed again', bullets: [], suggested_action: 'fix' } });
+  w = await loaded({ answer: (m) => m === 'POST' ? { status: 409, body: { error: 'stale', code: 'stale_revision', item: newer } } : null });
+  await w.ghxSend('101', 'fix', '');
+  assert.equal(w.GHX.lists.new.items[0].latest_ext_revision, 'zzz', 'a stale press shows the item as it is now');
+  assert.match(w.toasts.at(-1).text, /changed on GitHub\. Nothing was sent/);
+  ok('fix is one press; land and reject ask once more; land carries expected_head_sha; 409 shows the new state');
+}
+
+// ---------- Chat ----------
+{
+  let w = await loaded();
+  w.ghxChat('101');
+  assert.deepEqual([w.chats, w.drafts['chat:agy']], [['agy'], card().chat_seed], 'an empty box gets the seed');
+  w = await loaded(); w.drafts['chat:agy'] = 'half a thought';
+  w.ghxChat('101');
+  assert.equal(w.drafts['chat:agy'], 'half a thought', 'an unsent draft is never replaced');
+  assert.equal(w.toasts.at(-1).action, 'Add the link');
+  w.toasts.at(-1).onAction();
+  assert.equal(w.drafts['chat:agy'], 'half a thought\n\n' + card().chat_seed, 'the seed is added below it only when asked');
+  w = await loaded(); w.drafts['chat:agy'] = card().chat_seed + 'can you look?';
+  w.ghxChat('101'); assert.equal(w.toasts.length, 0, 'a draft that is already about this item needs no word');
+  ok('chat opens the coordinator with chat_seed and never overwrites an unsent draft');
+}
+
+// ---------- Dismiss ----------
+{
+  let w = await loaded({ items: [card(), card({ thread_id: '102', number: 43 })] });
+  w.ghxDismiss('101');
+  assert.deepEqual(w.ghxShown('new').map(i => i.thread_id), ['102'], 'gone from the screen at once');
+  assert.equal(w.posts.length, 0, 'not sent inside the undo window');
+  assert.equal(w.toasts.at(-1).action, 'Undo');
+  w.toasts.at(-1).onAction();
+  assert.deepEqual(w.ghxShown('new').map(i => i.thread_id), ['101', '102'], 'Undo brings it back');
+  await w.fire(); assert.equal(w.posts.length, 0, 'and nothing is sent');
+  w.ghxDismiss('101'); await w.fire();
+  assert.deepEqual(w.posts[0], { path: '/api/operator/github-inbox/dismiss', body: { thread_id: '101', ext_revision: 'a1b2c3' } });
+  assert.deepEqual(J(w.GHX.lists.new.items.map(i => i.thread_id)), ['102']);
+
+  w = await loaded({ undo: 0, items: [card(), card({ thread_id: '102' })] });
+  w.ghxDismissAll(); await tick();
+  assert.deepEqual(w.posts[0].body, { all: true, through_seq: 42 }, 'all: up to what the list showed');
+  assert.equal(w.ghxCount(), 0);
+
+  const newer = Object.assign({}, card(), { latest_ext_revision: 'zzz' });
+  w = await loaded({ undo: 0, answer: (m) => m === 'POST' ? { status: 409, body: { error: 'stale', code: 'stale_revision', item: newer } } : null });
+  w.ghxDismiss('101'); assert.equal(w.ghxShown('new').length, 0); await tick();
+  assert.deepEqual(w.ghxShown('new').map(i => i.latest_ext_revision), ['zzz'], 'refused as stale: back, in its new state');
+  assert.match(w.toasts.at(-1).text, /Something new arrived on Morrowmake\/fitq#42, so it is back/);
+  w = await loaded({ undo: 0, answer: (m) => m === 'POST' ? { status: 500, body: { error: 'boom' } } : null });
+  w.ghxDismiss('101'); await tick();
+  assert.equal(w.ghxShown('new').length, 1, 'a failed dismiss puts the row back');
+  w = await loaded(); w.ghxDismiss('101'); w.ghxFlush(); await tick();
+  assert.equal(w.posts.length, 1, 'leaving the page sends what was dismissed');
+  ok('dismiss is at once on screen, undoable, local; 409 stale_revision brings the item back as it is now');
+}
+
+// ---------- Rules ----------
+{
+  const w = await loaded({ items: [card({ kind: 'inbound_pr' })] });
+  w.ghxRuleFor('101');
+  const f = w.GHX.form;
+  assert.deepEqual([f.repo, f.author_login, f.author_id, f.scope, f.enabled, f.id], ['Morrowmake/fitq', 'Morrowmake', 12345, 'inbound_pr', true, null], 'the shortcut fills in repository, author, author id and scope');
+  for (const [kind, scope] of [['outbound_pr_review', 'outbound_pr'], ['outbound_issue_reply', 'outbound_issue'], ['inbound_issue', 'inbound_issue'], ['mention', 'any']]) { w.ghxRuleNew(card({ kind })); assert.equal(w.GHX.form.scope, scope); }
+  assert.equal(typeof w.ghxRuleBody(Object.assign({}, f, { guidance: '' })), 'string', 'guidance is required');
+  assert.equal(typeof w.ghxRuleBody(Object.assign({}, f, { guidance: 'x', repo: 'norepo' })), 'string');
+  assert.deepEqual(J(w.ghxRuleBody(Object.assign({}, f, { guidance: ' do it ' }))), { repo: 'Morrowmake/fitq', author_login: 'Morrowmake', scope: 'inbound_pr', enabled: true, guidance: 'do it', author_id: 12345 });
+  assert.equal('author_id' in w.ghxRuleBody(Object.assign({}, f, { guidance: 'x', author_login: '@someone-else' })), false, 'another name is looked up by the server, not sent with this one\'s id');
+  const rule = { id: 7, repo: 'Morrowmake/fitq', author_login: 'Morrowmake', author_id: 12345, scope: 'outbound_pr', enabled: true, guidance: 'g' };
+  const e = await loaded({ items: [card({ matched_rule: rule })] });
+  e.ghxRuleFor('101'); assert.deepEqual([e.GHX.form.id, e.GHX.form.fixed], [7, true], 'an item that already has a rule opens that rule');
+  e.GHX.rules.list = [rule]; e.GHX_ACT['ghx-rule-toggle']({ id: '7' }, {}); await tick();
+  assert.deepEqual(e.posts[0], { path: '/api/operator/github-inbox/rules/upsert', body: { repo: 'Morrowmake/fitq', author_login: 'Morrowmake', author_id: 12345, scope: 'outbound_pr', enabled: false, guidance: 'g' } });
+  e.GHX_ACT['ghx-rule-edit']({ id: '7' }); e.GHX_ACT['ghx-rule-del'](); assert.equal(e.posts.length, 1, 'delete asks once more'); e.GHX_ACT['ghx-rule-del-yes'](); await tick();
+  assert.deepEqual(e.posts[1], { path: '/api/operator/github-inbox/rules/delete', body: { id: 7 } });
+  const bad = await loaded({ answer: (m) => m === 'POST' ? { status: 422, body: { error: 'x', code: 'unresolvable_author_id' } } : null });
+  bad.ghxRuleNew(card()); bad.GHX.form.guidance = 'x'; bad.GHX_ACT['ghx-rule-save'](); await tick();
+  assert.match(bad.GHX.form.error, /GitHub knows no account with that name/);
+  ok('rules: list, create from an item, edit, switch off, delete; an unknown name is said in the form');
+}
+
+// ---------- A phone alert's link ----------
+{
+  const w = await loaded({ items: [card(), card({ thread_id: '102' })] });
+  w.ghxOpenLink('102'); await tick();
+  assert.deepEqual([w.GHX.open, w.GHX.want, w.sheet && w.sheet.ghx], ['102', null, 'list']);
+  const g = await loaded(); g.ghxOpenLink('999'); await tick(); await tick();
+  assert.deepEqual([g.GHX.open, g.GHX.note], [null, 'That thread is not in the inbox any more.']);
+  assert.ok(g.gets.some(u => u.includes('view=all')), 'one that is not new is looked for under All');
+  ok('#gh-inbox/<thread id> opens that row; one that is gone is said to be gone');
+}
+console.log(`Dashboard GitHub inbox: all ${n} checks passed`);
