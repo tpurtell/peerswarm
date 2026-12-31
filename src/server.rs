@@ -4158,6 +4158,7 @@ fn change_fingerprint(conn: &Connection) -> String {
                 (SELECT COUNT(*) || ':' || COALESCE(MAX(seq), 0) FROM github_inbox) || '/' ||
                 (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), '') FROM github_inbox_rules) || '/' ||
                 COALESCE((SELECT value FROM schema_meta WHERE key = 'gh_inbox_poll_status'), '') || ':' ||
+                COALESCE((SELECT value FROM schema_meta WHERE key = 'gh_inbox_poll_error'), '') || ':' ||
                 COALESCE((SELECT value FROM schema_meta WHERE key = 'gh_inbox_last_poll_at'), '')",
         [],
         |r| r.get::<_, String>(0),

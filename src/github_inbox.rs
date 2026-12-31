@@ -50,6 +50,7 @@ const MAX_NEXT_FOLLOW_PAGES: usize = 10;
 const MAX_CONSECUTIVE_THREAD_HTTP_FAILURES: u32 = 3;
 const AUTO_TARGET_META_PREFIX: &str = "gh_inbox_auto_target:";
 const HEAD_MOVED_META_PREFIX: &str = "gh_inbox_head_moved:";
+const EXPLICIT_DISMISS_META_PREFIX: &str = "gh_inbox_explicit_dismiss:";
 
 /// Schema v32 additive DDL for GitHub Inbox v2 (4 focused tables).
 pub const SCHEMA: &str = r#"
@@ -499,6 +500,12 @@ struct CachedGet {
     link: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct RecheckErrorState {
+    count: u32,
+    last_error: String,
+}
+
 #[derive(Debug, Default)]
 pub struct InboxRuntimeState {
     /// Bounded same-process cache of redacted unseen-event prompts keyed by
@@ -510,8 +517,9 @@ pub struct InboxRuntimeState {
     /// during conditional refresh never trigger redundant paid GETs.
     etag_cache: HashMap<String, CachedGet>,
     etag_cache_order: VecDeque<String>,
-    /// Bounded per-thread consecutive recheck error counters for exponential backoff.
-    recheck_error_counts: HashMap<String, u32>,
+    /// Bounded per-thread consecutive recheck/refresh error state for exponential backoff
+    /// and persistent dashboard warning synthesis (#5884 I1).
+    recheck_errors: HashMap<String, RecheckErrorState>,
 }
 
 impl InboxRuntimeState {
@@ -563,22 +571,29 @@ impl InboxRuntimeState {
         self.etag_cache.get(endpoint)
     }
 
-    fn record_recheck_error(&mut self, thread_id: &str) -> u32 {
-        if self.recheck_error_counts.len() >= MAX_RECHECK_ERR_ENTRIES
-            && !self.recheck_error_counts.contains_key(thread_id)
+    fn record_recheck_error(&mut self, thread_id: &str, err: &str) -> u32 {
+        if self.recheck_errors.len() >= MAX_RECHECK_ERR_ENTRIES
+            && !self.recheck_errors.contains_key(thread_id)
         {
-            self.recheck_error_counts.clear();
+            self.recheck_errors.clear();
         }
+        let clean_err = truncate_chars(err.trim(), 160);
         let entry = self
-            .recheck_error_counts
+            .recheck_errors
             .entry(thread_id.to_string())
-            .or_insert(0);
-        *entry = entry.saturating_add(1);
-        *entry
+            .or_insert_with(|| RecheckErrorState {
+                count: 0,
+                last_error: String::new(),
+            });
+        entry.count = entry.count.saturating_add(1);
+        if !clean_err.is_empty() {
+            entry.last_error = clean_err;
+        }
+        entry.count
     }
 
     fn clear_recheck_error(&mut self, thread_id: &str) {
-        self.recheck_error_counts.remove(thread_id);
+        self.recheck_errors.remove(thread_id);
     }
 }
 
@@ -1425,6 +1440,7 @@ impl EffectiveIdentity {
 struct TickControl {
     abort_github: bool,
     consecutive_thread_http_failures: u32,
+    thread_brake_tripped: bool,
 }
 
 #[derive(Debug)]
@@ -1664,6 +1680,125 @@ fn record_thread_brake_warning(
     Ok(())
 }
 
+/// Reconcile `gh_inbox_poll_error` while global `gh_inbox_poll_status == "ok"` so failing or
+/// backed-off threads (pending rows with failed attempts, open cards with recheck/refresh errors,
+/// or open cards still in future recheck backoff after a restart) stay visibly reported across
+/// ticks — including 1-2 failing threads below the 3-failure brake threshold — and clear cleanly
+/// once every failing thread recovers or leaves `New` (#5884 I1).
+fn reconcile_thread_failure_warning(
+    conn: &Connection,
+    now: DateTime<Utc>,
+    state: &mut InboxRuntimeState,
+    ctrl: &TickControl,
+    report: &mut PollTickReport,
+) -> Result<()> {
+    let status = db::get_meta(conn, "gh_inbox_poll_status").unwrap_or_default();
+    if status != "ok" {
+        return Ok(());
+    }
+
+    // Prune in-memory recheck error entries for cards that are no longer open/new (dismissed,
+    // handed off, replied, or pruned) so handled cards never leave a stale warning behind.
+    if !state.recheck_errors.is_empty() {
+        let mut active_open: HashSet<String> = HashSet::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT thread_id FROM github_inbox
+                 WHERE status = 'new' AND is_new = 1",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                active_open.insert(r?);
+            }
+        }
+        state.recheck_errors.retain(|tid, _| active_open.contains(tid));
+    }
+
+    // If the per-thread brake tripped during THIS tick, preserve its explicit brake warning.
+    if ctrl.thread_brake_tripped {
+        return Ok(());
+    }
+
+    let mut failing_ids: HashSet<String> = HashSet::new();
+    let mut sample_error: Option<String> = None;
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT thread_id, last_error FROM github_inbox_pending
+             WHERE attempts > 0
+             ORDER BY created_at ASC, thread_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        for r in rows {
+            let (tid, err) = r?;
+            failing_ids.insert(tid);
+            if sample_error.is_none() {
+                if let Some(e) = err.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                    sample_error = Some(e);
+                }
+            }
+        }
+    }
+
+    let mut state_tids: Vec<&String> = state.recheck_errors.keys().collect();
+    state_tids.sort();
+    for tid in state_tids {
+        failing_ids.insert(tid.clone());
+        if sample_error.is_none() {
+            if let Some(st) = state.recheck_errors.get(tid) {
+                let e = st.last_error.trim();
+                if !e.is_empty() {
+                    sample_error = Some(e.to_string());
+                }
+            }
+        }
+    }
+
+    // Also include open cards still in future recheck backoff after a process restart.
+    let now_str = fmt_ts(now);
+    {
+        let mut stmt = conn.prepare(
+            "SELECT thread_id FROM github_inbox
+             WHERE status = 'new' AND is_new = 1
+               AND last_rechecked_at IS NOT NULL AND last_rechecked_at > ?1",
+        )?;
+        let rows = stmt.query_map(params![now_str], |r| r.get::<_, String>(0))?;
+        for r in rows {
+            failing_ids.insert(r?);
+        }
+    }
+
+    let desired = if failing_ids.is_empty() {
+        String::new()
+    } else {
+        let n = failing_ids.len();
+        let detail = sample_error
+            .as_deref()
+            .map(|e| truncate_chars(e, 140))
+            .filter(|e| !e.is_empty());
+        let msg = match (n, detail) {
+            (1, Some(d)) => format!("1 thread could not be read ({d}); retrying with backoff"),
+            (1, None) => "1 thread could not be read; retrying with backoff".to_string(),
+            (k, Some(d)) => {
+                format!("{k} threads could not be read (e.g. {d}); retrying with backoff")
+            }
+            (k, None) => format!("{k} threads could not be read; retrying with backoff"),
+        };
+        truncate_chars(&msg, 240)
+    };
+
+    let current = db::get_meta(conn, "gh_inbox_poll_error").unwrap_or_default();
+    if current != desired {
+        let tx = begin_immediate(conn)?;
+        db::set_meta(&tx, "gh_inbox_poll_error", &desired)?;
+        tx.commit()?;
+        report.changed = true;
+    }
+    Ok(())
+}
+
 /// Inspect `X-RateLimit-Remaining` on any successful (200/304) response and engage the
 /// proactive rate-limit brake below `RATE_LIMIT_RESERVE_THRESHOLD` (1,000 remaining).
 fn check_rate_limit_headers(
@@ -1873,18 +2008,18 @@ fn maybe_prune_old_records(conn: &Connection, now: DateTime<Utc>) -> Result<()> 
     )?;
     // Keep agent post records as long as any card (or pending entry) for that (repo, number)
     // still exists so a >90d open thread never misclassifies an agent reply as TJ's (#5877 Nit 3).
+    // Uses direct `COLLATE NOCASE` equality so SQLite hits `idx_gh_inbox_repo_num` instead of
+    // scanning all cards per post (#5884 Nit 4).
     tx.execute(
         "DELETE FROM github_agent_posts
          WHERE posted_at < ?1
            AND NOT EXISTS (
                SELECT 1 FROM github_inbox gi
-               WHERE LOWER(gi.repo) = LOWER(github_agent_posts.repo)
+               WHERE gi.repo = github_agent_posts.repo
                  AND gi.number = github_agent_posts.number
            )
-           AND NOT EXISTS (
-               SELECT 1 FROM github_inbox_pending gp
-               WHERE LOWER(gp.repo) = LOWER(github_agent_posts.repo)
-                 AND gp.number = github_agent_posts.number
+           AND (github_agent_posts.repo, github_agent_posts.number) NOT IN (
+               SELECT repo, number FROM github_inbox_pending WHERE number IS NOT NULL
            )",
         params![cutoff],
     )?;
@@ -1898,6 +2033,7 @@ fn maybe_prune_old_records(conn: &Connection, now: DateTime<Utc>) -> Result<()> 
     }
     cleanup_orphan_auto_targets(&tx)?;
     cleanup_orphan_head_moved_notices(&tx)?;
+    cleanup_orphan_explicit_dismisses(&tx)?;
     db::set_meta(&tx, "gh_inbox_last_pruned_at", &now_str)?;
     tx.commit()?;
     Ok(())
@@ -2023,6 +2159,9 @@ pub fn poll_tick(
 
     // Periodic bounded retention pruning (#5854 Nit 9).
     let _ = maybe_prune_old_records(conn, now);
+
+    // Reconcile per-thread failure warnings while poll_status == "ok" (#5884 I1).
+    let _ = reconcile_thread_failure_warning(conn, now, state, &ctrl, &mut report);
 
     Ok(report)
 }
@@ -2163,8 +2302,15 @@ fn poll_notifications_step(
                 check_rate_limit_headers(conn, &resp, now, ctrl, report);
                 let tx = begin_immediate(conn)?;
                 if !ctrl.abort_github {
+                    let prev_status =
+                        db::get_meta(&tx, "gh_inbox_poll_status").unwrap_or_default();
                     db::set_meta(&tx, "gh_inbox_poll_status", "ok")?;
-                    db::set_meta(&tx, "gh_inbox_poll_error", "")?;
+                    // Clear stale global errors when recovering into "ok", but do NOT wipe an
+                    // active per-thread warning mid-tick while failing threads are in backoff
+                    // (`reconcile_thread_failure_warning` clears it once all threads recover).
+                    if prev_status != "ok" {
+                        db::set_meta(&tx, "gh_inbox_poll_error", "")?;
+                    }
                     db::set_meta(&tx, "gh_inbox_scope_hint", "")?;
                 }
                 db::set_meta(&tx, "gh_inbox_last_poll_at", &now_str)?;
@@ -2388,8 +2534,11 @@ fn poll_notifications_step(
     }
 
     if !ctrl.abort_github {
+        let prev_status = db::get_meta(&tx, "gh_inbox_poll_status").unwrap_or_default();
         db::set_meta(&tx, "gh_inbox_poll_status", "ok")?;
-        db::set_meta(&tx, "gh_inbox_poll_error", "")?;
+        if prev_status != "ok" {
+            db::set_meta(&tx, "gh_inbox_poll_error", "")?;
+        }
         db::set_meta(&tx, "gh_inbox_scope_hint", "")?;
     }
     db::set_meta(&tx, "gh_inbox_last_poll_at", &now_str)?;
@@ -2508,6 +2657,15 @@ fn delete_pending_row(conn: &Connection, row: &PendingRow) -> rusqlite::Result<u
             row.notif_updated_at,
             if row.recheck_agent_post { 1i64 } else { 0i64 }
         ],
+    )
+}
+
+fn reset_pending_row_attempts(conn: &Connection, row: &PendingRow) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE github_inbox_pending
+         SET attempts = 0, retry_at = NULL, last_error = NULL
+         WHERE thread_id = ?1",
+        params![row.thread_id],
     )
 }
 
@@ -2631,6 +2789,7 @@ fn drain_pending_step(
                             >= MAX_CONSECUTIVE_THREAD_HTTP_FAILURES
                         {
                             let _ = record_thread_brake_warning(ws, conn, now, &message, report);
+                            ctrl.thread_brake_tripped = true;
                             ctrl.abort_github = true;
                             break;
                         }
@@ -3103,6 +3262,7 @@ fn find_matching_rule_for_events<'a>(
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct HeadMovedNotice {
+    #[serde(default)]
     card_revision: String,
     from_sha: String,
     to_sha: String,
@@ -3133,12 +3293,11 @@ fn delete_head_moved_notice(conn: &Connection, thread_id: &str) -> Result<()> {
 fn active_head_moved_notice(
     conn: &Connection,
     thread_id: &str,
-    card_revision: &str,
     cur_pr_head_sha: Option<&str>,
 ) -> Option<HeadMovedNotice> {
     let cur = cur_pr_head_sha?;
     let notice = load_head_moved_notice(conn, thread_id)?;
-    if notice.card_revision == card_revision && notice.to_sha.eq_ignore_ascii_case(cur) {
+    if notice.to_sha.eq_ignore_ascii_case(cur) {
         Some(notice)
     } else {
         None
@@ -3152,16 +3311,53 @@ fn cleanup_orphan_head_moved_notices(conn: &Connection) -> rusqlite::Result<()> 
         "DELETE FROM schema_meta
          WHERE substr(key, 1, ?1) = ?2
            AND substr(key, ?3) NOT IN (
-               SELECT thread_id FROM github_inbox WHERE status != 'dismissed'
+               SELECT thread_id FROM github_inbox WHERE status = 'new'
            )",
         params![prefix_len, HEAD_MOVED_META_PREFIX, start_pos],
     )?;
     Ok(())
 }
 
+fn explicit_dismiss_meta_key(thread_id: &str) -> String {
+    format!("{EXPLICIT_DISMISS_META_PREFIX}{thread_id}")
+}
+
+fn save_explicit_dismiss_rev(conn: &Connection, thread_id: &str, rev: &str) -> Result<()> {
+    db::set_meta(conn, &explicit_dismiss_meta_key(thread_id), rev)
+}
+
+fn load_explicit_dismiss_rev(conn: &Connection, thread_id: &str) -> Option<String> {
+    db::get_meta(conn, &explicit_dismiss_meta_key(thread_id)).filter(|s| !s.is_empty())
+}
+
+fn delete_explicit_dismiss_rev(conn: &Connection, thread_id: &str) -> Result<()> {
+    db::delete_meta(conn, &explicit_dismiss_meta_key(thread_id))
+}
+
+fn cleanup_orphan_explicit_dismisses(conn: &Connection) -> rusqlite::Result<()> {
+    let prefix_len = EXPLICIT_DISMISS_META_PREFIX.len() as i64;
+    let start_pos = prefix_len + 1;
+    conn.execute(
+        "DELETE FROM schema_meta
+         WHERE substr(key, 1, ?1) = ?2
+           AND substr(key, ?3) NOT IN (SELECT thread_id FROM github_inbox)",
+        params![prefix_len, EXPLICIT_DISMISS_META_PREFIX, start_pos],
+    )?;
+    Ok(())
+}
+
+fn is_head_moved_bullet(b: &str) -> bool {
+    let trimmed = b.trim_start();
+    let prefix = b"head moved to ";
+    trimmed
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+}
+
 fn annotate_head_moved_bullets(bullets_json: &str, sha: &str) -> String {
     let mut bullets: Vec<String> = serde_json::from_str(bullets_json).unwrap_or_default();
-    bullets.retain(|b| !b.starts_with("Head moved to "));
+    bullets.retain(|b| !is_head_moved_bullet(b));
     let note = format!("Head moved to {} since summary", &sha[..sha.len().min(12)]);
     bullets.insert(0, note);
     bullets.truncate(3);
@@ -3170,7 +3366,7 @@ fn annotate_head_moved_bullets(bullets_json: &str, sha: &str) -> String {
 
 fn strip_head_moved_bullets(bullets_json: &str) -> String {
     let mut bullets: Vec<String> = serde_json::from_str(bullets_json).unwrap_or_default();
-    bullets.retain(|b| !b.starts_with("Head moved to "));
+    bullets.retain(|b| !is_head_moved_bullet(b));
     serde_json::to_string(&bullets).unwrap_or_else(|_| "[]".to_string())
 }
 
@@ -3825,8 +4021,11 @@ fn hydrate_pending_row(
             }
             let _ = delete_auto_dispatch_target(&tx, &pending.thread_id);
             let _ = delete_head_moved_notice(&tx, &pending.thread_id);
+            let _ = delete_explicit_dismiss_rev(&tx, &pending.thread_id);
             if from_pending && !agent_posts_grew {
                 delete_pending_row(&tx, pending).map_err(|e| GhOpError::Thread(e.into()))?;
+            } else if from_pending {
+                let _ = reset_pending_row_attempts(&tx, pending);
             }
             tx.commit().map_err(|e| GhOpError::Thread(e.into()))?;
             state.remove_prompt_for_thread(&pending.thread_id);
@@ -3844,6 +4043,8 @@ fn hydrate_pending_row(
                     if from_pending && !agent_posts_grew {
                         delete_pending_row(&tx, pending)
                             .map_err(|e| GhOpError::Thread(e.into()))?;
+                    } else if from_pending {
+                        let _ = reset_pending_row_attempts(&tx, pending);
                     }
                     tx.commit().map_err(|e| GhOpError::Thread(e.into()))?;
                     return Ok(HydrationOutcome::Done);
@@ -3934,8 +4135,12 @@ fn hydrate_pending_row(
                 // Compare `dismissed_ext_revision` directly rather than `e.status` so an
                 // intermediate 'replied' tick before late `gh posted` registration never brings
                 // an already-dismissed or already-handed-off card back into New (#5868 Nit 2).
+                // Preserve explicit dismissal even when the card was previously handed off (#5884 Nit 5).
                 let e = existing.as_ref().expect("checked Some");
-                if e.status != "dismissed"
+                let explicitly_dismissed = e.status == "dismissed"
+                    || load_explicit_dismiss_rev(&tx, &pending.thread_id).as_deref()
+                        == Some(eff_ext_revision.as_str());
+                if !explicitly_dismissed
                     && e.action_state
                         .as_deref()
                         .is_some_and(|s| s.starts_with("dispatched:"))
@@ -4002,16 +4207,17 @@ fn hydrate_pending_row(
             )
         };
 
-        // Nit 4 (#5854) + Nit 1 (#5877): persist head-moved state in `schema_meta` across ALL
-        // summary states (`pending`, `fallback`, `ready`, `failed`) whenever an inbound PR head
-        // SHA moves without generating a new external revision, so subsequent summary rewrites
-        // never erase the hint and `land` mails always carry a dedicated warning line.
-        let existing_head_moved = load_head_moved_notice(&tx, &pending.thread_id)
-            .filter(|n| n.card_revision == eff_ext_revision);
-        let next_head_moved: Option<HeadMovedNotice> = if revision_changed
-            || status == "dismissed"
-            || kind != "inbound_pr"
-        {
+        // Nit 4 (#5854) + Nit 1 (#5877) + I2 (#5884): persist head-moved state in `schema_meta`
+        // across ALL summary states (`pending`, `fallback`, `ready`, `failed`) AND across later
+        // outsider comments/reviews (including same-tick push + comment) so an outsider cannot
+        // erase the hint by commenting after pushing a commit with TJ's email. Drop it ONLY when:
+        // (a) the card is handled (status != 'new', i.e. replied/dismissed; handoff/land also
+        //     clears in `apply_action`),
+        // (b) `pr_head_sha` reverts back to the original `from_sha`, or
+        // (c) an honest external push replaces the PR head (`pr_head_sha` moves to a new SHA
+        //     attributed to an external author, generating its own `pr_head` event).
+        let existing_head_moved = load_head_moved_notice(&tx, &pending.thread_id);
+        let next_head_moved: Option<HeadMovedNotice> = if status != "new" || kind != "inbound_pr" {
             None
         } else if let (Some(prev_sha), Some(cur_sha)) =
             (head_moved_from_sha.as_deref(), pr_head_sha.as_deref())
@@ -4284,8 +4490,14 @@ fn hydrate_pending_row(
             delete_head_moved_notice(&tx, &pending.thread_id).map_err(GhOpError::Thread)?;
         }
 
+        if revision_changed {
+            let _ = delete_explicit_dismiss_rev(&tx, &pending.thread_id);
+        }
+
         if from_pending && !agent_posts_grew {
             delete_pending_row(&tx, pending).map_err(|e| GhOpError::Thread(e.into()))?;
+        } else if from_pending {
+            let _ = reset_pending_row_attempts(&tx, pending);
         }
         tx.commit().map_err(|e| GhOpError::Thread(e.into()))?;
         report.changed = true;
@@ -4920,12 +5132,14 @@ fn run_summary_attempt(
                     latest_ext_excerpt,
                 );
             }
+            // Strip any untrusted bullet claiming "Head moved to ..." so prompt-injected
+            // summaries can never forge the authoritative server-side hint (#5884 Nit 1).
             let clean_bullets: Vec<String> = out
                 .bullets
                 .iter()
-                .take(3)
                 .map(|b| sanitize_display_text(ws, b, 180))
-                .filter(|b| !b.is_empty())
+                .filter(|b| !b.is_empty() && !is_head_moved_bullet(b))
+                .take(3)
                 .collect();
             let mut bullets_json = serde_json::to_string(&clean_bullets)?;
             let action = match out.suggested_action.as_str() {
@@ -4943,7 +5157,7 @@ fn run_summary_attempt(
                 .optional()?
                 .flatten();
             if let Some(notice) =
-                active_head_moved_notice(&tx, thread_id, expected_rev, cur_pr_head.as_deref())
+                active_head_moved_notice(&tx, thread_id, cur_pr_head.as_deref())
             {
                 bullets_json = annotate_head_moved_bullets(&bullets_json, &notice.to_sha);
             }
@@ -5015,11 +5229,13 @@ fn record_summary_failure(
     if fb_headline.is_empty() {
         fb_headline = truncate_chars(&fb_excerpt, 100);
     }
-    let fb_bullets: Vec<String> = if fb_excerpt.is_empty() || fb_excerpt == fb_headline {
-        Vec::new()
-    } else {
-        vec![fb_excerpt]
-    };
+    let fb_bullets: Vec<String> =
+        if fb_excerpt.is_empty() || fb_excerpt == fb_headline || is_head_moved_bullet(&fb_excerpt)
+        {
+            Vec::new()
+        } else {
+            vec![fb_excerpt]
+        };
     let mut bullets_json = serde_json::to_string(&fb_bullets)?;
     let now_str = fmt_ts(now);
 
@@ -5033,9 +5249,7 @@ fn record_summary_failure(
         )
         .optional()?
         .flatten();
-    if let Some(notice) =
-        active_head_moved_notice(&tx, thread_id, expected_rev, cur_pr_head.as_deref())
-    {
+    if let Some(notice) = active_head_moved_notice(&tx, thread_id, cur_pr_head.as_deref()) {
         bullets_json = annotate_head_moved_bullets(&bullets_json, &notice.to_sha);
     }
     let seq = next_inbox_seq(&tx)?;
@@ -5356,8 +5570,9 @@ fn stamp_recheck_backoff(
     now: DateTime<Utc>,
     recheck_secs: i64,
     thread_id: &str,
+    err_msg: &str,
 ) {
-    let err_count = state.record_recheck_error(thread_id);
+    let err_count = state.record_recheck_error(thread_id, err_msg);
     let shift = err_count.saturating_sub(1).min(5);
     let extra_backoff = (recheck_secs.saturating_mul(1i64 << shift))
         .saturating_sub(recheck_secs)
@@ -5439,11 +5654,12 @@ fn rotate_etag_rechecks_step(
                 // I1 (#5868) + Nit 6 (#5877): Stamp and back off this thread so a single 403/5xx
                 // thread never starves remaining rechecks or due auto-handle mails; stop remaining
                 // thread work after 3 in a row without overwriting global `poll_status` to "error".
-                stamp_recheck_backoff(conn, state, now, recheck_secs, &tid);
+                stamp_recheck_backoff(conn, state, now, recheck_secs, &tid, &message);
                 ctrl.consecutive_thread_http_failures =
                     ctrl.consecutive_thread_http_failures.saturating_add(1);
                 if ctrl.consecutive_thread_http_failures >= MAX_CONSECUTIVE_THREAD_HTTP_FAILURES {
                     let _ = record_thread_brake_warning(ws, conn, now, &message, report);
+                    ctrl.thread_brake_tripped = true;
                     ctrl.abort_github = true;
                     break;
                 }
@@ -5453,10 +5669,10 @@ fn rotate_etag_rechecks_step(
                 ctrl.abort_github = true;
                 break;
             }
-            Err(GhOpError::Thread(_)) => {
+            Err(GhOpError::Thread(err)) => {
                 // I6: ALWAYS stamp last_rechecked_at forward with exponential backoff on per-thread
                 // errors (e.g. 404 deleted repo) so failing threads NEVER starve the rest of the queue!
-                stamp_recheck_backoff(conn, state, now, recheck_secs, &tid);
+                stamp_recheck_backoff(conn, state, now, recheck_secs, &tid, &err.to_string());
             }
         }
     }
@@ -5675,12 +5891,14 @@ fn drain_auto_dispatch_step(
                             break;
                         }
                         GhOpError::Forbidden { message } | GhOpError::ServerError { message } => {
+                            state.record_recheck_error(&thread_id, &message);
                             ctrl.consecutive_thread_http_failures =
                                 ctrl.consecutive_thread_http_failures.saturating_add(1);
                             if ctrl.consecutive_thread_http_failures
                                 >= MAX_CONSECUTIVE_THREAD_HTTP_FAILURES
                             {
                                 let _ = record_thread_brake_warning(ws, conn, now, &message, report);
+                                ctrl.thread_brake_tripped = true;
                                 ctrl.abort_github = true;
                                 break;
                             }
@@ -5690,7 +5908,9 @@ fn drain_auto_dispatch_step(
                             ctrl.abort_github = true;
                             break;
                         }
-                        GhOpError::Thread(_) => {}
+                        GhOpError::Thread(err) => {
+                            state.record_recheck_error(&thread_id, &err.to_string());
+                        }
                     }
                     continue;
                 }
@@ -5756,7 +5976,6 @@ fn drain_auto_dispatch_step(
             let head_moved_line = active_head_moved_notice(
                 &tx,
                 &fresh.thread_id,
-                &fresh.latest_ext_revision,
                 fresh.pr_head_sha.as_deref(),
             )
             .map(|notice| format_head_moved_warning_line(&notice, "acting"))
@@ -6562,12 +6781,9 @@ pub fn apply_action(
                 "Expected PR Head SHA: {sha}\n\
                  MANDATORY CHECK: Verify remote PR HEAD still matches {sha} via `gh api` before landing; refuse and notify operator if HEAD moved.\n"
             ));
-            if let Some(notice) = active_head_moved_notice(
-                &tx,
-                thread_id,
-                &card.latest_ext_revision,
-                Some(sha.as_str()),
-            ) {
+            if let Some(notice) =
+                active_head_moved_notice(&tx, thread_id, Some(sha.as_str()))
+            {
                 body.push_str(&format_head_moved_warning_line(&notice, "landing"));
             }
         }
@@ -6696,6 +6912,8 @@ pub fn apply_action(
         }
 
         let _ = delete_auto_dispatch_target(&tx, thread_id);
+        let _ = delete_head_moved_notice(&tx, thread_id);
+        let _ = delete_explicit_dismiss_rev(&tx, thread_id);
         let fresh = get_card(&tx, thread_id)?
             .ok_or_else(|| InboxError::NotFound("thread not found".to_string()))?;
         tx.commit()?;
@@ -6818,6 +7036,13 @@ pub fn dismiss(
     }
     let _ = delete_auto_dispatch_target(&tx, thread_id);
     let _ = delete_head_moved_notice(&tx, thread_id);
+    if card
+        .action_state
+        .as_deref()
+        .is_some_and(|s| s.starts_with("dispatched:"))
+    {
+        let _ = save_explicit_dismiss_rev(&tx, thread_id, ext_revision);
+    }
     tx.commit()?;
     Ok(DismissResponse {
         ok: true,

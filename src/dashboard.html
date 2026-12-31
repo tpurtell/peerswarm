@@ -1127,6 +1127,7 @@
   .ghx-sk i + i { width: 82%; height: 13px; }
   .ghx-foot { display: flex; align-items: center; gap: 8px; min-width: 0; }
   .ghx-foot > span { flex: 1; min-width: 0; }
+  .ghx-warn { display: block; margin-top: 2px; color: var(--warn); font-weight: 600; overflow-wrap: anywhere; }
   .ghx-foot .btn, .ghx-bar .btn, .ghnote .btn[data-fk] { min-height: 44px; flex: none; }
   .ghx-bar { display: flex; align-items: center; gap: 8px; min-width: 0; }
   .ghx-rr { display: flex; align-items: center; gap: 4px; min-width: 0; padding-right: 10px; }
@@ -8878,10 +8879,11 @@ function ghxErrText(L) {
     : e.status === 404 ? 'The server has no GitHub inbox to read.' : e.status === 429 ? 'Asked too often. Try again in a moment.' + kept : `The inbox could not be loaded (HTTP ${e.status}).` + kept;
 }
 function ghxScopeLine(own) { const g = ghxSnap(); return g.poll_status === 'missing_scope' ? `<div class="ghx-line warn" role="status"${own ? ' style="border:0;border-radius:10px"' : ''}><span${own ? '' : ' class="clamp2"'}>${esc(g.scope_hint || 'GitHub does not let this sign-in read notifications, so nothing new arrives.')}</span></div>` : ''; }
+function ghxThreadWarn() { const g = ghxSnap(); return g.poll_status === 'ok' && g.poll_error ? String(g.poll_error).trim().slice(0, 200) : ''; }
 
 // ----- Now: the tile in Needs you -----
 function ghxTileHtml() {
-  const L = GHX.lists.new, rows = ghxShown('new'), n = ghxCount(), top = rows.slice(0, 3);
+  const L = GHX.lists.new, rows = ghxShown('new'), n = ghxCount(), top = rows.slice(0, 3), warn = ghxThreadWarn();
   const wait = !L.loaded && !L.error && n > 0 && isUnlocked();   // a locked device reads nothing, so it shows no rows that would never arrive
   // "N more" counts rows that can be opened. Once the whole list is here, that is the list itself; the server's number
   // only stands in for rows that are not loaded yet (it may count items that this page files under Handed off).
@@ -8889,6 +8891,7 @@ function ghxTileHtml() {
   return `<div class="ghx"><div class="ghx-h" role="button" tabindex="0" data-act="ghx-sheet" data-fk="h" aria-label="GitHub inbox: ${n ? n + ' new' : 'nothing new'}. Open the inbox">
       <b class="t1" style="font-size:15.5px">GitHub</b>${n ? pill('info', `${n} new`) : '<span class="t3">nothing new</span>'}<span class="spacer"></span>${CHEV}</div>
     ${ghxScopeLine()}
+    ${warn ? `<div class="ghx-line warn" role="status"><span class="clamp2">${esc(warn)}</span></div>` : ''}
     ${L.error && !top.length ? `<div class="ghx-line" role="status"><span>${esc(ghxErrText(L))}</span><button class="btn sm" data-act="${L.error.status === 401 ? 'settings' : 'ghx-retry'}" data-fk="retry">${L.error.status === 401 ? 'Unlock' : 'Retry'}</button></div>` : ''}
     ${top.length || wait ? `<div class="ghx-list">${top.map(ghxRowHtml).join('') || ghxSkeleton(Math.min(n, 3))}</div>` : ''}
     ${rest > 0 && (top.length || wait) ? `<div class="ghx-more" role="button" tabindex="0" data-act="ghx-sheet" data-fk="more" style="border-top:1px solid var(--line)"><span>${rest} more</span><span class="spacer"></span>${CHEV}</div>` : ''}</div>`;
@@ -8906,12 +8909,12 @@ function ghxFocus(box, fk) { for (const el of box.querySelectorAll('[data-fk]'))
 
 // ----- the sheet: the whole inbox, and the rules -----
 function ghxPollHtml() {
-  const g = ghxSnap(), ok = g.last_success_at ? agoWords(g.last_success_at) : '';
+  const g = ghxSnap(), ok = g.last_success_at ? agoWords(g.last_success_at) : '', warn = ghxThreadWarn();
   const text = g.poll_status === 'uninitialized' ? 'Waiting for the first check of GitHub.' : g.poll_status === 'offline' ? `GitHub could not be reached${ok ? '; last read ' + ok : ''}. What is here is the last copy.`
     : g.poll_status === 'error' ? `The last check of GitHub failed${g.poll_error ? ' (' + String(g.poll_error).slice(0, 160) + ')' : ''}${ok ? '; last read ' + ok : ''}.`
     : g.poll_status === 'rate_limited' ? `GitHub asked for a pause, so it is not being read for a while${ok ? '; last read ' + ok : ''}. It starts again by itself.`
     : g.poll_status === 'missing_scope' ? 'GitHub is not being read.' : ok ? `GitHub was read ${ok}.` : 'GitHub has not been read yet.';
-  return `<div class="ghx-foot"><span class="t3">${esc(text)}</span><button class="btn sm ghost" data-act="ghx-refresh" data-fk="refresh"${GHX.refreshing ? ' disabled' : ''}>${GHX.refreshing ? 'Checking…' : 'Check now'}</button></div>`;
+  return `<div class="ghx-foot"><span class="t3">${esc(text)}${warn ? `<span class="ghx-warn" role="status">${esc(warn)}</span>` : ''}</span><button class="btn sm ghost" data-act="ghx-refresh" data-fk="refresh"${GHX.refreshing ? ' disabled' : ''}>${GHX.refreshing ? 'Checking…' : 'Check now'}</button></div>`;
 }
 function ghxListHtml() {
   const v = GHX.view, L = GHX.lists[v], rows = ghxShown(v), c = GHX.counts || {}, g = ghxSnap();

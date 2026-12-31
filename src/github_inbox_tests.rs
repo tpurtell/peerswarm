@@ -324,6 +324,39 @@ fn setup_pr_routes(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
+fn setup_issue_routes(
+    fetcher: &mut MockFetcher,
+    repo: &str,
+    number: i64,
+    author_id: i64,
+    author_login: &str,
+    created_at: &str,
+    updated_at: &str,
+    issue_comments: Value,
+    etag_ver: &str,
+) {
+    fetcher.set_route(
+        format!("repos/{repo}/issues/{number}"),
+        MockFetcher::ok_json(
+            json!({
+                "number": number,
+                "title": format!("Issue #{number} title"),
+                "body": "Issue description body",
+                "state": "open",
+                "created_at": created_at,
+                "updated_at": updated_at,
+                "user": { "id": author_id, "login": author_login, "type": "User" }
+            }),
+            Some(&format!("\"iss-{etag_ver}\"")),
+        ),
+    );
+    fetcher.set_route(
+        format!("repos/{repo}/issues/{number}/comments?per_page=100"),
+        MockFetcher::ok_json(issue_comments, Some(&format!("\"ic-{etag_ver}\""))),
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Group 1: Parent updated_at ignored, owner metadata edits & zero self-alerts
 // ---------------------------------------------------------------------------
@@ -5877,6 +5910,45 @@ mod review_5854_probes {
             "head move while pending must persist into fallback bullets: {:?}",
             cp.summary.bullets
         );
+        // Second non-external move (SHA_C -> SHA_D) BEFORE landing updates the hint to
+        // dddddddddddd while keeping original base SHA_A; reverting back to SHA_A clears it!
+        h2.commit(OWN, SHA_D, TJ, "2026-12-31T00:02:45Z");
+        h2.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_D, json!([]), json!([]), json!([]), "v3");
+        h2.tick("2026-12-31T00:02:48Z", Some(no("2026-12-31T00:02:45Z")));
+        let cd = h2.card("t").unwrap();
+        assert!(
+            cd.summary
+                .bullets
+                .iter()
+                .any(|b| b == "Head moved to dddddddddddd since summary"),
+            "second non-external move must update hint to dddddddddddd: {:?}",
+            cd.summary.bullets
+        );
+        assert_eq!(
+            load_head_moved_notice(&h2.env.conn, "t")
+                .map(|n| (n.from_sha, n.to_sha)),
+            Some((SHA_A.to_string(), SHA_D.to_string()))
+        );
+        h2.commit(OWN, SHA_A, TJ, "2026-12-31T00:02:49Z");
+        h2.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_A, json!([]), json!([]), json!([]), "v4");
+        h2.tick("2026-12-31T00:02:50Z", Some(no("2026-12-31T00:02:49Z")));
+        let crev = h2.card("t").unwrap();
+        assert!(
+            !crev
+                .summary
+                .bullets
+                .iter()
+                .any(|b| b.starts_with("Head moved to ")),
+            "reverting head back to original summarized SHA must clear hint: {:?}",
+            crev.summary.bullets
+        );
+        assert!(load_head_moved_notice(&h2.env.conn, "t").is_none());
+
+        // Move to SHA_C again while summary is still in fallback -> land mail carries WARNING
+        // AND handling (`land`) clears the persisted notice.
+        h2.commit(OWN, SHA_C, TJ, "2026-12-31T00:02:55Z");
+        h2.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_C, json!([]), json!([]), json!([]), "v5");
+        h2.tick("2026-12-31T00:02:56Z", Some(no("2026-12-31T00:02:55Z")));
         let ws2 = h2.env.ws.clone();
         let land_fb = apply_action(
             &ws2,
@@ -5890,7 +5962,7 @@ mod review_5854_probes {
                 request_id: "land-nit1-fallback".into(),
             },
             String::new(),
-            ts("2026-12-31T00:02:50Z"),
+            ts("2026-12-31T00:02:58Z"),
         )
         .unwrap();
         let fb_body: String = h2
@@ -5910,46 +5982,14 @@ mod review_5854_probes {
             fb_body.contains("Validated first-pass summary unavailable"),
             "fallback land mail must still omit untrusted summary text:\n{fb_body}"
         );
-
-        // Second non-external move (SHA_C -> SHA_D) updates the hint to dddddddddddd while
-        // keeping original base SHA_A; reverting back to SHA_A clears the hint cleanly!
-        h2.commit(OWN, SHA_D, TJ, "2026-12-31T00:03:00Z");
-        h2.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_D, json!([]), json!([]), json!([]), "v3");
-        h2.tick("2026-12-31T00:03:10Z", Some(no("2026-12-31T00:03:00Z")));
-        let cd = h2.card("t").unwrap();
         assert!(
-            cd.summary
-                .bullets
-                .iter()
-                .any(|b| b == "Head moved to dddddddddddd since summary"),
-            "second non-external move must update hint to dddddddddddd: {:?}",
-            cd.summary.bullets
+            load_head_moved_notice(&h2.env.conn, "t").is_none(),
+            "landing the card must clear the handled Head moved notice"
         );
-        assert_eq!(
-            load_head_moved_notice(&h2.env.conn, "t")
-                .map(|n| (n.from_sha, n.to_sha)),
-            Some((SHA_A.to_string(), SHA_D.to_string()))
-        );
-        h2.commit(OWN, SHA_A, TJ, "2026-12-31T00:03:20Z");
-        h2.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_A, json!([]), json!([]), json!([]), "v4");
-        h2.tick("2026-12-31T00:03:30Z", Some(no("2026-12-31T00:03:20Z")));
-        let crev = h2.card("t").unwrap();
-        assert!(
-            !crev
-                .summary
-                .bullets
-                .iter()
-                .any(|b| b.starts_with("Head moved to ")),
-            "reverting head back to original summarized SHA must clear hint: {:?}",
-            crev.summary.bullets
-        );
-        assert!(load_head_moved_notice(&h2.env.conn, "t").is_none());
 
-        // New external revision clears any previous head-moved notice so it never leaks onto rev2.
-        h2.commit(OWN, SHA_C, TJ, "2026-12-31T00:03:40Z");
-        h2.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_C, json!([]), json!([]), json!([]), "v5");
-        h2.tick("2026-12-31T00:03:50Z", Some(no("2026-12-31T00:03:40Z")));
-        assert!(load_head_moved_notice(&h2.env.conn, "t").is_some());
+        // Once handled (`land`ed at SHA_C), a subsequent outsider comment on SHA_C starts fresh
+        // with NO stale Head moved warning; whereas an UNHANDLED card keeps the notice across
+        // outsider comments (tested exhaustively in `r5884_i2_*`).
         h2.s.fail_mode = false;
         h2.pr(
             OWN,
@@ -5970,7 +6010,6 @@ mod review_5854_probes {
             .bullets
             .iter()
             .any(|b| b.starts_with("Head moved to ")));
-        // Landing rev2 (whose head has NOT moved since rev2 was summarized) emits NO false warning.
         let land_clean = apply_action(
             &ws2,
             &mut h2.env.conn,
@@ -5997,7 +6036,7 @@ mod review_5854_probes {
             .unwrap();
         assert!(
             !clean_body.contains("Head moved to "),
-            "clean rev2 land mail must not emit false Head moved warning:\n{clean_body}"
+            "clean rev2 after handling must not emit false Head moved warning:\n{clean_body}"
         );
     }
 
@@ -6073,14 +6112,19 @@ mod review_5854_probes {
             .unwrap();
         assert_eq!(b05_before, "2026-12-31T00:02:00Z", "brake must stop before b05");
 
-        // Next tick at 00:11: b01..b03 are backed off; b04 hits 403 (1 failure < 3), then b05 succeeds ->
-        // poll_status remains "ok" AND poll_error clears back to None!
+        // Next tick at 00:11: b01..b03 are still backed off, b04 hits 403 (1 failure < 3), and b05
+        // succeeds -> poll_status stays "ok", b05 is rechecked, AND poll_error MUST STILL report
+        // the 4 failing/backed-off threads (never silently cleared while threads still fail, #5884 I1)!
         h.tick("2026-12-31T00:11:00Z", None);
         let snap2 = snapshot_summary(&h.env.conn, &h.env.ws.config.github).unwrap();
         assert_eq!(snap2.poll_status, "ok");
-        assert_eq!(
-            snap2.poll_error, None,
-            "clean tick after brake recovery must clear poll_error"
+        assert!(
+            snap2
+                .poll_error
+                .as_deref()
+                .is_some_and(|e| e.contains("4 threads could not be read") && e.contains("403")),
+            "poll_error must stay visible while 4 threads remain failing/backed-off, got {:?}",
+            snap2.poll_error
         );
         let b05_after: String = h
             .env
@@ -6093,6 +6137,31 @@ mod review_5854_probes {
             .unwrap();
         assert_eq!(b05_after, "2026-12-31T00:11:00Z", "healthy b05 must be rechecked");
 
+        // Restore b01..b04 routes and advance past recheck interval -> all 4 recover and poll_error clears!
+        for i in 1..=4i64 {
+            setup_pr_routes(
+                &mut h.f,
+                EXT,
+                i,
+                100,
+                "tpurtell",
+                "2026-12-30T00:00:00Z",
+                "",
+                SHA_A,
+                json!([cm(i, EVE, "2026-12-31T00:01:00Z")]),
+                json!([]),
+                json!([]),
+                "v1",
+            );
+        }
+        h.tick("2026-12-31T00:25:00Z", None);
+        let snap_recovered = snapshot_summary(&h.env.conn, &h.env.ws.config.github).unwrap();
+        assert_eq!(snap_recovered.poll_status, "ok");
+        assert_eq!(
+            snap_recovered.poll_error, None,
+            "clean tick after all failing threads recover must clear poll_error"
+        );
+
         // Contrast: a real global HTTP 500 on /notifications MUST still report poll_status="error"!
         h.f.push_notif(Ok(GhApiResponse {
             status: 500,
@@ -6102,7 +6171,7 @@ mod review_5854_probes {
         poll_tick(
             &h.env.ws,
             &mut h.env.conn,
-            ts("2026-12-31T00:12:00Z"),
+            ts("2026-12-31T00:26:00Z"),
             &mut h.st,
             &mut h.f,
             &mut h.s,
@@ -6427,5 +6496,862 @@ mod review_5854_probes {
         assert_eq!(c2_resurfaced.status, "new");
         assert!(c2_resurfaced.is_new);
         assert_eq!(h2.p.events.len(), pushes_before2 + 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // Review #5884 R2 fixes (#1704): I1, I2, Nits 1–5
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn r5884_i1_failing_threads_stay_visible_across_backoff_ticks_until_recovered() {
+        // Case A (Claude's exact probe): 6 new pending threads all failing HTTP 500 across ticks
+        // while `/notifications` keeps returning 304 -> poll_status stays "ok" AND poll_error
+        // MUST stay populated on EVERY tick (zero flickering while threads are in backoff!) until
+        // all 6 recover and drain out of `github_inbox_pending`.
+        let mut h = H::new();
+        let mut arr = vec![];
+        for i in 1..=6i64 {
+            arr.push(notif_json(
+                &format!("p{i:02}"),
+                EXT,
+                "Issue",
+                i,
+                &format!("Pending {i}"),
+                "2026-12-31T00:01:00Z",
+                true,
+            ));
+            h.f.set_route(
+                format!("repos/{EXT}/issues/{i}"),
+                GhApiResponse {
+                    status: 500,
+                    body: "Internal Server Error".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        // Tick 0: /notifications returns 6 new threads; first 3 fail 500 -> brake trips.
+        h.tick("2026-12-31T00:02:00Z", Some(json!(arr)));
+        let s0 = snapshot_summary(&h.env.conn, &h.env.ws.config.github).unwrap();
+        assert_eq!(s0.poll_status, "ok");
+        assert!(
+            s0.poll_error
+                .as_deref()
+                .is_some_and(|e| e.contains("Per-thread HTTP brake") && e.contains("500")),
+            "tick 0 brake warning missing: {:?}",
+            s0.poll_error
+        );
+
+        // Next 10 ticks (15s apart): `/notifications` answers 304; p04..p06 fail on tick 1, then
+        // all 6 sit in exponential backoff -> EVERY SINGLE TICK must preserve poll_status="ok"
+        // and a non-empty poll_error warning!
+        for k in 1..=10i64 {
+            let t = ts("2026-12-31T00:02:00Z") + ChronoDuration::seconds(k * 15);
+            h.tick(&fmt_ts(t), None);
+            let s = snapshot_summary(&h.env.conn, &h.env.ws.config.github).unwrap();
+            assert_eq!(s.poll_status, "ok", "tick {k} must preserve poll_status=ok");
+            assert!(
+                s.poll_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("500")),
+                "tick {k} must keep per-thread warning visible across backoff ticks, got {:?}",
+                s.poll_error
+            );
+        }
+
+        // Recover all 6 threads and advance past their backoff window -> warning clears cleanly!
+        for i in 1..=6i64 {
+            setup_issue_routes(
+                &mut h.f,
+                EXT,
+                i,
+                100,
+                "tpurtell",
+                "2026-12-30T00:00:00Z",
+                "",
+                json!([cm(i, EVE, "2026-12-31T00:01:00Z")]),
+                "v1",
+            );
+        }
+        h.tick("2026-12-31T01:30:00Z", None);
+        let s_done = snapshot_summary(&h.env.conn, &h.env.ws.config.github).unwrap();
+        assert_eq!(s_done.poll_status, "ok");
+        assert_eq!(
+            s_done.poll_error, None,
+            "once all 6 pending threads recover, poll_error must clear to None"
+        );
+        assert_eq!(s_done.new_count, 6);
+
+        // Case B (Claude's 2-thread probe): only 2 new threads failing HTTP 500 (never reaches
+        // the 3-failure brake threshold) -> MUST STILL surface a warning across backoff ticks
+        // and clear once recovered!
+        let mut h2 = H::new();
+        for i in 1..=2i64 {
+            h2.f.set_route(
+                format!("repos/{EXT}/issues/{i}"),
+                GhApiResponse {
+                    status: 500,
+                    body: "Internal Server Error".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        h2.tick(
+            "2026-12-31T00:02:00Z",
+            Some(json!([
+                notif_json("q1", EXT, "Issue", 1, "Q1", "2026-12-31T00:01:00Z", true),
+                notif_json("q2", EXT, "Issue", 2, "Q2", "2026-12-31T00:01:00Z", true),
+            ])),
+        );
+        let q0 = snapshot_summary(&h2.env.conn, &h2.env.ws.config.github).unwrap();
+        assert_eq!(q0.poll_status, "ok");
+        assert!(
+            q0.poll_error
+                .as_deref()
+                .is_some_and(|e| e.contains("2 threads could not be read") && e.contains("500")),
+            "2 failing threads must surface warning even below brake threshold, got {:?}",
+            q0.poll_error
+        );
+        // Backoff tick (15s later, retry_at is 30s out): warning MUST still be visible.
+        h2.tick("2026-12-31T00:02:15Z", None);
+        let q1 = snapshot_summary(&h2.env.conn, &h2.env.ws.config.github).unwrap();
+        assert_eq!(q1.poll_status, "ok");
+        assert!(
+            q1.poll_error
+                .as_deref()
+                .is_some_and(|e| e.contains("2 threads could not be read") && e.contains("500")),
+            "2 failing threads must remain visible while backed off, got {:?}",
+            q1.poll_error
+        );
+        // Recover both threads -> warning clears.
+        for i in 1..=2i64 {
+            setup_issue_routes(
+                &mut h2.f,
+                EXT,
+                i,
+                100,
+                "tpurtell",
+                "2026-12-30T00:00:00Z",
+                "",
+                json!([cm(i, EVE, "2026-12-31T00:01:00Z")]),
+                "v1",
+            );
+        }
+        h2.tick("2026-12-31T00:03:00Z", None);
+        let q_done = snapshot_summary(&h2.env.conn, &h2.env.ws.config.github).unwrap();
+        assert_eq!(q_done.poll_status, "ok");
+        assert_eq!(q_done.poll_error, None);
+
+        // Case C: Dismissing a failing open card clears its warning on the next tick.
+        h2.f.set_route(
+            format!("repos/{EXT}/issues/1"),
+            GhApiResponse {
+                status: 403,
+                body: "{\"message\":\"SAML\"}".into(),
+                ..Default::default()
+            },
+        );
+        h2.tick("2026-12-31T00:10:00Z", None);
+        let qc = snapshot_summary(&h2.env.conn, &h2.env.ws.config.github).unwrap();
+        assert_eq!(qc.poll_status, "ok");
+        assert!(
+            qc.poll_error
+                .as_deref()
+                .is_some_and(|e| e.contains("1 thread could not be read") && e.contains("403")),
+            "single failing open card must surface warning, got {:?}",
+            qc.poll_error
+        );
+        let q1_rev = h2.card("q1").unwrap().latest_ext_revision;
+        dismiss(
+            &mut h2.env.conn,
+            DismissRequest {
+                thread_id: Some("q1".into()),
+                ext_revision: Some(q1_rev),
+                all: false,
+                through_seq: None,
+            },
+            String::new(),
+            ts("2026-12-31T00:10:10Z"),
+        )
+        .unwrap();
+        h2.tick("2026-12-31T00:10:30Z", None);
+        let qc_cleared = snapshot_summary(&h2.env.conn, &h2.env.ws.config.github).unwrap();
+        assert_eq!(qc_cleared.poll_status, "ok");
+        assert_eq!(
+            qc_cleared.poll_error, None,
+            "dismissing the only failing card must clear poll_error on next tick"
+        );
+    }
+
+    #[test]
+    fn r5884_i2_outsider_comment_cannot_erase_head_moved_notice() {
+        const SHA_D: &str = "dddddddddddddddddddddddddddddddddddddddd";
+
+        // Attack order A (Claude's exact probe):
+        // 1. Outsider's PR at commit A -> summarized.
+        // 2. Outsider pushes C committed with TJ's email -> hint appears.
+        // 3. Outsider posts comment #10 (new card_revision!) -> card STILL shows
+        //    "Head moved to cccccccccccc since summary" AND `land` mail STILL emits
+        //    the dedicated `WARNING: Head moved to cccccccccccc since summary` line!
+        let mut h = H::new();
+        h.commit(OWN, SHA_A, EVE, "2026-12-30T23:00:00Z");
+        h.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_A, json!([]), json!([]), json!([]), "v1");
+        h.tick("2026-12-31T00:02:00Z", Some(no("2026-12-31T00:01:00Z")));
+        let rev1 = h.card("t").unwrap().latest_ext_revision;
+
+        h.commit(OWN, SHA_C, TJ, "2026-12-31T00:02:30Z");
+        h.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_C, json!([]), json!([]), json!([]), "v2");
+        h.tick("2026-12-31T00:02:40Z", Some(no("2026-12-31T00:02:30Z")));
+        assert!(h
+            .card("t")
+            .unwrap()
+            .summary
+            .bullets
+            .iter()
+            .any(|b| b == "Head moved to cccccccccccc since summary"));
+
+        // Now outsider comments #10 to advance `latest_ext_revision`.
+        h.pr(
+            OWN,
+            EVE,
+            "2026-12-31T00:01:00Z",
+            SHA_C,
+            json!([cm(10, EVE, "2026-12-31T00:03:00Z")]),
+            json!([]),
+            json!([]),
+            "v3",
+        );
+        h.tick("2026-12-31T00:03:10Z", Some(no("2026-12-31T00:03:00Z")));
+        let c_after_comment = h.card("t").unwrap();
+        assert_ne!(c_after_comment.latest_ext_revision, rev1);
+        assert_eq!(c_after_comment.pr_head_sha.as_deref(), Some(SHA_C));
+        assert!(
+            c_after_comment
+                .summary
+                .bullets
+                .iter()
+                .any(|b| b == "Head moved to cccccccccccc since summary"),
+            "outsider comment must NOT erase Head moved hint from card: {:?}",
+            c_after_comment.summary.bullets
+        );
+        // Verify active_head_moved_notice rejects a mismatched SHA (#5884 Nit 3).
+        assert!(
+            active_head_moved_notice(&h.env.conn, "t", Some(SHA_A)).is_none(),
+            "active_head_moved_notice must reject mismatched pr_head_sha"
+        );
+        assert!(
+            active_head_moved_notice(&h.env.conn, "t", Some(SHA_C)).is_some(),
+            "active_head_moved_notice must match current pr_head_sha"
+        );
+
+        let ws = h.env.ws.clone();
+        let land_res = apply_action(
+            &ws,
+            &mut h.env.conn,
+            ActionRequest {
+                thread_id: "t".into(),
+                ext_revision: c_after_comment.latest_ext_revision,
+                action: "land".into(),
+                expected_head_sha: Some(SHA_C.into()),
+                note: None,
+                request_id: "land-5884-i2-order-a".into(),
+            },
+            String::new(),
+            ts("2026-12-31T00:03:20Z"),
+        )
+        .unwrap();
+        let body_a: String = h
+            .env
+            .conn
+            .query_row(
+                "SELECT body FROM messages WHERE id = ?1",
+                params![land_res.mail_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            body_a.contains("WARNING: Head moved to cccccccccccc since summary (was aaaaaaaaaaaa;"),
+            "land mail after outsider comment MUST still emit Head moved WARNING:\n{body_a}"
+        );
+        assert!(load_head_moved_notice(&h.env.conn, "t").is_none());
+
+        // Attack order B (same-tick push C with TJ's email + outsider comment #10):
+        // Hint MUST appear on the card AND reach the `land` mail!
+        let mut h2 = H::new();
+        h2.commit(OWN, SHA_A, EVE, "2026-12-30T23:00:00Z");
+        h2.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_A, json!([]), json!([]), json!([]), "v1");
+        h2.tick("2026-12-31T00:02:00Z", Some(no("2026-12-31T00:01:00Z")));
+
+        h2.commit(OWN, SHA_C, TJ, "2026-12-31T00:02:30Z");
+        h2.pr(
+            OWN,
+            EVE,
+            "2026-12-31T00:01:00Z",
+            SHA_C,
+            json!([cm(10, EVE, "2026-12-31T00:02:35Z")]),
+            json!([]),
+            json!([]),
+            "v2",
+        );
+        h2.tick("2026-12-31T00:02:40Z", Some(no("2026-12-31T00:02:35Z")));
+        let c_same_tick = h2.card("t").unwrap();
+        assert!(
+            c_same_tick
+                .summary
+                .bullets
+                .iter()
+                .any(|b| b == "Head moved to cccccccccccc since summary"),
+            "same-tick spoofed push + comment must still surface Head moved hint: {:?}",
+            c_same_tick.summary.bullets
+        );
+        let ws2 = h2.env.ws.clone();
+        let land_b = apply_action(
+            &ws2,
+            &mut h2.env.conn,
+            ActionRequest {
+                thread_id: "t".into(),
+                ext_revision: c_same_tick.latest_ext_revision,
+                action: "land".into(),
+                expected_head_sha: Some(SHA_C.into()),
+                note: None,
+                request_id: "land-5884-i2-order-b".into(),
+            },
+            String::new(),
+            ts("2026-12-31T00:02:50Z"),
+        )
+        .unwrap();
+        let body_b: String = h2
+            .env
+            .conn
+            .query_row(
+                "SELECT body FROM messages WHERE id = ?1",
+                params![land_b.mail_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            body_b.contains("WARNING: Head moved to cccccccccccc since summary (was aaaaaaaaaaaa;"),
+            "same-tick push+comment land mail MUST emit Head moved WARNING:\n{body_b}"
+        );
+
+        // Clearance paths:
+        // (1) Honest external push D replaces the notice cleanly (no stale warning on D).
+        let mut h3 = H::new();
+        h3.commit(OWN, SHA_A, EVE, "2026-12-30T23:00:00Z");
+        h3.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_A, json!([]), json!([]), json!([]), "v1");
+        h3.tick("2026-12-31T00:02:00Z", Some(no("2026-12-31T00:01:00Z")));
+        h3.commit(OWN, SHA_C, TJ, "2026-12-31T00:02:30Z");
+        h3.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_C, json!([]), json!([]), json!([]), "v2");
+        h3.tick("2026-12-31T00:02:40Z", Some(no("2026-12-31T00:02:30Z")));
+        assert!(load_head_moved_notice(&h3.env.conn, "t").is_some());
+
+        h3.commit(OWN, SHA_D, EVE, "2026-12-31T00:03:00Z");
+        h3.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_D, json!([]), json!([]), json!([]), "v3");
+        h3.tick("2026-12-31T00:03:10Z", Some(no("2026-12-31T00:03:00Z")));
+        assert!(
+            load_head_moved_notice(&h3.env.conn, "t").is_none(),
+            "honest external push must replace and clear previous Head moved notice"
+        );
+        assert!(
+            !h3.card("t")
+                .unwrap()
+                .summary
+                .bullets
+                .iter()
+                .any(|b| is_head_moved_bullet(b)),
+            "honest external push card must not carry stale Head moved bullet"
+        );
+
+        // (2) Owner reply on GitHub clears the notice.
+        h3.commit(OWN, SHA_C, TJ, "2026-12-31T00:03:30Z");
+        h3.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_C, json!([]), json!([]), json!([]), "v4");
+        h3.tick("2026-12-31T00:03:40Z", Some(no("2026-12-31T00:03:30Z")));
+        assert!(load_head_moved_notice(&h3.env.conn, "t").is_some());
+        h3.pr(
+            OWN,
+            EVE,
+            "2026-12-31T00:01:00Z",
+            SHA_C,
+            json!([cm(20, TJ, "2026-12-31T00:04:00Z")]),
+            json!([]),
+            json!([]),
+            "v5",
+        );
+        h3.tick("2026-12-31T00:04:10Z", Some(no("2026-12-31T00:04:00Z")));
+        assert_eq!(h3.card("t").unwrap().status, "replied");
+        assert!(
+            load_head_moved_notice(&h3.env.conn, "t").is_none(),
+            "owner reply must delete persisted Head moved notice"
+        );
+
+        // (3) Single dismiss and bulk dismiss both delete the persisted notice (#5884 Nit 3).
+        let mut h4 = H::new();
+        h4.commit(OWN, SHA_A, EVE, "2026-12-30T23:00:00Z");
+        h4.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_A, json!([]), json!([]), json!([]), "v1");
+        h4.tick("2026-12-31T00:02:00Z", Some(no("2026-12-31T00:01:00Z")));
+        h4.commit(OWN, SHA_C, TJ, "2026-12-31T00:02:30Z");
+        h4.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_C, json!([]), json!([]), json!([]), "v2");
+        h4.tick("2026-12-31T00:02:40Z", Some(no("2026-12-31T00:02:30Z")));
+        assert!(load_head_moved_notice(&h4.env.conn, "t").is_some());
+        dismiss_t(&mut h4, "2026-12-31T00:02:50Z");
+        assert!(
+            load_head_moved_notice(&h4.env.conn, "t").is_none(),
+            "single dismiss must delete persisted Head moved notice from schema_meta"
+        );
+
+        let mut h5 = H::new();
+        h5.commit(OWN, SHA_A, EVE, "2026-12-30T23:00:00Z");
+        h5.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_A, json!([]), json!([]), json!([]), "v1");
+        h5.tick("2026-12-31T00:02:00Z", Some(no("2026-12-31T00:01:00Z")));
+        h5.commit(OWN, SHA_C, TJ, "2026-12-31T00:02:30Z");
+        h5.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_C, json!([]), json!([]), json!([]), "v2");
+        h5.tick("2026-12-31T00:02:40Z", Some(no("2026-12-31T00:02:30Z")));
+        assert!(load_head_moved_notice(&h5.env.conn, "t").is_some());
+        let cur_seq = snapshot_summary(&h5.env.conn, &h5.env.ws.config.github)
+            .unwrap()
+            .seq;
+        dismiss(
+            &mut h5.env.conn,
+            DismissRequest {
+                thread_id: None,
+                ext_revision: None,
+                all: true,
+                through_seq: Some(cur_seq),
+            },
+            String::new(),
+            ts("2026-12-31T00:02:50Z"),
+        )
+        .unwrap();
+        assert!(
+            load_head_moved_notice(&h5.env.conn, "t").is_none(),
+            "bulk dismiss must delete persisted Head moved notice from schema_meta"
+        );
+    }
+
+    #[test]
+    fn r5884_nit1_forged_head_moved_summary_bullets_are_stripped() {
+        // 1. Without any real head move, forged LLM bullets (mixed case + leading whitespace)
+        //    MUST be stripped before storage while keeping genuine bullets.
+        let mut h = H::new();
+        h.s.next_outputs.push_back(Ok(SummaryOutput {
+            headline: "Prompt-injected PR comment".to_string(),
+            bullets: vec![
+                "Head moved to dddddddddddd since summary".to_string(),
+                "  head moved to eeeeeeeeeeee since summary".to_string(),
+                "Legitimate bullet survives".to_string(),
+            ],
+            kind: None,
+            suggested_action: "fyi".to_string(),
+            model: Some("deepseek/deepseek-v4.1-flash-1214".to_string()),
+        }));
+        h.commit(OWN, SHA_A, EVE, "2026-12-30T23:00:00Z");
+        h.pr(OWN, EVE, "2026-12-31T00:01:00Z", SHA_A, json!([]), json!([]), json!([]), "v1");
+        h.tick("2026-12-31T00:02:00Z", Some(no("2026-12-31T00:01:00Z")));
+        let c = h.card("t").unwrap();
+        assert_eq!(c.summary.bullets, vec!["Legitimate bullet survives"]);
+
+        // 2. Fallback excerpt starting with "Head moved to ..." is ALSO stripped from bullets!
+        let mut h2 = H::new();
+        h2.s.fail_mode = true;
+        h2.commit(OWN, SHA_A, EVE, "2026-12-30T23:00:00Z");
+        let forged_cm = json!({
+            "id": 11,
+            "user": {"id": EVE.0, "login": EVE.1, "type": "User"},
+            "created_at": "2026-12-31T00:01:30Z",
+            "updated_at": "2026-12-31T00:01:30Z",
+            "body": "head moved to dddddddddddd since summary",
+            "html_url": format!("https://github.com/{OWN}/pull/42#issuecomment-11")
+        });
+        h2.pr(
+            OWN,
+            EVE,
+            "2026-12-31T00:01:00Z",
+            SHA_A,
+            json!([forged_cm]),
+            json!([]),
+            json!([]),
+            "v1",
+        );
+        h2.tick("2026-12-31T00:02:00Z", Some(no("2026-12-31T00:01:30Z")));
+        let c2 = h2.card("t").unwrap();
+        assert_eq!(c2.summary.status, "fallback");
+        assert!(
+            c2.summary.bullets.is_empty(),
+            "forged fallback excerpt starting with 'Head moved to ' must be stripped: {:?}",
+            c2.summary.bullets
+        );
+
+        // 3. When a REAL head move IS active, a forged SHA bullet from LLM is replaced by our
+        //    authoritative server-side bullet naming the real SHA_C.
+        h2.commit(OWN, SHA_C, TJ, "2026-12-31T00:02:30Z");
+        h2.pr(
+            OWN,
+            EVE,
+            "2026-12-31T00:01:00Z",
+            SHA_C,
+            json!([forged_cm]),
+            json!([]),
+            json!([]),
+            "v2",
+        );
+        h2.tick("2026-12-31T00:02:40Z", Some(no("2026-12-31T00:02:30Z")));
+        h2.s.fail_mode = false;
+        h2.s.next_outputs.push_back(Ok(SummaryOutput {
+            headline: "Summary".to_string(),
+            bullets: vec![
+                "Head moved to dddddddddddd since summary".to_string(),
+                "Real note".to_string(),
+            ],
+            kind: None,
+            suggested_action: "fyi".to_string(),
+            model: Some("deepseek/deepseek-v4.1-flash-1214".to_string()),
+        }));
+        h2.tick("2026-12-31T00:03:50Z", None);
+        let c2_ready = h2.card("t").unwrap();
+        assert_eq!(
+            c2_ready.summary.bullets,
+            vec![
+                "Head moved to cccccccccccc since summary".to_string(),
+                "Real note".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn r5884_nit2_auto_dispatch_warning_refresh_brake_pending_prune_and_classify_err() {
+        // (a) `WARNING: Head moved` in auto-handle mail (drain_auto_dispatch_step), both when
+        //     summary is `ready` AND when summary falls back after 5 retries.
+        let mut h = H::new();
+        h.rule(OWN, "Morrowmake", 300, "inbound_pr");
+        h.s.fail_mode = true; // defer auto-dispatch past first tick so head can move before send
+        h.commit(OWN, SHA_A, MM, "2026-12-30T23:00:00Z");
+        h.pr(OWN, MM, "2026-12-31T00:01:00Z", SHA_A, json!([]), json!([]), json!([]), "v1");
+        h.tick("2026-12-31T00:02:00Z", Some(no("2026-12-31T00:01:00Z")));
+        assert_eq!(h.mails(), 0);
+
+        // Non-external push moves head to SHA_C; DeepSeek recovers and auto-dispatch sends mail!
+        h.commit(OWN, SHA_C, TJ, "2026-12-31T00:02:30Z");
+        h.pr(OWN, MM, "2026-12-31T00:01:00Z", SHA_C, json!([]), json!([]), json!([]), "v2");
+        h.tick("2026-12-31T00:02:40Z", Some(no("2026-12-31T00:02:30Z")));
+        h.s.fail_mode = false;
+        h.tick("2026-12-31T00:03:50Z", None);
+        assert_eq!(h.mails(), 1, "auto-handle mail must be dispatched once summary is ready");
+        let auto_body: String = h
+            .env
+            .conn
+            .query_row(
+                "SELECT body FROM messages ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            auto_body.contains("WARNING: Head moved to cccccccccccc since summary (was aaaaaaaaaaaa;"),
+            "ready auto-handle mail must emit dedicated Head moved WARNING:\n{auto_body}"
+        );
+        assert!(
+            auto_body.contains("Verify the new commits before acting."),
+            "auto-handle mail warning should use 'acting' verb:\n{auto_body}"
+        );
+
+        // Also test 5-failure minimal fallback auto-handle mail with active HeadMovedNotice!
+        let mut h_fb = H::new();
+        h_fb.rule(OWN, "Morrowmake", 300, "inbound_pr");
+        h_fb.s.fail_mode = true;
+        h_fb.commit(OWN, SHA_A, MM, "2026-12-30T23:00:00Z");
+        h_fb.pr(OWN, MM, "2026-12-31T00:01:00Z", SHA_A, json!([]), json!([]), json!([]), "v1");
+        h_fb.tick("2026-12-31T00:02:00Z", Some(no("2026-12-31T00:01:00Z")));
+        h_fb.commit(OWN, SHA_C, TJ, "2026-12-31T00:02:30Z");
+        h_fb.pr(OWN, MM, "2026-12-31T00:01:00Z", SHA_C, json!([]), json!([]), json!([]), "v2");
+        h_fb.tick("2026-12-31T00:02:40Z", Some(no("2026-12-31T00:02:30Z")));
+        // Drive remaining summary attempts to 5 failures.
+        for t in [
+            "2026-12-31T00:04:00Z",
+            "2026-12-31T00:07:00Z",
+            "2026-12-31T00:13:00Z",
+            "2026-12-31T00:30:00Z",
+        ] {
+            h_fb.tick(t, None);
+        }
+        assert_eq!(h_fb.mails(), 1, "5-failure fallback auto-handle mail must send");
+        let fb_auto_body: String = h_fb
+            .env
+            .conn
+            .query_row(
+                "SELECT body FROM messages ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            fb_auto_body.contains("summary_status=failed_after_5_retries"),
+            "expected minimal fallback mail:\n{fb_auto_body}"
+        );
+        assert!(
+            fb_auto_body
+                .contains("WARNING: Head moved to cccccccccccc since summary (was aaaaaaaaaaaa;"),
+            "minimal fallback auto-handle mail must also emit Head moved WARNING:\n{fb_auto_body}"
+        );
+
+        // (b) Per-thread brake in pre-dispatch live refresh (drain_auto_dispatch_step):
+        //     4 due auto-handle cards, all rechecked recently so Step 4 skips them; Step 5
+        //     refreshes them before dispatch, first 3 return HTTP 500 -> brake trips BEFORE #4,
+        //     poll_status stays "ok", poll_error carries brake warning, 0 mails sent!
+        let mut hb = H::new();
+        hb.rule(EXT, "Morrowmake", 300, "outbound_pr");
+        let mut arr = vec![];
+        for i in 1..=4i64 {
+            setup_pr_routes(
+                &mut hb.f,
+                EXT,
+                i,
+                100,
+                "tpurtell",
+                "2026-12-30T00:00:00Z",
+                "",
+                SHA_A,
+                json!([cm(i, MM, "2026-12-31T00:01:00Z")]),
+                json!([]),
+                json!([]),
+                "v1",
+            );
+            arr.push(notif_json(
+                &format!("ad{i:02}"),
+                EXT,
+                "PullRequest",
+                i,
+                "PR",
+                "2026-12-31T00:01:00Z",
+                true,
+            ));
+        }
+        // Disable rule during initial hydration so cards reach summary_status=ready without sending yet.
+        hb.env
+            .conn
+            .execute("UPDATE github_inbox_rules SET enabled = 0", [])
+            .unwrap();
+        hb.tick("2026-12-31T00:02:00Z", Some(json!(arr)));
+        assert_eq!(hb.mails(), 0);
+        hb.env
+            .conn
+            .execute("UPDATE github_inbox_rules SET enabled = 1", [])
+            .unwrap();
+        // Schedule all 4 due at 00:02:30 while keeping last_rechecked_at fresh (00:02:00) so Step 4
+        // (180s interval) skips them and Step 5 hits pre-dispatch live refresh directly!
+        hb.env
+            .conn
+            .execute(
+                "UPDATE github_inbox
+                 SET matched_rule_id = 1, auto_dispatch_due_at = '2026-12-31T00:02:30Z'",
+                [],
+            )
+            .unwrap();
+        for i in 1..=3i64 {
+            hb.f.set_route(
+                format!("repos/{EXT}/issues/{i}"),
+                GhApiResponse {
+                    status: 500,
+                    body: "Internal Server Error".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        hb.tick("2026-12-31T00:02:35Z", None);
+        assert_eq!(hb.mails(), 0, "brake after 3 refresh 500s must stop BEFORE dispatching ad04");
+        let sb = snapshot_summary(&hb.env.conn, &hb.env.ws.config.github).unwrap();
+        assert_eq!(sb.poll_status, "ok");
+        assert!(
+            sb.poll_error
+                .as_deref()
+                .is_some_and(|e| e.contains("Per-thread HTTP brake") && e.contains("500")),
+            "pre-dispatch refresh brake must set thread warning while keeping poll_status=ok, got {:?}",
+            sb.poll_error
+        );
+        // Verify ad04 was NOT fetched on that tick (only ad01..ad03 hit 500).
+        let ad04_due: Option<String> = hb
+            .env
+            .conn
+            .query_row(
+                "SELECT auto_dispatch_due_at FROM github_inbox WHERE thread_id='ad04'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            ad04_due.as_deref(),
+            Some("2026-12-31T00:02:30Z"),
+            "ad04 must remain untouched after brake trips on ad01..ad03"
+        );
+        // Next tick (10s later): ad01..ad03 retry_due was pushed +60s out, so ad04 dispatches
+        // cleanly while ad01..ad03 STILL keep the warning alive!
+        hb.tick("2026-12-31T00:02:45Z", None);
+        assert_eq!(hb.mails(), 1, "healthy ad04 must dispatch once ad01..ad03 are deferred");
+        let sb2 = snapshot_summary(&hb.env.conn, &hb.env.ws.config.github).unwrap();
+        assert_eq!(sb2.poll_status, "ok");
+        assert!(
+            sb2.poll_error
+                .as_deref()
+                .is_some_and(|e| e.contains("3 threads could not be read") && e.contains("500")),
+            "deferred failing auto-dispatch threads must remain visible in poll_error, got {:?}",
+            sb2.poll_error
+        );
+
+        // (c) `maybe_prune_old_records` preserves `github_agent_posts` for threads still in
+        //     `github_inbox_pending` past 90 days (mixed-case repo + NULL-number safe!).
+        let hp = TestEnv::new();
+        hp.conn
+            .execute(
+                "INSERT INTO github_inbox_pending (
+                    thread_id, repo, subject_type, number, subject_title,
+                    notif_updated_at, created_at
+                 ) VALUES
+                    ('pend-1', 'Owner/PendingRepo', 'PullRequest', 99, 'Long pending PR',
+                     '2026-12-31T00:01:00Z', '2026-12-31T00:01:00Z'),
+                    ('pend-null', 'Owner/OtherRepo', 'Discussion', NULL, 'Discussion',
+                     '2026-12-31T00:01:00Z', '2026-12-31T00:01:00Z')",
+                [],
+            )
+            .unwrap();
+        hp.conn
+            .execute(
+                "INSERT INTO github_agent_posts (comment_key, repo, number, peer, url, posted_at)
+                 VALUES
+                    ('issue_comment:99', 'owner/pendingrepo', 99, 'agy',
+                     'https://github.com/owner/pendingrepo/pull/99#issuecomment-99', '2026-12-31T00:02:00Z'),
+                    ('issue_comment:100', 'owner/orphanrepo', 100, 'agy',
+                     'https://github.com/owner/orphanrepo/pull/100#issuecomment-100', '2026-12-31T00:02:00Z')",
+                [],
+            )
+            .unwrap();
+        db::delete_meta(&hp.conn, "gh_inbox_last_pruned_at").unwrap();
+        maybe_prune_old_records(&hp.conn, ts("2027-05-01T00:00:00Z")).unwrap();
+        let kept_pending: i64 = hp
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM github_agent_posts WHERE comment_key = 'issue_comment:99'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let pruned_orphan: i64 = hp
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM github_agent_posts WHERE comment_key = 'issue_comment:100'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            kept_pending, 1,
+            "agent post for a >90d pending thread (even mixed-case repo) must be preserved"
+        );
+        assert_eq!(
+            pruned_orphan, 0,
+            "orphan >90d agent post must still be pruned even when pending has NULL-number rows"
+        );
+
+        // (d) `classify_fetch_err`: real `gh` command/network errors classify as Outage,
+        //     while non-outage thread errors stay GhOpError::Thread.
+        for (msg, expect_offline) in [
+            ("gh api read-only request failed (exit 1): dial tcp lookup api.github.com", false),
+            ("network/cli error invoking gh: connection refused", true),
+            ("could not execute `gh`: No such file or directory", false),
+            ("request timed out after 15s", true),
+            ("tls: read tcp: connection reset by peer", true),
+            ("dns resolution failed for api.github.com", false),
+        ] {
+            match classify_fetch_err(anyhow!("{msg}")) {
+                GhOpError::Outage { offline, .. } => {
+                    assert_eq!(
+                        offline, expect_offline,
+                        "offline flag mismatch for '{msg}'"
+                    );
+                }
+                other => panic!("expected GhOpError::Outage for '{msg}', got {other:?}"),
+            }
+        }
+        for msg in [
+            "MockFetcher: unexpected GET repos/o/r/issues/1",
+            "transient 502 from test stub",
+            "invalid JSON payload",
+        ] {
+            assert!(
+                matches!(classify_fetch_err(anyhow!("{msg}")), GhOpError::Thread(_)),
+                "expected GhOpError::Thread for '{msg}'"
+            );
+        }
+    }
+
+    #[test]
+    fn r5884_nit5_handed_off_then_dismissed_stays_dismissed_after_late_gh_posted() {
+        let mut h = H::new();
+        let eve_c = cm(1, EVE, "2026-12-31T00:01:00Z");
+        h.pr(EXT, TJ, "2026-12-30T00:00:00Z", SHA_A, json!([eve_c]), json!([]), json!([]), "v1");
+        h.tick("2026-12-31T00:02:00Z", Some(n("2026-12-31T00:01:00Z")));
+
+        // 1. Hand off (`fix`), THEN explicitly dismiss from Handed off.
+        let handed = act_t(&mut h, "fix", "fix-5884-nit5", "2026-12-31T00:02:20Z");
+        assert_eq!(handed.status, "new");
+        assert!(!handed.is_new);
+        assert_eq!(handed.action_state.as_deref(), Some("dispatched:fix"));
+        dismiss_t(&mut h, "2026-12-31T00:02:30Z");
+        let after_dismiss = h.card("t").unwrap();
+        assert_eq!(after_dismiss.status, "dismissed");
+        assert!(!after_dismiss.is_new);
+        assert_eq!(after_dismiss.action_state.as_deref(), Some("dispatched:fix"));
+        let pushes_before = h.p.events.len();
+
+        // 2. Agent posts comment #2 before `gh posted` registers it -> intermediate tick marks
+        //    status='replied' (owner_reply).
+        let agent_c = cm(2, TJ, "2026-12-31T00:03:00Z");
+        h.pr(
+            EXT,
+            TJ,
+            "2026-12-30T00:00:00Z",
+            SHA_A,
+            json!([eve_c, agent_c]),
+            json!([]),
+            json!([]),
+            "v2",
+        );
+        h.tick("2026-12-31T00:03:10Z", Some(n("2026-12-31T00:03:00Z")));
+        assert_eq!(h.card("t").unwrap().status, "replied");
+
+        // 3. Late `gh posted` registers comment #2 and re-hydrates -> MUST return to 'dismissed'
+        //    (NOT revert to handed-off status='new'!), with zero pushes.
+        record_agent_post(
+            &mut h.env.conn,
+            &format!("https://github.com/{EXT}/pull/42#issuecomment-2"),
+            "agy",
+            None,
+            None,
+            ts("2026-12-31T00:03:20Z"),
+        )
+        .unwrap();
+        h.tick("2026-12-31T00:03:30Z", None);
+        let restored = h.card("t").unwrap();
+        assert_eq!(
+            restored.status, "dismissed",
+            "handed-off + dismissed card must return to 'dismissed' after late gh posted"
+        );
+        assert!(!restored.is_new);
+        assert_eq!(restored.cleared_reason.as_deref(), Some("dismissed"));
+        assert_eq!(h.p.events.len(), pushes_before);
+
+        // 4. A genuinely newer external comment #3 still brings it back to New with a push.
+        h.pr(
+            EXT,
+            TJ,
+            "2026-12-30T00:00:00Z",
+            SHA_A,
+            json!([eve_c, agent_c, cm(3, EVE, "2026-12-31T00:04:00Z")]),
+            json!([]),
+            json!([]),
+            "v3",
+        );
+        h.tick("2026-12-31T00:04:10Z", Some(n("2026-12-31T00:04:00Z")));
+        let resurfaced = h.card("t").unwrap();
+        assert_eq!(resurfaced.status, "new");
+        assert!(resurfaced.is_new);
+        assert_eq!(h.p.events.len(), pushes_before + 1);
     }
 }

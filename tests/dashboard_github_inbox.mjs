@@ -459,4 +459,46 @@ let n = 0; const ok = (name) => { n++; console.log('ok   ' + name); };
   w.GHX.open = '2'; assert.match(w.ghxRowHtml(w.GHX.lists.new.items[1]), /<ul class="ghx-bul quote">/, 'the comment\'s own words are set as a quote');
   ok('review 5871-2 to 5: the count under Undo, the pause, the closed note box, Undo after sending; quote and wording');
 }
+
+// ---------- Review #5884 ----------
+{ // I1: Per-thread failure warning is visible when poll_status === 'ok' && poll_error is non-empty,
+  // never claims GitHub failed, escapes HTML, and disappears cleanly once recovered.
+  const warnMsg = '6 threads could not be read (e.g. HTTP 500 <script>x</script>); retrying with backoff';
+  const lastOk = new Date(Date.now() - 60_000).toISOString();
+  const w = await loaded({
+    inbox: {
+      enabled: true, new_count: 1, seq: 42, poll_status: 'ok',
+      poll_error: warnMsg, last_success_at: lastOk, rules_enabled_count: 0,
+    },
+  });
+  const pollHtml = w.ghxPollHtml();
+  assert.match(pollHtml, /GitHub was read /, 'poll_status=ok still reports when GitHub was read');
+  assert.ok(!pollHtml.includes('The last check of GitHub failed'), 'must never say global GitHub check failed while poll_status=ok');
+  assert.match(
+    pollHtml,
+    /<span class="ghx-warn" role="status">6 threads could not be read \(e\.g\. HTTP 500 &lt;script&gt;x&lt;\/script&gt;\); retrying with backoff<\/span>/,
+    'warning renders in amber .ghx-warn tone with HTML escaped'
+  );
+  const tileHtml = w.ghxTileHtml();
+  assert.match(
+    tileHtml,
+    /<div class="ghx-line warn" role="status"><span class="clamp2">6 threads could not be read \(e\.g\. HTTP 500 &lt;script&gt;x&lt;\/script&gt;\); retrying with backoff<\/span><\/div>/,
+    'Now tile also surfaces per-thread failure warning while poll_status=ok'
+  );
+
+  // Recovery: clearing poll_error removes both warning elements cleanly.
+  w.ctx.SNAP.github_inbox.poll_error = null;
+  const recoveredPoll = w.ghxPollHtml();
+  assert.match(recoveredPoll, /GitHub was read /);
+  assert.ok(!recoveredPoll.includes('ghx-warn'), 'warning clears from footer once recovered');
+  assert.ok(!w.ghxTileHtml().includes('ghx-line warn'), 'warning clears from Now tile once recovered');
+
+  // Contrast: global poll_status === 'error' still reports global failure.
+  w.ctx.SNAP.github_inbox.poll_status = 'error';
+  w.ctx.SNAP.github_inbox.poll_error = 'HTTP 500 on /notifications';
+  const errPoll = w.ghxPollHtml();
+  assert.match(errPoll, /The last check of GitHub failed \(HTTP 500 on \/notifications\)/);
+  assert.ok(!errPoll.includes('ghx-warn'));
+  ok('review 5884-I1: poll_status=ok surfaces per-thread poll_error warning in footer & Now tile and clears on recovery');
+}
 console.log(`Dashboard GitHub inbox: all ${n} checks passed`);
