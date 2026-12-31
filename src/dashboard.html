@@ -1105,6 +1105,7 @@
   .ghx-go svg { width: 19px; height: 19px; }
   .ghx-d { padding: 0 14px 14px 29px; display: flex; flex-direction: column; gap: 9px; min-width: 0; }
   .ghx-d .ghx-st { padding-left: 0; }
+  .ghx-bul.quote { list-style: none; padding-left: 10px; border-left: 2px solid var(--line); }   /* the comment's own words, not a summary */
   .ghx-bul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; font-size: 14.5px; line-height: 1.38; color: var(--tx2); overflow-wrap: anywhere; }
   .ghx-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
   .ghx-acts .btn { padding: 0 13px; font-size: 14.5px; flex: none; }
@@ -8794,10 +8795,11 @@ function ghxRid() {
   if (typeof crypto !== 'undefined' && crypto && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
   const b = new Uint8Array(16); crypto.getRandomValues(b); return Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
 }
-function ghxItem(id) { for (const k of [GHX.view, 'new', 'dispatched', 'all']) { const it = GHX.lists[k].items.find(x => x.thread_id === id); if (it) return it; } return null; }
+function ghxItem(id) { for (const k of [GHX.view, 'new', 'dispatched', 'all']) { const it = GHX.lists[k].items.find(x => x.thread_id === id); if (it) return it; } return ghxOneLive() && GHX.one.id === id ? GHX.one.item : null; }
 function ghxReplace(item) { // the server's newer copy of one item, wherever it is listed
   if (!item || typeof item.thread_id !== 'string') return;
   for (const k of Object.keys(GHX.lists)) { const L = GHX.lists[k], i = L.items.findIndex(x => x.thread_id === item.thread_id); if (i >= 0) L.items[i] = item; }
+  if (GHX.one && GHX.one.item && GHX.one.id === item.thread_id) GHX.one.item = item;
 }
 function ghxWhere(it) { return `${it.repo || ''}${it.number != null ? '#' + it.number : ''}`; }
 function ghxDue(iso) { const t = ms(iso); if (t == null) return ''; const d = t - Date.now(); return d <= 0 ? 'is due now' : d < 3600000 ? `in ${Math.ceil(d / 60000)} min` : `at ${clock(iso)}`; }
@@ -8818,13 +8820,14 @@ function ghxNeedsYou(it) { return it.status === 'new' && !ghxStates(it).length; 
 function ghxStateHtml(s) { return `<div class="ghx-st">${s[0] === 'auto' ? tag('auto', 'viol') : s[0] === 'ok' ? '<b aria-hidden="true">✓</b>' : s[0] === 'sent' ? '<b aria-hidden="true">→</b>' : ''}<span>${esc(s[1])}</span></div>`; }
 function ghxHeadline(it) { const s = it.summary || {}; return String(s.headline || it.subject_title || 'No title'); }
 function ghxShown(view) { // what a list shows: nothing that was just dismissed here; under New, nothing that was just handed off, and what waits for the operator first
-  const rows = GHX.lists[view].items.filter(it => !GHX.hidden.has(it.thread_id));
+  const all = GHX.lists[view].items, rows = all.filter(it => !GHX.hidden.has(it.thread_id));
+  if (ghxOneLive() && GHX.one.view === view && !GHX.hidden.has(GHX.one.id) && !all.some(it => it.thread_id === GHX.one.id)) rows.unshift(GHX.one.item);   // the row a link asked for, if this list's own rows do not reach it
   if (view !== 'new') return rows;
   const mine = rows.filter(it => it.is_new !== false);   // handed off a moment ago: the server's answer says it is no longer new
   return mine.filter(ghxNeedsYou).concat(mine.filter(it => !ghxNeedsYou(it)));
 }
 function ghxCount() { // the number beside New: the snapshot's, less what was dismissed here a moment ago
-  const g = ghxSnap(), n = Number(g.new_count) || 0, gone = GHX.lists.new.items.filter(it => GHX.hidden.has(it.thread_id)).length;
+  const g = ghxSnap(), n = Number(g.new_count) || 0, gone = GHX.lists.new.items.filter(it => it.status === 'new' && it.is_new !== false && GHX.hidden.has(it.thread_id)).length;   // only what the number still counts
   return Math.max(0, GHX.hideAll ? 0 : n - gone);
 }
 
@@ -8835,7 +8838,7 @@ function ghxRowHtml(it) {
     <div class="ghx-r${u ? '' : ' nolink'}"><div class="ghx-m" role="button" tabindex="0" aria-expanded="${open}" data-act="ghx-open" data-id="${id}" data-fk="r:${id}">
         <div class="ghx-l1"><i class="ghx-dot"></i>${needs ? '<span class="sr">New. </span>' : ''}<b class="ghx-who"><bdi>${esc(it.latest_ext_author || 'someone')}</bdi></b><span class="ghx-repo" title="${esc(it.repo || '')}">${esc(String(it.repo || '').replace(/^[^/]*\//, ''))}</span>${it.number != null ? `<span class="ghx-num">#${esc(it.number)}</span>` : ''}<span class="ghx-when">${ago(it.latest_ext_ts)}</span></div>
         <div class="ghx-hl${open ? '' : ' clamp2'}" dir="auto">${esc(ghxHeadline(it))}</div>
-        ${open ? '' : st.length ? ghxStateHtml(st[0]) : sum !== 'ready' && it.status === 'new' ? `<div class="ghx-st"><span>${sum === 'failed' ? 'No summary could be made: this is the title' : 'No summary yet: this is the title'}</span></div>` : ''}</div>
+        ${open ? '' : st.length ? ghxStateHtml(st[0]) : sum !== 'ready' && it.status === 'new' ? `<div class="ghx-st"><span>${sum === 'failed' ? 'No summary could be made' : 'No summary yet'}: this is the ${it.subject_title ? 'title' : 'start of the comment'}</span></div>` : ''}</div>
       ${u ? `<a class="ghx-go" href="${esc(u)}" target="_blank" rel="noopener noreferrer" data-fk="g:${id}" aria-label="Open ${esc(where)} on GitHub" title="Open on GitHub">${GHX_EXT}</a>` : ''}</div>
     ${open ? ghxDetailHtml(it, st) : ''}</div>`;
 }
@@ -8850,7 +8853,7 @@ function ghxDetailHtml(it, st) {
   const bot = !live ? '' : c
     ? `<div class="ghx-cf" role="group" aria-label="${c.action === 'land' ? 'Land' : 'Reject'}: confirm">
         <div class="t2">${c.action === 'land' ? `Ask ${esc(m)} to land this pull request at commit <span class="mono">${esc(String(c.sha || '').slice(0, 7))}</span>? It is not landed if the pull request has changed by then.` : `Ask ${esc(m)} to reject <span class="mono">${esc(ghxWhere(it))}</span>?`}</div>
-        <label class="ghx-f"><span class="sr">Note for ${esc(m)} (optional)</span><input class="field" data-ghx-note maxlength="1000" autocomplete="off" placeholder="Note for ${esc(m)} (optional)" value="${esc(c.note || '')}"></label>
+        <label class="ghx-f"><span class="sr">Note for ${esc(m)} (optional)</span><input class="field" data-ghx-note maxlength="1000" autocomplete="off" placeholder="Note for ${esc(m)} (optional)" value="${esc(c.note || '')}"${off || (moved ? ' disabled' : '')}></label>
         ${moved ? '<div class="ghx-err" role="alert">This thread has changed since you were asked. Cancel, look at it again, and decide then.</div>' : ''}
         <div class="ghx-acts"><button class="btn" data-act="ghx-cancel" data-fk="cn:${id}"${off}>Cancel</button><button class="btn grow ${c.action === 'land' ? 'primary' : 'solid-crit'}" data-act="ghx-confirm" data-fk="cf:${id}"${off || (moved ? ' disabled' : '')}>${busy ? 'Sending…' : c.action === 'land' ? 'Land' : 'Reject'}</button></div></div>`
     : sent ? `<div class="ghx-acts"><button class="ghx-link" data-act="ghx-again" data-id="${id}" data-fk="ag:${id}">Ask ${esc(m)} for something else</button></div>`
@@ -8860,7 +8863,7 @@ function ghxDetailHtml(it, st) {
   const chat = `<button class="btn${hint === 'chat' ? ' hint' : ''}" data-act="ghx-chat" data-id="${id}" data-fk="c:${id}" aria-label="Chat with ${esc(m)} about this${hint === 'chat' ? ' (suggested by the summary)' : ''}">${hint === 'chat' ? '<span class="ai-tag" aria-hidden="true">✦</span>' : ''}Chat</button>`;
   const dismiss = live ? `<button class="btn${hint === 'fyi' ? ' hint' : ''}" data-act="ghx-dismiss" data-id="${id}" data-rev="${rev}" data-fk="d:${id}" aria-label="Dismiss${hint === 'fyi' ? ' (suggested by the summary: for your information only)' : ''}"${off}>${hint === 'fyi' ? '<span class="ai-tag" aria-hidden="true">✦</span>' : ''}Dismiss</button>` : '';
   return `<div class="ghx-d">
-    ${bullets.length ? `<ul class="ghx-bul">${bullets.map(b => `<li><bdi>${esc(b)}</bdi></li>`).join('')}</ul>` : ''}
+    ${bullets.length ? `<ul class="ghx-bul${ready ? '' : ' quote'}">${bullets.map(b => `<li><bdi>${esc(b)}</bdi></li>`).join('')}</ul>` : ''}
     <div class="ghx-st"><span>${esc(k ? k[0] : String(it.kind || 'Thread'))}${title && title !== ghxHeadline(it) ? `: <b><bdi>${esc(title)}</bdi></b>` : ''} · <span class="mono">${esc(ghxWhere(it))}</span>${it.thread_state ? ' · ' + esc(it.thread_state) : ''} · ${sum}</span></div>
     ${st.map(ghxStateHtml).join('')}
     ${ghxUrl(it.html_url) ? '' : '<div class="ghx-st"><span>This item has no usable GitHub link.</span></div>'}
@@ -8906,6 +8909,7 @@ function ghxPollHtml() {
   const g = ghxSnap(), ok = g.last_success_at ? agoWords(g.last_success_at) : '';
   const text = g.poll_status === 'uninitialized' ? 'Waiting for the first check of GitHub.' : g.poll_status === 'offline' ? `GitHub could not be reached${ok ? '; last read ' + ok : ''}. What is here is the last copy.`
     : g.poll_status === 'error' ? `The last check of GitHub failed${g.poll_error ? ' (' + String(g.poll_error).slice(0, 160) + ')' : ''}${ok ? '; last read ' + ok : ''}.`
+    : g.poll_status === 'rate_limited' ? `GitHub asked for a pause, so it is not being read for a while${ok ? '; last read ' + ok : ''}. It starts again by itself.`
     : g.poll_status === 'missing_scope' ? 'GitHub is not being read.' : ok ? `GitHub was read ${ok}.` : 'GitHub has not been read yet.';
   return `<div class="ghx-foot"><span class="t3">${esc(text)}</span><button class="btn sm ghost" data-act="ghx-refresh" data-fk="refresh"${GHX.refreshing ? ' disabled' : ''}>${GHX.refreshing ? 'Checking…' : 'Check now'}</button></div>`;
 }
@@ -8964,6 +8968,7 @@ function ghxSheetOn() { return docLive(DOC) && !!DOC.ghx; }
 // boxes is left alone until the keyboard leaves it, so nothing typed is lost; a button that had the keyboard gets it back.
 function ghxPaint() {
   if (!SNAP) return;
+  if (GHX.one && GHX.one.item && !ghxOneLive()) GHX.one = null;
   if (ghxOn()) ghxTile();
   if (!ghxSheetOn()) return;
   const view = $('modalView');
@@ -9008,18 +9013,35 @@ async function ghxOne(id) {
   try {
     const r = await api('/api/github-inbox?thread_id=' + encodeURIComponent(id));
     const d = r.ok ? await r.json() : null;
-    if (!d || !Array.isArray(d.items)) err = true; else it = d.items.find(x => x && x.thread_id === id) || null;
+    if (!d || !Array.isArray(d.items)) err = true; else { it = d.items.find(x => x && x.thread_id === id) || null; one.seq = d.seq; }
   } catch { err = true; }
   if (GHX.one !== one || GHX.want !== id) return;
   if (!it) { GHX.want = null; GHX.open = null; GHX.one = null; GHX.note = err ? 'That thread could not be looked up just now.' : 'That thread is not in the inbox any more.'; ghxPaint(); return; }
-  one.item = it; one.view = it.is_new !== false ? 'new' : it.action_state ? 'dispatched' : 'all';
-  GHX.view = one.view; ghxOnePut(one.view);
+  one.item = it; one.view = ghxHome(it);
+  GHX.view = one.view;
   ghxSync(); ghxPaint(); ghxSeek();
 }
-function ghxOnePut(view) { // the one item a link asked for stays in its list, on top, also when the list's own first rows do not reach it
-  const one = GHX.one, L = GHX.lists[view];
-  if (one && one.item && one.view === view && !L.items.some(x => x.thread_id === one.id)) L.items.unshift(one.item);
+// The row a link asked for is kept beside the lists, never in them, and only while it is the row being looked for or
+// the open one in the open sheet: dismissed, handed off, collapsed or closed, it is an item like any other again.
+function ghxOneLive() { const one = GHX.one; return !!one && !!one.item && ghxSheetOn() && (GHX.want === one.id || GHX.open === one.id); }
+// A list was read again. If it now holds the row, or is whole and newer and does not, the list is right and the kept
+// row goes. If the list is only its first rows, the one thread is asked for again and goes if it has left this list.
+function ghxOneAfter(view, d, items) {
+  const one = GHX.one; if (!one || !one.item || one.view !== view) return;
+  if (!ghxOneLive() || items.some(x => x.thread_id === one.id)) { GHX.one = null; return; }
+  if (!d.more && !(typeof d.seq === 'number' && typeof one.seq === 'number' && d.seq < one.seq)) { GHX.one = null; return; }
+  ghxOneAgain(one);
 }
+async function ghxOneAgain(one) {
+  let d = null;
+  try { const r = await api('/api/github-inbox?thread_id=' + encodeURIComponent(one.id)); d = r.ok ? await r.json() : null; } catch {}
+  if (GHX.one !== one || !d || !Array.isArray(d.items)) return;   // no answer: what is on screen stays until there is one
+  const it = d.items.find(x => x && x.thread_id === one.id);
+  if (it && ghxHome(it) === one.view) { one.item = it; one.seq = d.seq; }
+  else { GHX.one = null; if (GHX.open === one.id && !ghxItem(one.id)) { GHX.open = null; GHX.confirm = null; } }
+  ghxPaint();
+}
+function ghxHome(it) { return it.is_new !== false ? 'new' : it.action_state ? 'dispatched' : 'all'; }
 
 // ----- reading -----
 // The list is read again when the snapshot's sequence number moves (SNAP.github_inbox.seq). A failed read is tried
@@ -9049,7 +9071,7 @@ async function ghxLoad(view, more) {
     const items = d.items.filter(it => it && typeof it.thread_id === 'string' && it.thread_id);
     const have = new Set(more ? L.items.map(it => it.thread_id) : []);
     L.items = more ? L.items.concat(items.filter(it => !have.has(it.thread_id))) : items;
-    ghxOnePut(view);
+    if (!more) ghxOneAfter(view, d, items);
     Object.assign(L, { error: null, loaded: true, at: Date.now(), more: !!d.more, seq: d.seq == null ? null : d.seq });
     if (d.counts && typeof d.counts === 'object') GHX.counts = d.counts;
     if (GHX.open && !more && view === GHX.view && !L.items.some(it => it.thread_id === GHX.open) && !GHX.want && !ghxItem(GHX.open)) { GHX.open = null; GHX.confirm = null; }
@@ -9179,7 +9201,8 @@ function ghxQueue(job, text) {
   if (!Number(UI.undo)) { toast(text); ghxDismissSend(job); return; }
   GHX.pending.push(job);
   job.timer = setTimeout(() => ghxDismissSend(job), 4000);
-  toast(text, { action: 'Undo', countdown: 4000, onAction: () => { clearTimeout(job.timer); GHX.pending = GHX.pending.filter(j => j !== job); ghxBack(job); toast('Not dismissed.'); } });
+  toast(text, { action: 'Undo', countdown: 4000, onAction: () => { if (!GHX.pending.includes(job)) { toast('It was already dismissed.'); return; }   // sent in the meantime, when the page went to the background
+    clearTimeout(job.timer); GHX.pending = GHX.pending.filter(j => j !== job); ghxBack(job); toast('Not dismissed.'); } });
 }
 function ghxBack(job) { job.ids.forEach(id => GHX.hidden.delete(id)); if (job.all) GHX.hideAll = false; ghxPaint(); }
 async function ghxDismissSend(job) {
@@ -9297,7 +9320,7 @@ function ghxInput(e) { // typing keeps the text in page memory only; the box its
 document.addEventListener('input', ghxInput); document.addEventListener('change', ghxInput);
 document.addEventListener('focusout', () => setTimeout(() => { if (GHX.dirty && ghxSheetOn() && !holdsFocus($('modalView'))) ghxPaint(); }, 300));
 document.addEventListener('keydown', (e) => { // Enter in the note box is the second press
-  if (e.key !== 'Enter' || e.isComposing || !e.target.matches || !e.target.matches('[data-ghx-note]') || !GHX.confirm) return;
+  if (e.key !== 'Enter' || e.isComposing || !e.target.matches || !e.target.matches('[data-ghx-note]') || e.target.disabled || !GHX.confirm || GHX.busy[GHX.confirm.id]) return;
   e.preventDefault(); const c = GHX.confirm; e.target.blur(); ghxSend(c.id, c.action, c.note, { rev: c.rev, sha: c.sha });
 });
 const GHX_ACT = {

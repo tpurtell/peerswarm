@@ -47,7 +47,7 @@ function world({ ls = {}, caps = ['github.inbox.v2', 'github.inbox.rules'], inbo
     crypto: { randomUUID: () => 'rid-' + (++w.rid) }, CSS: { escape: (s) => s }, Date, Math, JSON, String, Number, Array, Object, Set, Promise, Error, URL, console,
   };
   w.rid = 0; w.ctx = ctx;
-  vm.runInNewContext(helpers + block + '\n;globalThis.T = { GHX, GHX_ACT, ghxOn, ghxRulesOn, ghxUrl, ghxRowHtml, ghxTileHtml, ghxListHtml, ghxStates, ghxSync, ghxLoad, ghxSend, ghxPress, ghxChat, ghxDismiss, ghxDismissAll, ghxRuleNew, ghxRuleBody, ghxRuleFor, ghxOpenLink, ghxFormHtml, ghxRulesHtml, ghxShown, ghxCount, ghxFlush, ghxItem };', ctx);
+  vm.runInNewContext(helpers + block + '\n;globalThis.T = { GHX, GHX_ACT, ghxOn, ghxRulesOn, ghxUrl, ghxRowHtml, ghxTileHtml, ghxListHtml, ghxStates, ghxSync, ghxLoad, ghxSend, ghxPress, ghxChat, ghxDismiss, ghxDismissAll, ghxRuleNew, ghxRuleBody, ghxRuleFor, ghxOpenLink, ghxFormHtml, ghxRulesHtml, ghxShown, ghxCount, ghxFlush, ghxItem, ghxPollHtml };', ctx);
   Object.assign(w, ctx.T);
   // The buttons as the page draws them, and a press on one: what a press sends comes from the button, as on the page.
   // `html` may be a drawing made earlier, for a screen that has not been drawn again since.
@@ -301,7 +301,7 @@ let n = 0; const ok = (name) => { n++; console.log('ok   ' + name); };
   const [a, b] = w.GHX.lists.new.items;
   assert.match(w.ghxRowHtml(a), /class="ghx-hl clamp2"[^>]*>Crash on start<[\s\S]*No summary yet: this is the title/, 'pending: the title stands in for the empty headline');
   w.GHX.open = '2'; const h = w.ghxRowHtml(b);
-  assert.match(h, /<ul class="ghx-bul"><li><bdi>It &lt;b&gt;fails&lt;\/b&gt; with exit code 3 on my machine\.<\/bdi><\/li><\/ul>/, 'the stand-in: the excerpt the server filled in is shown, as text');
+  assert.match(h, /<ul class="ghx-bul quote"><li><bdi>It &lt;b&gt;fails&lt;\/b&gt; with exit code 3 on my machine\.<\/bdi><\/li><\/ul>/, 'the stand-in: the excerpt the server filled in is shown, as text');
   assert.ok(!h.includes('AI summary') && h.includes('summary not ready yet'), 'and it is not called an AI summary');
   assert.ok(!/class="btn hint"/.test(h), 'no suggestion without a summary');
   ok('a pending summary shows the title; the server\'s stand-in headline and excerpt are shown and not called a summary');
@@ -410,5 +410,53 @@ let n = 0; const ok = (name) => { n++; console.log('ok   ' + name); };
   const f = await loaded(); f.ghxRuleNew(card()); f.GHX.form.busy = 'save';
   assert.match(f.ghxFormHtml(), /<input[^>]*data-ghx-f="repo"[^>]* disabled>[\s\S]*<textarea[^>]*data-ghx-f="guidance"[^>]* disabled /, '10: the form cannot be typed in while it is being saved');
   ok('review 7 to 10: the tile\'s rest row, the locked tile, the open row, the busy form');
+}
+
+// ---------- Review #5871 ----------
+{ // 1. The row a link opened is kept only while it is the open one: dismissed, handed off or answered on GitHub, it does not come back
+  const linked = card({ thread_id: '200' });
+  // New's own rows never hold thread 200 (it is further down, or it has left); the thread itself can be asked for.
+  const mk = async (o = {}) => { const st = { there: true, more: false };
+    const w = await loaded({ undo: 0, items: [card(), linked], inbox: { enabled: true, new_count: 2, seq: 42, poll_status: 'ok' }, answer: (m, u, b) => m === 'GET' && u.includes('thread_id=') ? { status: 200, body: { items: st.there ? [linked] : [], seq: st.w ? st.w.ctx.SNAP.github_inbox.seq : 42, more: false } }
+      : m === 'GET' && u.includes('view=new') ? { status: 200, body: { items: [card()], seq: st.w ? st.w.ctx.SNAP.github_inbox.seq : 42, more: st.more } }
+      : m === 'POST' && u.endsWith('/action') ? { status: 200, body: { ok: true, mail_id: 9, item: Object.assign({}, linked, { is_new: false, action_state: 'dispatched:' + b.action }) } } : null, ...o });
+    w.st = st; st.w = w; w.ghxOpenLink('200'); await tick(); await tick(); await tick();
+    assert.deepEqual([w.GHX.view, w.GHX.open, w.ghxShown('new')[0].thread_id], ['new', '200', '200'], 'a row beyond the first rows still opens from a link');
+    return w; };
+  const again = async (w) => { w.ctx.SNAP.github_inbox.seq += 2; w.ghxSync(); await tick(); await tick(); await tick(); return w.ghxShown('new').map(it => it.thread_id); };
+  let w = await mk(); w.dismiss('200'); await tick(); w.st.there = false;
+  assert.deepEqual(await again(w), ['101'], 'link, dismiss, read again: it stays gone');
+  assert.ok(!w.GHX.lists.new.items.some(it => it.thread_id === '200') && !/data-row="200"/.test(w.ghxTileHtml()), 'and it is not on the Now tile');
+  w = await mk(); await w.send('200', 'fix', '');
+  assert.deepEqual(await again(w), ['101'], 'link, Fix, read again: it stays gone');
+  w = await mk(); w.st.there = false;   // answered on GitHub: the whole list comes without it
+  assert.deepEqual([await again(w), w.GHX.open, w.GHX.one], [['101'], null, null], 'link, a reply on GitHub, read again: the whole newer list wins and the row closes');
+  w = await mk(); w.st.there = false; w.st.more = true;   // the same when the list is only its first rows: the thread is asked for again
+  assert.deepEqual([await again(w), w.GHX.open], [['101'], null], 'a list that is only its first rows: the thread is asked for again, and goes');
+  w = await mk(); w.st.more = true;
+  assert.deepEqual(await again(w), ['200', '101'], 'still there and still open: it stays on top');
+  w.GHX_ACT['ghx-open']({ id: '200' });
+  assert.deepEqual([w.ghxShown('new').map(it => it.thread_id), w.GHX.one], [['101'], null], 'collapsed: it is an item like any other again');
+  ok('review 5871-1: a row opened by a link does not come back after dismiss, hand-off or a reply on GitHub');
+}
+{ // 2 to 5, and the two small wordings
+  const handed = card({ is_new: false, action_state: 'dispatched:fix' });
+  let w = await loaded({ items: [card({ thread_id: '102' }), handed], inbox: { enabled: true, new_count: 1, seq: 42, poll_status: 'ok' } });
+  w.GHX.lists.new.items.push(handed); w.GHX.view = 'dispatched'; await w.ghxLoad('dispatched', false);
+  w.dismiss('101'); assert.equal(w.ghxCount(), 1, '2: an item that was no longer counted is not taken off the number while Undo is open');
+  w.ctx.SNAP.github_inbox.poll_status = 'rate_limited'; assert.match(w.ghxPollHtml(), /GitHub asked for a pause/, '3: a pause GitHub asked for is said');
+  const pr = card({ kind: 'inbound_pr' });
+  w = await loaded({ items: [pr] }); w.press('101', 'land'); w.GHX.open = '101';
+  assert.ok(!/<input[^>]*data-ghx-note[^>]* disabled/.test(w.ghxRowHtml(w.GHX.lists.new.items[0])));
+  w.GHX.lists.new.items[0] = Object.assign({}, pr, { latest_ext_revision: 'newer' });
+  assert.match(w.ghxRowHtml(w.GHX.lists.new.items[0]), /<input[^>]*data-ghx-note[^>]* disabled>/, '4: the note box is closed with the button when the thread has changed');
+  const key = w.listeners.keydown.at(-1), ev = (disabled) => ({ key: 'Enter', preventDefault() {}, target: { disabled, matches: (q) => q === '[data-ghx-note]', blur() {} } });
+  key(ev(true)); await tick(); assert.equal(w.posts.length, 0, '4: Enter in a closed note box sends nothing');
+  w = await loaded({ items: [card()] }); w.dismiss('101'); const t = w.toasts.at(-1); w.ctx.document.hidden = true; w.listeners.visibilitychange.forEach(fn => fn()); await tick();
+  t.onAction(); assert.deepEqual([w.posts.length, w.toasts.at(-1).text, w.ghxShown('new').length], [1, 'It was already dismissed.', 0], '5: Undo after it was sent does not say "Not dismissed."');
+  w = await loaded({ items: [card({ subject_title: '', summary: { status: 'fallback', headline: 'Could you add a test', bullets: [] } }), card({ thread_id: '2', summary: { status: 'failed', headline: 'T', bullets: ['words'] } })] });
+  assert.match(w.ghxRowHtml(w.GHX.lists.new.items[0]), /No summary yet: this is the start of the comment/);
+  w.GHX.open = '2'; assert.match(w.ghxRowHtml(w.GHX.lists.new.items[1]), /<ul class="ghx-bul quote">/, 'the comment\'s own words are set as a quote');
+  ok('review 5871-2 to 5: the count under Undo, the pause, the closed note box, Undo after sending; quote and wording');
 }
 console.log(`Dashboard GitHub inbox: all ${n} checks passed`);
