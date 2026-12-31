@@ -8781,7 +8781,7 @@ const GHX = {
   rids: {},            // one request id per press, kept while that same press may be sent again
   hidden: new Set(),   // dismissed here and not yet confirmed by the server
   pending: [],         // dismissals inside their undo window
-  counts: null, hideAll: false, sent: {}, refreshing: false, want: null, wantAll: false, note: '', dirty: false, focus: '',
+  counts: null, hideAll: false, sent: new Map(), refreshing: false, want: null, wantAll: false, note: '', dirty: false, focus: '',
   rules: { list: null, loading: false, error: '' }, form: null,
 };
 function ghxSnap() { return (SNAP && SNAP.github_inbox) || {}; }
@@ -8820,13 +8820,16 @@ function ghxHeadline(it) { const s = it.summary || {}; return String((s.status =
 // Handed off here: the item leaves New at once and is found under Handed off. A server that takes it out of New itself
 // is simply believed. One that still lists it under New is not shown it there on this device, for as long as nothing new
 // has arrived on the thread: what was handed off is remembered by thread and by the activity it was handed off for.
-try { const v = LS.get('ps_ghx_sent', {}); if (v && typeof v === 'object' && !Array.isArray(v)) GHX.sent = v; } catch {}
-function ghxSentHere(it) { return !!it.latest_ext_revision && GHX.sent[it.thread_id] === it.latest_ext_revision; }
+// Kept as pairs in the order they were made (a Map; an object would put thread ids, which are numbers, in number order),
+// the newest 200, and forgotten with everything else when this device is signed out.
+try { const v = LS.get('ps_ghx_sent', []); if (Array.isArray(v)) for (const p of v) if (Array.isArray(p) && typeof p[0] === 'string' && typeof p[1] === 'string') GHX.sent.set(p[0], p[1]); } catch {}
+function ghxSentHere(it) { return !!it.latest_ext_revision && GHX.sent.get(it.thread_id) === it.latest_ext_revision; }
 function ghxSentKeep(id, rev) {
-  delete GHX.sent[id]; GHX.sent[id] = rev;
-  const keys = Object.keys(GHX.sent); for (const k of keys.slice(0, Math.max(0, keys.length - 200))) delete GHX.sent[k];
-  try { LS.set('ps_ghx_sent', GHX.sent); } catch {}
+  GHX.sent.delete(id); GHX.sent.set(id, String(rev));
+  for (const k of [...GHX.sent.keys()].slice(0, Math.max(0, GHX.sent.size - 200))) GHX.sent.delete(k);
+  try { LS.set('ps_ghx_sent', [...GHX.sent]); } catch {}
 }
+function ghxForget() { GHX.sent.clear(); try { localStorage.removeItem('ps_ghx_sent'); } catch {} }
 function ghxShown(view) { // what a list shows: nothing that was just dismissed here; under New, what waits for the operator comes first
   const rows = GHX.lists[view].items.filter(it => !GHX.hidden.has(it.thread_id));
   if (view !== 'new') return rows;
@@ -8850,23 +8853,25 @@ function ghxRowHtml(it) {
     ${open ? ghxDetailHtml(it, st) : ''}</div>`;
 }
 function ghxDetailHtml(it, st) {
-  const id = esc(it.thread_id), s = it.summary || {}, ready = s.status === 'ready', k = GHX_KIND[it.kind], m = ghxMaster(), busy = GHX.busy[it.thread_id], off = busy ? ' disabled' : '';
+  const id = esc(it.thread_id), rev = esc(it.latest_ext_revision), s = it.summary || {}, ready = s.status === 'ready', k = GHX_KIND[it.kind], m = ghxMaster(), busy = GHX.busy[it.thread_id], off = busy ? ' disabled' : '';
   const title = String(it.subject_title || ''), bullets = ready && Array.isArray(s.bullets) ? s.bullets.filter(b => typeof b === 'string' && b.trim()).slice(0, 3) : [];
   const sum = ready ? `<span class="ai-tag">✦ AI summary</span>` : s.status === 'failed' ? 'no summary could be made' : 'summary not ready yet';
   const live = it.status !== 'replied' && it.status !== 'dismissed', hint = ready && live ? s.suggested_action : '', sha = String(it.pr_head_sha || ''), canLand = it.kind === 'inbound_pr' && /^[0-9a-f]{40}$/i.test(sha);
   const sent = !!it.action_state && GHX.again !== it.thread_id, c = GHX.confirm && GHX.confirm.id === it.thread_id ? GHX.confirm : null;
-  const btn = (a, label, say) => `<button class="btn${hint === a ? ' hint' : ''}" data-act="ghx-act" data-id="${id}" data-k="${a}" data-fk="a:${id}:${a}" aria-label="${esc(say)}${hint === a ? ' (suggested by the summary)' : ''}"${hint === a ? ' title="Suggested by the summary"' : ''}${off}>${hint === a ? '<span class="ai-tag" aria-hidden="true">✦</span>' : ''}${busy === a ? 'Sending…' : label}</button>`;
+  const moved = !!c && (c.rev !== it.latest_ext_revision || (c.action === 'land' && c.sha !== sha));   // the thread changed while the question was open: it is not sent as asked
+  const btn = (a, label, say) => `<button class="btn${hint === a ? ' hint' : ''}" data-act="ghx-act" data-id="${id}" data-k="${a}" data-rev="${rev}"${a === 'land' ? ` data-sha="${esc(sha)}"` : ''} data-fk="a:${id}:${a}" aria-label="${esc(say)}${hint === a ? ' (suggested by the summary)' : ''}"${hint === a ? ' title="Suggested by the summary"' : ''}${off}>${hint === a ? '<span class="ai-tag" aria-hidden="true">✦</span>' : ''}${busy === a ? 'Sending…' : label}</button>`;
   const bot = !live ? '' : c
     ? `<div class="ghx-cf" role="group" aria-label="${c.action === 'land' ? 'Land' : 'Reject'}: confirm">
-        <div class="t2">${c.action === 'land' ? `Ask ${esc(m)} to land this pull request at commit <span class="mono">${esc(sha.slice(0, 7))}</span>? It is not landed if the pull request has changed by then.` : `Ask ${esc(m)} to reject <span class="mono">${esc(ghxWhere(it))}</span>?`}</div>
+        <div class="t2">${c.action === 'land' ? `Ask ${esc(m)} to land this pull request at commit <span class="mono">${esc(String(c.sha || '').slice(0, 7))}</span>? It is not landed if the pull request has changed by then.` : `Ask ${esc(m)} to reject <span class="mono">${esc(ghxWhere(it))}</span>?`}</div>
         <label class="ghx-f"><span class="sr">Note for ${esc(m)} (optional)</span><input class="field" data-ghx-note maxlength="1000" autocomplete="off" placeholder="Note for ${esc(m)} (optional)" value="${esc(c.note || '')}"></label>
-        <div class="ghx-acts"><button class="btn" data-act="ghx-cancel" data-fk="cn:${id}"${off}>Cancel</button><button class="btn grow ${c.action === 'land' ? 'primary' : 'solid-crit'}" data-act="ghx-confirm" data-fk="cf:${id}"${off}>${busy ? 'Sending…' : c.action === 'land' ? 'Land' : 'Reject'}</button></div></div>`
+        ${moved ? '<div class="ghx-err" role="alert">This thread has changed since you were asked. Cancel, look at it again, and decide then.</div>' : ''}
+        <div class="ghx-acts"><button class="btn" data-act="ghx-cancel" data-fk="cn:${id}"${off}>Cancel</button><button class="btn grow ${c.action === 'land' ? 'primary' : 'solid-crit'}" data-act="ghx-confirm" data-fk="cf:${id}"${off || (moved ? ' disabled' : '')}>${busy ? 'Sending…' : c.action === 'land' ? 'Land' : 'Reject'}</button></div></div>`
     : sent ? `<div class="ghx-acts"><button class="ghx-link" data-act="ghx-again" data-id="${id}" data-fk="ag:${id}">Ask ${esc(m)} for something else</button></div>`
     : `<div class="ghx-acts"><span class="ghx-cap">Ask ${esc(m)}:</span>${btn('fix', 'Fix', `Ask ${m} to fix this`)}${canLand ? btn('land', 'Land', `Ask ${m} to land this pull request`) : ''}${btn('reject', 'Reject', `Ask ${m} to reject this`)}</div>`;
   const author = String(it.latest_ext_author || ''), r = it.matched_rule;
   const rule = !ghxRulesOn() || !author || !it.repo ? '' : `<button class="ghx-link" data-act="ghx-rule" data-id="${id}" data-fk="ru:${id}" aria-label="${r ? `Your auto-handle rule for ${esc(author)} in ${esc(it.repo)}: ${r.enabled ? 'on' : 'off'}. Open it` : `Make an auto-handle rule for ${esc(author)} in ${esc(it.repo)}`}">${r ? `Rule: ${r.enabled ? 'on' : 'off'}` : 'Auto-handle…'}</button>`;
   const chat = `<button class="btn${hint === 'chat' ? ' hint' : ''}" data-act="ghx-chat" data-id="${id}" data-fk="c:${id}" aria-label="Chat with ${esc(m)} about this${hint === 'chat' ? ' (suggested by the summary)' : ''}">${hint === 'chat' ? '<span class="ai-tag" aria-hidden="true">✦</span>' : ''}Chat</button>`;
-  const dismiss = live ? `<button class="btn${hint === 'fyi' ? ' hint' : ''}" data-act="ghx-dismiss" data-id="${id}" data-fk="d:${id}" aria-label="Dismiss${hint === 'fyi' ? ' (suggested by the summary: for your information only)' : ''}"${off}>${hint === 'fyi' ? '<span class="ai-tag" aria-hidden="true">✦</span>' : ''}Dismiss</button>` : '';
+  const dismiss = live ? `<button class="btn${hint === 'fyi' ? ' hint' : ''}" data-act="ghx-dismiss" data-id="${id}" data-rev="${rev}" data-fk="d:${id}" aria-label="Dismiss${hint === 'fyi' ? ' (suggested by the summary: for your information only)' : ''}"${off}>${hint === 'fyi' ? '<span class="ai-tag" aria-hidden="true">✦</span>' : ''}Dismiss</button>` : '';
   return `<div class="ghx-d">
     ${bullets.length ? `<ul class="ghx-bul">${bullets.map(b => `<li><bdi>${esc(b)}</bdi></li>`).join('')}</ul>` : ''}
     <div class="ghx-st"><span>${esc(k ? k[0] : String(it.kind || 'Thread'))}${title && title !== ghxHeadline(it) ? `: <b><bdi>${esc(title)}</bdi></b>` : ''} · <span class="mono">${esc(ghxWhere(it))}</span>${it.thread_state ? ' · ' + esc(it.thread_state) : ''} · ${sum}</span></div>
@@ -8887,7 +8892,10 @@ function ghxScopeLine(own) { const g = ghxSnap(); return g.poll_status === 'miss
 // ----- Now: the tile in Needs you -----
 function ghxTileHtml() {
   const L = GHX.lists.new, rows = ghxShown('new'), n = ghxCount(), top = rows.slice(0, 3);
-  const wait = !L.loaded && !L.error && n > 0, rest = Math.max(n, rows.length) - (top.length || (wait ? Math.min(n, 3) : 0));   // while the first read is under way the rows' places are kept, so nothing moves when they arrive
+  const wait = !L.loaded && !L.error && n > 0 && isUnlocked();   // a locked device reads nothing, so it shows no rows that would never arrive
+  // "N more" counts rows that can be opened. Once the whole list is here, that is the list itself; the server's number
+  // only stands in for rows that are not loaded yet (it may count items that this page files under Handed off).
+  const rest = (L.loaded && !L.more ? rows.length : Math.max(n, rows.length)) - (top.length || (wait ? Math.min(n, 3) : 0));   // while the first read is under way the rows' places are kept, so nothing moves when they arrive
   return `<div class="ghx"><div class="ghx-h" role="button" tabindex="0" data-act="ghx-sheet" data-fk="h" aria-label="GitHub inbox: ${n ? n + ' new' : 'nothing new'}. Open the inbox">
       <b class="t1" style="font-size:15.5px">GitHub</b>${n ? pill('info', `${n} new`) : '<span class="t3">nothing new</span>'}<span class="spacer"></span>${CHEV}</div>
     ${ghxScopeLine()}
@@ -8918,14 +8926,14 @@ function ghxListHtml() {
   const v = GHX.view, L = GHX.lists[v], rows = ghxShown(v), c = GHX.counts || {}, g = ghxSnap();
   const cnt = (k) => k === 'new' ? ghxCount() : typeof c[k] === 'number' ? c[k] : null;
   const seg = `<div class="ghseg" role="group" aria-label="Which items">${GHX_VIEWS.map(([k, l]) => { const n = cnt(k); return `<button aria-pressed="${v === k}" data-act="ghx-view" data-k="${k}" data-fk="v:${k}">${l}${n != null ? ` <span class="ct">${n}</span>` : ''}</button>`; }).join('')}</div>`;
-  const none = v === 'new' ? 'Nothing new. What you answer on GitHub leaves this list by itself.' : v === 'dispatched' ? 'Nothing has been handed to a coordinator.' : 'Nothing has arrived yet.';
+  const none = v === 'new' ? (ghxCount() ? 'Nothing here waits for you. What you handed off is under Handed off.' : 'Nothing new. What you answer on GitHub leaves this list by itself.') : v === 'dispatched' ? 'Nothing has been handed to a coordinator.' : 'Nothing has arrived yet.';
   const body = rows.length ? rows.map(ghxRowHtml).join('') : L.loading && !L.loaded ? ghxSkeleton(3) : L.error && !L.loaded ? '' : `<div class="empty">${none}</div>`;
   const on = Number(g.rules_enabled_count) || 0;
   return `${seg}
     ${ghxScopeLine(true)}
     ${GHX.note ? `<div class="ghnote" role="status"><span>${esc(GHX.note)}</span><button class="btn sm" data-act="ghx-note-ok" data-fk="noteok">OK</button></div>` : ''}
     ${L.error ? `<div class="ghnote" role="status"><span>${esc(ghxErrText(L))}</span><button class="btn sm" data-act="${L.error.status === 401 ? 'settings' : 'ghx-retry'}" data-fk="retry">${L.error.status === 401 ? 'Unlock' : 'Retry'}</button></div>` : ''}
-    ${body ? `<section class="card">${v === 'new' && rows.length > 1 ? `<div class="ghx-bulk"><span class="t3" style="flex:1;min-width:0">Waiting for you first</span><button class="btn sm ghost" data-act="ghx-dismiss-all" data-fk="dall">Dismiss all</button></div>` : ''}<div class="ghx-list">${body}</div></section>` : ''}
+    ${body ? `<section class="card">${v === 'new' && rows.length > 1 ? `<div class="ghx-bulk"><span class="t3" style="flex:1;min-width:0">Waiting for you first</span><button class="btn sm ghost" data-act="ghx-dismiss-all" data-seq="${esc(L.seq)}" data-fk="dall">Dismiss all</button></div>` : ''}<div class="ghx-list">${body}</div></section>` : ''}
     ${L.more ? `<button class="btn" data-act="ghx-more" data-fk="more"${L.loading ? ' disabled' : ''}>${L.loading ? 'Loading…' : 'Show more'}</button>` : ''}
     ${ghxPollHtml()}
     ${ghxRulesOn() ? `<section class="card"><div class="xp-h" role="button" tabindex="0" data-act="ghx-page" data-k="rules" data-fk="rules" style="align-items:center"><div class="xp-main"><div class="t1" style="font-size:15px">Auto-handle rules</div><div class="t3">${on ? `${on} on` : 'None on'}. Whose activity ${esc(ghxMaster())} may act on without asking you.</div></div>${CHEV}</div></section>` : ''}`;
@@ -8947,12 +8955,12 @@ function ghxFormHtml() {
   const f = GHX.form; if (!f) return ghxRulesHtml();
   const m = ghxMaster(), n = String(f.guidance || '').length, off = f.busy ? ' disabled' : '';
   const text = (k, label, ph) => f.fixed ? `<div class="ghx-f"><span>${label}</span><div class="ghx-fixed mono"><bdi>${esc(f[k])}</bdi></div></div>`
-    : `<label class="ghx-f"><span>${label}</span><input class="field mono" data-ghx-f="${k}" value="${esc(f[k])}" placeholder="${ph}" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="140"></label>`;
+    : `<label class="ghx-f"><span>${label}</span><input class="field mono" data-ghx-f="${k}" value="${esc(f[k])}" placeholder="${ph}" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="140"${off}></label>`;
   return `<div class="ghx-bar"><button class="btn sm" data-act="ghx-page" data-k="${f.back === 'list' ? 'list' : 'rules'}" data-fk="back">‹ ${f.back === 'list' ? 'Inbox' : 'Rules'}</button></div>
     <section class="card"><div class="card-b ghx-form" style="padding-top:14px">
       ${text('repo', 'Repository', 'owner/name')}${text('author_login', 'Person (GitHub name)', 'name')}
       <label class="ghx-f"><span>Applies to</span><select class="ghsel" data-ghx-f="scope"${off}>${GHX_SCOPES.map(([v, l]) => `<option value="${v}"${f.scope === v ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
-      <label class="ghx-f"><span>Guidance for ${esc(m)} <span data-ghx-count>${n}</span>/2000</span><textarea class="field" data-ghx-f="guidance" rows="4" maxlength="2000" placeholder="What ${esc(m)} should do with it, and what to leave to you.">${esc(f.guidance)}</textarea></label>
+      <label class="ghx-f"><span>Guidance for ${esc(m)} <span data-ghx-count>${n}</span>/2000</span><textarea class="field" data-ghx-f="guidance" rows="4" maxlength="2000"${off} placeholder="What ${esc(m)} should do with it, and what to leave to you.">${esc(f.guidance)}</textarea></label>
       <div class="t3">A rule never allows merging, publishing, force-pushing or using credentials unless the guidance names it.</div>
       <div class="ghx-bar"><span class="t2" style="flex:1;min-width:0">${f.enabled ? `On: ${esc(m)} acts on matching activity.` : 'Off: kept, and nothing is sent.'}</span><button class="sw" role="switch" aria-checked="${!!f.enabled}" data-act="ghx-form-toggle" data-fk="fen" aria-label="Rule on"${off}><span>${f.enabled ? 'On' : 'Off'}</span><span class="sw-tr" aria-hidden="true"></span></button></div>
       ${f.error ? `<div class="ghx-err" role="alert">${esc(f.error)}</div>` : ''}
@@ -9072,18 +9080,26 @@ function ghxFail(e, what) { // one sentence for a press that did not go through
 // to one of our repositories and always names the commit that was on screen (expected_head_sha), so the coordinator
 // refuses if the pull request has changed. Every press has its own request id; a press sent again after a lost
 // connection carries the same one, so it cannot count twice.
-function ghxPress(id, action) {
-  const it = ghxItem(id); if (!it || GHX.busy[id]) return;
-  if (action === 'fix') { ghxSend(id, 'fix', ''); return; }
+// What is sent is what was on screen, never what the list holds by the time the press is sent. The list is replaced
+// when a live update arrives, while a row with the keyboard in its note box is not drawn again until the keyboard
+// leaves it. So every button carries the activity it was drawn for (data-rev; land also the commit, data-sha), the
+// confirmation keeps both from the moment it opens and shows that commit, and only those go to the server. If the
+// thread has moved on, the server refuses (409) and the row then shows the new state.
+function ghxPress(id, action, rev, sha) {
+  const it = ghxItem(id); if (!it || GHX.busy[id] || rev == null || rev === '') return;
+  const pin = { rev: String(rev), sha: action === 'land' ? String(sha || '') : '' };
+  if (action === 'fix') { ghxSend(id, 'fix', '', pin); return; }
   if (action !== 'land' && action !== 'reject') return;
-  GHX.confirm = { id, action, note: '' }; GHX.focus = 'cn:' + id; ghxPaint();   // the keyboard lands on Cancel: a second Enter by habit sends nothing
+  if (action === 'land' && (it.kind !== 'inbound_pr' || !/^[0-9a-f]{40}$/i.test(pin.sha))) { toast('Land is only for a pull request to one of your repositories.', { error: true }); return; }
+  GHX.confirm = { id, action, note: '', rev: pin.rev, sha: pin.sha }; GHX.focus = 'cn:' + id; ghxPaint();   // the keyboard lands on Cancel: a second Enter by habit sends nothing
 }
-async function ghxSend(id, action, note) {
-  const it = ghxItem(id); if (!it || GHX.busy[id]) return;
-  const body = { thread_id: it.thread_id, ext_revision: it.latest_ext_revision, action };
+async function ghxSend(id, action, note, pin) {
+  const it = ghxItem(id); if (!it || GHX.busy[id] || !pin || !pin.rev) return;
+  const wasNew = it.status === 'new' && it.is_new !== false;
+  const body = { thread_id: it.thread_id, ext_revision: pin.rev, action };
   if (action === 'land') {
-    if (it.kind !== 'inbound_pr' || !/^[0-9a-f]{40}$/i.test(it.pr_head_sha || '')) { toast('Land is only for a pull request to one of your repositories.', { error: true }); return; }
-    body.expected_head_sha = it.pr_head_sha;
+    if (it.kind !== 'inbound_pr' || !/^[0-9a-f]{40}$/i.test(pin.sha || '')) { toast('Land is only for a pull request to one of your repositories.', { error: true }); return; }
+    body.expected_head_sha = pin.sha;
   }
   const text = String(note || '').trim().slice(0, 1000); if (text) body.note = text;
   const key = [id, action, body.ext_revision, body.expected_head_sha || '', text].join('\n');
@@ -9098,14 +9114,16 @@ async function ghxSend(id, action, note) {
     if (GHX.confirm && GHX.confirm.id === id) GHX.confirm = null;
     if (GHX.again === id) GHX.again = null;
     ghxSentKeep(id, (now && now.latest_ext_revision) || body.ext_revision);
-    if (GHX.view === 'new' && GHX.open === id) GHX.open = null;
-    // The numbers are the server's. Only what its own answer says is taken over before the next snapshot: an item it no longer counts as new.
-    if (now && (now.status !== 'new' || now.is_new === false)) {
+    const inNew = !ghxSheetOn() || GHX.view === 'new';   // from the Now tile, or from New in the sheet: the row leaves
+    if (inNew && GHX.open === id) GHX.open = null;
+    // The numbers are the server's. Only what its own answer says is taken over before the next snapshot: an item that
+    // was new and that it no longer counts as new.
+    if (wasNew && now && (now.status !== 'new' || now.is_new === false)) {
       if (g && typeof g.new_count === 'number') g.new_count = Math.max(0, g.new_count - 1);
       if (GHX.counts && typeof GHX.counts.new === 'number') GHX.counts.new = Math.max(0, GHX.counts.new - 1);
     }
     if (!had && GHX.counts && typeof GHX.counts.dispatched === 'number') GHX.counts.dispatched += 1;
-    ghxStale('dispatched'); if (ghxSheetOn()) GHX.focus = 'v:dispatched';
+    ghxStale('dispatched'); if (ghxSheetOn()) GHX.focus = inNew ? 'v:new' : 'r:' + id;   // the keyboard stays in the list it was in
     toast(res.already_received ? `${m} already had this. It is under Handed off.` : `Sent to ${m}: ${action}. It is under Handed off.`, { ms: 5000 });
   } catch (e) {
     if (e.status === 409 && e.data && e.data.item && e.data.item.thread_id === id) {
@@ -9139,20 +9157,26 @@ function ghxChat(id) {
 // Dismiss: the row leaves the screen at once. With the undo setting on, it is sent after the usual four seconds, and
 // Undo brings it back unsent. Nothing is sent to GitHub. If something new arrived on the thread in the meantime the
 // server refuses (409 stale_revision) and sends the item as it is now: it comes back in that state, and a line says so.
-function ghxDismiss(id) {
-  const it = ghxItem(id); if (!it) return;
+// As with the actions, what is dismissed is what was on screen: the button carries the activity the row was drawn for
+// (data-rev), and Dismiss all the list's number as it was drawn (data-seq). One dismissal waits for Undo at a time: a
+// second one first sends the one before it, so each Undo is the only one on screen and no two are sent across each other.
+function ghxDismiss(id, rev) {
+  const it = ghxItem(id); if (!it || rev == null || rev === '' || GHX.hidden.has(id) || GHX.busy[id]) return;
+  ghxFlush();
+  const wasNew = it.status === 'new' && it.is_new !== false;
   GHX.hidden.add(id); if (GHX.open === id) { GHX.open = null; GHX.confirm = null; }
-  ghxQueue({ ids: [id], body: { thread_id: id, ext_revision: it.latest_ext_revision }, where: ghxWhere(it) }, `Dismissed ${ghxWhere(it)}.`);
+  ghxQueue({ ids: [id], wasNew, body: { thread_id: id, ext_revision: String(rev) }, where: ghxWhere(it) }, `Dismissed ${ghxWhere(it)}.`);
 }
-function ghxDismissAll() {
-  const L = GHX.lists.new, ids = ghxShown('new').map(it => it.thread_id); if (!ids.length || L.seq == null) return;
+function ghxDismissAll(seq) {
+  const through = Number(seq), ids = ghxShown('new').map(it => it.thread_id); if (!ids.length || seq == null || seq === '' || !Number.isFinite(through) || GHX.hideAll) return;
+  ghxFlush();
   const n = Math.max(ghxCount(), ids.length);
   ids.forEach(id => GHX.hidden.add(id)); GHX.hideAll = true; GHX.open = null; GHX.confirm = null;
-  ghxQueue({ ids, all: true, body: { all: true, through_seq: L.seq } }, `Dismissed ${n} ${n === 1 ? 'thread' : 'threads'}.`);
+  ghxQueue({ ids, all: true, body: { all: true, through_seq: through } }, `Dismissed ${n} ${n === 1 ? 'thread' : 'threads'}.`);
 }
 function ghxQueue(job, text) {
   if (!isUnlocked()) { ghxBack(job); toast('This device is locked. Unlock it first.', { error: true, action: 'Unlock', onAction: () => openSettings() }); return; }
-  GHX.focus = 'v:new'; ghxPaint();
+  GHX.focus = 'v:' + GHX.view; ghxPaint();   // the keyboard stays in the list it was in
   if (!Number(UI.undo)) { toast(text); ghxDismissSend(job); return; }
   GHX.pending.push(job);
   job.timer = setTimeout(() => ghxDismissSend(job), 4000);
@@ -9164,10 +9188,15 @@ async function ghxDismissSend(job) {
   try {
     const res = await operatorPost('/api/operator/github-inbox/dismiss', job.body, { quiet: true });
     const gone = new Set(job.ids), L = GHX.lists.new, g = SNAP && SNAP.github_inbox, n = Number(res.dismissed) || 0;
+    const less = job.all ? null : job.wasNew ? n : 0;   // only an item that was new lowers the number of new ones
     L.items = L.items.filter(it => !gone.has(it.thread_id));
-    if (g && typeof g.new_count === 'number') g.new_count = job.all ? 0 : Math.max(0, g.new_count - n);   // until the next snapshot says so itself
-    if (GHX.counts && typeof GHX.counts.new === 'number') { GHX.counts.new = job.all ? 0 : Math.max(0, GHX.counts.new - n); if (typeof GHX.counts.dismissed === 'number') GHX.counts.dismissed += n; }
-    if (!job.all && res.seq != null && L.asked === L.seq) L.asked = L.seq = res.seq;   // this change is already on screen: no need to read the list again for it
+    for (const k of ['dispatched', 'all']) for (const it of GHX.lists[k].items) if (gone.has(it.thread_id)) Object.assign(it, { status: 'dismissed', is_new: false, cleared_reason: 'dismissed', auto_dispatch_due_at: null });   // the copies in the other lists say so before the row is shown again
+    if (g && typeof g.new_count === 'number') g.new_count = less == null ? 0 : Math.max(0, g.new_count - less);   // until the next snapshot says so itself
+    if (GHX.counts && typeof GHX.counts.new === 'number') GHX.counts.new = less == null ? 0 : Math.max(0, GHX.counts.new - less);
+    if (GHX.counts && typeof GHX.counts.dismissed === 'number') GHX.counts.dismissed += n;
+    // This change is already on screen, so the list need not be read again for it: but only if nothing else happened in
+    // between, which is so when the server's number moved by exactly one. Anything else is read again.
+    if (!job.all && typeof L.seq === 'number' && res.seq === L.seq + 1 && L.asked === L.seq) L.asked = L.seq = res.seq;
     job.ids.forEach(id => GHX.hidden.delete(id)); if (job.all) GHX.hideAll = false;
     ghxStale('dispatched', 'all'); if (job.all) ghxStale('new');
   } catch (e) {
@@ -9177,8 +9206,9 @@ async function ghxDismissSend(job) {
   }
   ghxSync(); ghxPaint();
 }
-function ghxFlush() { GHX.pending.slice().forEach(ghxDismissSend); }   // the page is going away: what was dismissed is sent now
+function ghxFlush() { GHX.pending.slice().forEach(ghxDismissSend); }   // what waits for Undo is sent now
 window.addEventListener('pagehide', ghxFlush);
+document.addEventListener('visibilitychange', () => { if (document.hidden) ghxFlush(); });   // a phone that switches to another app (the GitHub app, from a row's own link) may never come back to run the timer
 
 // ----- rules: whose activity the coordinator may act on without asking -----
 async function ghxRulesLoad() {
@@ -9192,7 +9222,7 @@ async function ghxRulesLoad() {
   R.loading = false; ghxPaint();
 }
 function ghxRuleForm(rule, back) { // an existing rule: its repository and person are what it is, so only the rest can change
-  GHX.form = { id: rule.id, repo: rule.repo, author_login: rule.author_login, author_id: rule.author_id, seed: rule.author_login, scope: rule.scope, enabled: !!rule.enabled, guidance: rule.guidance || '', fixed: true, back, error: '', busy: '', del: false };
+  GHX.form = { id: rule.id, repo: rule.repo, author_login: rule.author_login, author_id: rule.author_id, seed: rule.author_login, scope: rule.scope, enabled: !!rule.enabled, was: !!rule.enabled, guidance: rule.guidance || '', fixed: true, back, error: '', busy: '', del: false };
   ghxFormOpen();
 }
 function ghxRuleNew(it) { // from an item: its repository, its author (name and number) and the scope its kind falls under
@@ -9214,8 +9244,14 @@ function ghxRuleBody(f) { // what is sent, or a sentence saying what is missing
   return body;
 }
 function ghxRuleErr(e, what) { return e && e.status === 422 ? 'GitHub knows no account with that name, or the name no longer belongs to the same account. Nothing was saved.' : ghxFail(e, what); }
-function ghxRuleMerge(rule) { const R = GHX.rules; if (!rule || rule.id == null) return; if (!R.list) R.list = []; const i = R.list.findIndex(x => x.id === rule.id); if (i >= 0) R.list[i] = rule; else R.list.unshift(rule); }
-function ghxRulesCount() { const g = SNAP && SNAP.github_inbox; if (g && GHX.rules.list) g.rules_enabled_count = GHX.rules.list.filter(r => r.enabled).length; }
+// A list that has not been read yet stays unread: one saved rule is not the list. The number of rules that are on is
+// then moved by what is known to have changed (delta; null when that is not known), and the snapshot has the last word.
+function ghxRuleMerge(rule) { const R = GHX.rules; if (!rule || rule.id == null || !Array.isArray(R.list)) return; const i = R.list.findIndex(x => x.id === rule.id); if (i >= 0) R.list[i] = rule; else R.list.unshift(rule); }
+function ghxRulesCount(delta) {
+  const g = SNAP && SNAP.github_inbox; if (!g) return;
+  if (Array.isArray(GHX.rules.list)) g.rules_enabled_count = GHX.rules.list.filter(r => r.enabled).length;
+  else if (typeof g.rules_enabled_count === 'number' && typeof delta === 'number') g.rules_enabled_count = Math.max(0, g.rules_enabled_count + delta);
+}
 async function ghxRuleSave() {
   const f = GHX.form; if (!f || f.busy) return;
   const body = ghxRuleBody(f);
@@ -9223,7 +9259,8 @@ async function ghxRuleSave() {
   f.busy = 'save'; f.error = ''; ghxBlur(); ghxPaint();
   try {
     const res = await operatorPost('/api/operator/github-inbox/rules/upsert', body, { quiet: true });
-    ghxRuleMerge(res.rule); ghxRulesCount(); ghxStale('new', 'dispatched', 'all');
+    const on = res.rule ? !!res.rule.enabled : !!body.enabled;
+    ghxRuleMerge(res.rule); ghxRulesCount(res.created ? (on ? 1 : 0) : f.id != null ? (on ? 1 : 0) - (f.was ? 1 : 0) : null); ghxStale('new', 'dispatched', 'all');
     if (GHX.form === f) { GHX.form = null; GHX.page = f.back === 'list' ? 'list' : 'rules'; if (GHX.page === 'rules' && !GHX.rules.list) ghxRulesLoad(); }
     toast(res.created ? 'Rule saved.' : 'Rule updated.');
   } catch (e) { f.busy = ''; f.error = ghxRuleErr(e, 'Not saved'); }
@@ -9244,7 +9281,7 @@ async function ghxRuleDelete() {
   try {
     await operatorPost('/api/operator/github-inbox/rules/delete', { id: f.id }, { quiet: true });
     if (GHX.rules.list) GHX.rules.list = GHX.rules.list.filter(x => x.id !== f.id);
-    ghxRulesCount(); ghxStale('new', 'dispatched', 'all');
+    ghxRulesCount(f.was ? -1 : 0); ghxStale('new', 'dispatched', 'all');
     if (GHX.form === f) { GHX.form = null; GHX.page = f.back === 'list' ? 'list' : 'rules'; if (GHX.page === 'rules' && !GHX.rules.list) ghxRulesLoad(); }
     toast('Rule deleted.');
   } catch (e) { f.busy = ''; f.del = false; f.error = ghxFail(e, 'Not deleted'); }
@@ -9262,7 +9299,7 @@ document.addEventListener('input', ghxInput); document.addEventListener('change'
 document.addEventListener('focusout', () => setTimeout(() => { if (GHX.dirty && ghxSheetOn() && !holdsFocus($('modalView'))) ghxPaint(); }, 300));
 document.addEventListener('keydown', (e) => { // Enter in the note box is the second press
   if (e.key !== 'Enter' || e.isComposing || !e.target.matches || !e.target.matches('[data-ghx-note]') || !GHX.confirm) return;
-  e.preventDefault(); const c = GHX.confirm; e.target.blur(); ghxSend(c.id, c.action, c.note);
+  e.preventDefault(); const c = GHX.confirm; e.target.blur(); ghxSend(c.id, c.action, c.note, { rev: c.rev, sha: c.sha });
 });
 const GHX_ACT = {
   'ghx-sheet'() { GHX.want = null; ghxOpenSheet('list'); },
@@ -9272,13 +9309,13 @@ const GHX_ACT = {
   'ghx-retry'() { const sheet = ghxSheetOn() && DOC.ghx === 'list'; for (const v of sheet ? ['new', GHX.view] : ['new']) if (GHX.lists[v].error && !GHX.lists[v].loading) ghxLoad(v, false); ghxPaint(); },
   'ghx-refresh'() { ghxRefresh(); },
   'ghx-note-ok'() { GHX.note = ''; ghxPaint(); },
-  'ghx-act'(d, el) { if (!el.disabled) ghxPress(d.id, d.k); },
-  'ghx-confirm'(d, el) { const c = GHX.confirm; if (c && !el.disabled) ghxSend(c.id, c.action, c.note); },
+  'ghx-act'(d, el) { if (!el.disabled) ghxPress(d.id, d.k, d.rev, d.sha); },
+  'ghx-confirm'(d, el) { const c = GHX.confirm; if (c && !el.disabled) ghxSend(c.id, c.action, c.note, { rev: c.rev, sha: c.sha }); },
   'ghx-cancel'() { const c = GHX.confirm; GHX.confirm = null; if (c) GHX.focus = 'a:' + c.id + ':' + c.action; ghxBlur(); ghxPaint(); },
   'ghx-again'(d) { GHX.again = d.id; GHX.focus = 'a:' + d.id + ':fix'; ghxPaint(); },
   'ghx-chat'(d) { ghxChat(d.id); },
-  'ghx-dismiss'(d, el) { if (!el.disabled) ghxDismiss(d.id); },
-  'ghx-dismiss-all'() { ghxDismissAll(); },
+  'ghx-dismiss'(d, el) { if (!el.disabled) ghxDismiss(d.id, d.rev); },
+  'ghx-dismiss-all'(d) { ghxDismissAll(d.seq); },
   'ghx-page'(d) { ghxPage(d.k === 'rules' ? 'rules' : 'list'); },
   'ghx-rule'(d) { ghxRuleFor(d.id); },
   'ghx-rule-new'() { ghxRuleNew(null); },
@@ -12455,6 +12492,7 @@ async function purgeLocalData() { // nothing readable may stay on a device that 
   SNAP_SAVED = null;
   if ('caches' in window) { try { await caches.delete('peerswarm-data-v1'); } catch {} }
   try { localStorage.removeItem('ps_item_view'); } catch {}   // the item page's order choice
+  if (typeof ghxForget === 'function') ghxForget();           // and what was handed off from the GitHub inbox here
   if (DOC) DOC.fromItem = null;                               // and the item page a job log or a file would go back to
 }
 // A read was refused for lack of a credential, and the stored token (if any) could not fix it.
