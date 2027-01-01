@@ -1951,7 +1951,7 @@ fn verify_agy_pane_profile_owner(
     let Ok(proc_prof) = std::fs::canonicalize(PathBuf::from(proc_home).join(".gemini/antigravity-cli")) else {
         return false;
     };
-    let login_home = std::env::var("HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("/root"));
+    let login_home = resolve_usage_home();
     let expected = agy_profile_dir_for_account(&login_home, Some(&acc));
     let Ok(expected_canon) = std::fs::canonicalize(&expected) else { return false; };
     if proc_prof != expected_canon {
@@ -5108,14 +5108,453 @@ pub fn probe_due_standby_accounts(
     Ok(outcomes)
 }
 
-/// Incrementally tail local CLI session JSONL files for all configured peers.
-/// Uses byte-offset cursors in `token_cursors` so each poll takes <5ms with zero CLI interruption.
-pub fn sync_token_usage(ws: &Workspace, conn: &Connection) -> Result<TokenSyncStats> {
-    let mut stats = TokenSyncStats::default();
-    let scrub = |s: &str| crate::sessions::redact_secrets_for_workspace(ws, s);
-    let home = std::env::var("HOME")
+pub(crate) const TOKEN_CURSORS_CANON_META_KEY: &str = "usage.token_cursors_canonicalized.v1";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TokenCursorDedupStats {
+    pub merged_groups: usize,
+    pub deleted_rows: usize,
+    pub rewritten_rows: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TokenDeltaDedupStats {
+    pub total_before: usize,
+    pub duplicate_rows: usize,
+    pub total_after: usize,
+    pub agy_reattributed_rows: usize,
+}
+
+/// Resolve symlinks and relative segments for `token_cursors.file_path` so symlinked overlay
+/// homes (e.g. `agy2-home/.claude -> ~/.claude`) share one canonical cursor row.
+pub(crate) fn canonical_cursor_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Canonicalize a stored `token_cursors.file_path` even when the leaf file has been rotated or
+/// deleted, by walking up to the deepest existing ancestor directory and caching resolved prefixes.
+fn canonical_cursor_path_for_dedup(
+    path: &Path,
+    ancestor_cache: &mut std::collections::HashMap<PathBuf, PathBuf>,
+) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Some(cached) = ancestor_cache.get(parent) {
+            let mut out = cached.clone();
+            for comp in suffix.iter().rev() {
+                out.push(comp);
+            }
+            return out;
+        }
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            ancestor_cache.insert(parent.to_path_buf(), canon_parent.clone());
+            let mut out = canon_parent;
+            for comp in suffix.iter().rev() {
+                out.push(comp);
+            }
+            return out;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
+#[cfg(unix)]
+fn passwd_home_dir() -> Option<PathBuf> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: `geteuid` and `sysconf` have no preconditions or memory side effects.
+    let uid = unsafe { libc::geteuid() };
+    let mut buf_size = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+    if buf_size <= 0 {
+        buf_size = 16384;
+    }
+    let mut size = (buf_size as usize).max(1024);
+    for _ in 0..4 {
+        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let mut buf = vec![0u8; size];
+        // SAFETY: `pwd`, `buf`, and `result` are valid writable buffers matching `buf.len()`,
+        // and `pw_dir` points into `buf` only while `result` is non-null.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE {
+            size *= 2;
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        // SAFETY: `getpwuid_r` returned 0 with non-null `result`, initializing `pwd`.
+        let pw_dir = unsafe { (*result).pw_dir };
+        if pw_dir.is_null() {
+            return None;
+        }
+        // SAFETY: `pw_dir` is a valid NUL-terminated string inside `buf`.
+        let bytes = unsafe { CStr::from_ptr(pw_dir).to_bytes() };
+        if bytes.is_empty() {
+            return None;
+        }
+        return Some(PathBuf::from(OsStr::from_bytes(bytes)));
+    }
+    None
+}
+
+#[cfg(not(unix))]
+fn passwd_home_dir() -> Option<PathBuf> {
+    None
+}
+
+/// Prefer the passwd login home when `HOME` points to an Antigravity symlink-overlay home
+/// (e.g. `~/.gemini/agy2-home`, where `.gemini/antigravity-cli` symlinks to
+/// `antigravity-cli-birdwhiz` while `.claude`/`.codex`/`.grok` symlink to the login home).
+/// Preserves intentional isolated `HOME` directories such as test temp homes.
+pub(crate) fn resolve_usage_home_with_passwd(
+    env_home: &Path,
+    passwd_home: Option<&Path>,
+) -> PathBuf {
+    let Some(pw) = passwd_home else {
+        return env_home.to_path_buf();
+    };
+    let env_canon = std::fs::canonicalize(env_home).unwrap_or_else(|_| env_home.to_path_buf());
+    let pw_canon = std::fs::canonicalize(pw).unwrap_or_else(|_| pw.to_path_buf());
+    if env_canon == pw_canon {
+        return pw.to_path_buf();
+    }
+    // Overlay home nested inside `<login_home>/.gemini/...` (matches `agy2-home`).
+    if env_canon.starts_with(pw_canon.join(".gemini")) {
+        return pw.to_path_buf();
+    }
+    // Overlay home located elsewhere whose `.gemini/antigravity-cli` symlinks to a different
+    // profile directory inside `<login_home>`.
+    let env_agy = env_home.join(".gemini").join("antigravity-cli");
+    let is_symlink = std::fs::symlink_metadata(&env_agy)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if is_symlink {
+        if let Ok(env_agy_canon) = std::fs::canonicalize(&env_agy) {
+            let pw_agy = pw.join(".gemini").join("antigravity-cli");
+            let pw_agy_canon = std::fs::canonicalize(&pw_agy).unwrap_or(pw_agy);
+            if env_agy_canon.starts_with(&pw_canon) && env_agy_canon != pw_agy_canon {
+                return pw.to_path_buf();
+            }
+        }
+    }
+    env_home.to_path_buf()
+}
+
+pub(crate) fn resolve_usage_home() -> PathBuf {
+    let env_home = std::env::var("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/root"));
+    resolve_usage_home_with_passwd(&env_home, passwd_home_dir().as_deref())
+}
+
+fn ensure_token_cursors_canonicalized(conn: &Connection) -> Result<()> {
+    if get_meta(conn, TOKEN_CURSORS_CANON_META_KEY).as_deref() == Some("1") {
+        return Ok(());
+    }
+    conn.execute_batch("SAVEPOINT ps_dedup_token_cursors")?;
+    let res = (|| -> Result<()> {
+        let _ = dedup_token_cursors_inner(conn)?;
+        set_meta(conn, TOKEN_CURSORS_CANON_META_KEY, "1")?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            conn.execute_batch("RELEASE SAVEPOINT ps_dedup_token_cursors")?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT ps_dedup_token_cursors; RELEASE SAVEPOINT ps_dedup_token_cursors",
+            );
+            Err(e)
+        }
+    }
+}
+
+/// Collapse legacy non-canonical/symlinked `token_cursors` rows into one canonical row per
+/// resolved file path, preserving max `byte_offset`, max `last_total_tokens`, and newest
+/// `updated_at`. Safe and idempotent to run repeatedly.
+pub fn dedup_token_cursors(conn: &Connection) -> Result<TokenCursorDedupStats> {
+    conn.execute_batch("SAVEPOINT ps_dedup_token_cursors_pub")?;
+    match dedup_token_cursors_inner(conn) {
+        Ok(stats) => {
+            conn.execute_batch("RELEASE SAVEPOINT ps_dedup_token_cursors_pub")?;
+            Ok(stats)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT ps_dedup_token_cursors_pub; RELEASE SAVEPOINT ps_dedup_token_cursors_pub",
+            );
+            Err(e)
+        }
+    }
+}
+
+fn dedup_token_cursors_inner(conn: &Connection) -> Result<TokenCursorDedupStats> {
+    struct RawCursorRow {
+        file_path: String,
+        peer_id: String,
+        account_id: String,
+        cli: String,
+        byte_offset: i64,
+        last_total_tokens: i64,
+        updated_at: String,
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT file_path, peer_id, account_id, cli, byte_offset, last_total_tokens, updated_at
+         FROM token_cursors",
+    )?;
+    let rows: Vec<RawCursorRow> = stmt
+        .query_map([], |r| {
+            Ok(RawCursorRow {
+                file_path: r.get(0)?,
+                peer_id: r.get(1)?,
+                account_id: r.get(2)?,
+                cli: r.get(3)?,
+                byte_offset: r.get(4)?,
+                last_total_tokens: r.get(5)?,
+                updated_at: r.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+
+    let mut ancestor_cache: std::collections::HashMap<PathBuf, PathBuf> =
+        std::collections::HashMap::new();
+    let mut groups: BTreeMap<String, Vec<RawCursorRow>> = BTreeMap::new();
+    for row in rows {
+        let canon = canonical_cursor_path_for_dedup(Path::new(&row.file_path), &mut ancestor_cache)
+            .display()
+            .to_string();
+        groups.entry(canon).or_default().push(row);
+    }
+
+    let mut stats = TokenCursorDedupStats::default();
+    let mut del_stmt = conn.prepare("DELETE FROM token_cursors WHERE file_path = ?1")?;
+    let mut upsert_stmt = conn.prepare(
+        "INSERT INTO token_cursors (file_path, peer_id, account_id, cli, byte_offset, last_total_tokens, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(file_path) DO UPDATE SET
+           peer_id = excluded.peer_id,
+           account_id = excluded.account_id,
+           cli = excluded.cli,
+           byte_offset = excluded.byte_offset,
+           last_total_tokens = excluded.last_total_tokens,
+           updated_at = excluded.updated_at",
+    )?;
+
+    for (canon_key, group) in groups {
+        if group.len() == 1 && group[0].file_path == canon_key {
+            continue;
+        }
+        let winner = group
+            .iter()
+            .max_by(|a, b| {
+                let ka = (
+                    a.file_path == canon_key,
+                    a.byte_offset,
+                    a.last_total_tokens,
+                    a.updated_at.as_str(),
+                    std::cmp::Reverse(a.file_path.as_str()),
+                );
+                let kb = (
+                    b.file_path == canon_key,
+                    b.byte_offset,
+                    b.last_total_tokens,
+                    b.updated_at.as_str(),
+                    std::cmp::Reverse(b.file_path.as_str()),
+                );
+                ka.cmp(&kb)
+            })
+            .expect("non-empty cursor group");
+        let merged_offset = group.iter().map(|r| r.byte_offset).max().unwrap_or(0).max(0);
+        let merged_total = group.iter().map(|r| r.last_total_tokens).max().unwrap_or(0);
+        let merged_updated = group
+            .iter()
+            .map(|r| r.updated_at.as_str())
+            .max()
+            .unwrap_or("")
+            .to_string();
+
+        if group.len() > 1 {
+            stats.merged_groups += 1;
+        } else {
+            stats.rewritten_rows += 1;
+        }
+        for row in &group {
+            if row.file_path != canon_key {
+                stats.deleted_rows += del_stmt.execute(params![row.file_path])?;
+            }
+        }
+        upsert_stmt.execute(params![
+            canon_key,
+            winner.peer_id,
+            winner.account_id,
+            winner.cli,
+            merged_offset,
+            merged_total,
+            merged_updated,
+        ])?;
+    }
+    Ok(stats)
+}
+
+/// Deduplicate `token_deltas` rows caused by symlinked overlay-home double-ingestion (and
+/// optionally reattribute surviving `agy` rows whose `session_id` lives exclusively in one
+/// profile's `brain/` directory). Leaves `token_rollup_hourly` synchronized via existing
+/// `trg_token_rollup_delete` / `trg_token_rollup_update` triggers.
+pub fn dedup_token_deltas(
+    conn: &Connection,
+    agy_session_owners: &std::collections::HashMap<String, String>,
+    dry_run: bool,
+) -> Result<TokenDeltaDedupStats> {
+    let cleanup_temps = |c: &Connection| {
+        let _ = c.execute_batch(
+            "DROP TABLE IF EXISTS temp._ps_td_dup_ids;
+             DROP TABLE IF EXISTS temp._ps_td_agy_owners;",
+        );
+    };
+    cleanup_temps(conn);
+    let res = (|| -> Result<TokenDeltaDedupStats> {
+        conn.execute_batch(
+            "CREATE TEMP TABLE _ps_td_dup_ids (id INTEGER PRIMARY KEY);
+             CREATE TEMP TABLE _ps_td_agy_owners (
+                 session_id TEXT PRIMARY KEY,
+                 owner_account_id TEXT NOT NULL
+             );",
+        )?;
+        {
+            let mut ins = conn.prepare(
+                "INSERT INTO _ps_td_agy_owners (session_id, owner_account_id) VALUES (?1, ?2)",
+            )?;
+            for (sid, owner) in agy_session_owners {
+                if !sid.is_empty() && !owner.is_empty() {
+                    ins.execute(params![sid, owner])?;
+                }
+            }
+        }
+        let total_before: i64 =
+            conn.query_row("SELECT COUNT(*) FROM token_deltas", [], |r| r.get(0))?;
+        conn.execute_batch(
+            "INSERT INTO _ps_td_dup_ids (id)
+             SELECT id FROM (
+                 SELECT
+                     d.id,
+                     ROW_NUMBER() OVER (
+                         PARTITION BY d.peer_id, d.session_id,
+                                      d.input_tokens, d.cache_read_tokens, d.cache_write_tokens,
+                                      d.output_tokens, d.thinking_tokens, d.created_at
+                         ORDER BY
+                             CASE WHEN d.model NOT IN ('', 'claude', 'codex', 'agy', 'grok') THEN 0 ELSE 1 END,
+                             CASE WHEN ao.owner_account_id IS NOT NULL AND d.account_id = ao.owner_account_id THEN 0 ELSE 1 END,
+                             d.id ASC
+                     ) AS rn
+                 FROM token_deltas d
+                 LEFT JOIN _ps_td_agy_owners ao
+                     ON d.peer_id = 'agy' AND ao.session_id = d.session_id
+                 WHERE d.session_id != ''
+             )
+             WHERE rn > 1;",
+        )?;
+        let duplicate_rows: i64 =
+            conn.query_row("SELECT COUNT(*) FROM _ps_td_dup_ids", [], |r| r.get(0))?;
+        let agy_reattributed_rows: i64 = conn.query_row(
+            "SELECT COUNT(*)
+             FROM token_deltas d
+             INNER JOIN _ps_td_agy_owners ao
+                 ON d.peer_id = 'agy' AND ao.session_id = d.session_id
+             WHERE d.id NOT IN (SELECT id FROM _ps_td_dup_ids)
+               AND d.account_id != ao.owner_account_id",
+            [],
+            |r| r.get(0),
+        )?;
+
+        if !dry_run && (duplicate_rows > 0 || agy_reattributed_rows > 0) {
+            conn.execute_batch("SAVEPOINT ps_dedup_token_deltas")?;
+            let apply_res = (|| -> Result<()> {
+                if duplicate_rows > 0 {
+                    conn.execute(
+                        "DELETE FROM token_deltas WHERE id IN (SELECT id FROM _ps_td_dup_ids)",
+                        [],
+                    )?;
+                }
+                if agy_reattributed_rows > 0 {
+                    conn.execute(
+                        "UPDATE token_deltas
+                         SET account_id = (
+                             SELECT ao.owner_account_id
+                             FROM _ps_td_agy_owners ao
+                             WHERE ao.session_id = token_deltas.session_id
+                         )
+                         WHERE peer_id = 'agy'
+                           AND EXISTS (
+                               SELECT 1 FROM _ps_td_agy_owners ao
+                               WHERE ao.session_id = token_deltas.session_id
+                                 AND ao.owner_account_id != token_deltas.account_id
+                           )",
+                        [],
+                    )?;
+                }
+                Ok(())
+            })();
+            match apply_res {
+                Ok(()) => conn.execute_batch("RELEASE SAVEPOINT ps_dedup_token_deltas")?,
+                Err(e) => {
+                    let _ = conn.execute_batch(
+                        "ROLLBACK TO SAVEPOINT ps_dedup_token_deltas; RELEASE SAVEPOINT ps_dedup_token_deltas",
+                    );
+                    return Err(e);
+                }
+            }
+        }
+
+        Ok(TokenDeltaDedupStats {
+            total_before: total_before.max(0) as usize,
+            duplicate_rows: duplicate_rows.max(0) as usize,
+            total_after: (total_before - duplicate_rows).max(0) as usize,
+            agy_reattributed_rows: agy_reattributed_rows.max(0) as usize,
+        })
+    })();
+    cleanup_temps(conn);
+    res
+}
+
+/// Incrementally tail local CLI session JSONL files for all configured peers.
+/// Uses canonicalized byte-offset cursors in `token_cursors` so each poll takes <5ms with zero CLI interruption.
+pub fn sync_token_usage(ws: &Workspace, conn: &Connection) -> Result<TokenSyncStats> {
+    let home = resolve_usage_home();
+    sync_token_usage_with_home(ws, conn, &home)
+}
+
+pub(crate) fn sync_token_usage_with_home(
+    ws: &Workspace,
+    conn: &Connection,
+    home: &Path,
+) -> Result<TokenSyncStats> {
+    ensure_token_cursors_canonicalized(conn)?;
+    let mut stats = TokenSyncStats::default();
+    let scrub = |s: &str| crate::sessions::redact_secrets_for_workspace(ws, s);
     let repo_str = ws.repo_root.display().to_string();
 
     for (peer_id, peer_cfg) in &ws.config.peers {
@@ -5871,15 +6310,31 @@ fn agy_file_matches_repo(path: &Path, repo_str: &str) -> bool {
 }
 
 fn load_cursor(conn: &Connection, path: &Path) -> Result<(u64, i64)> {
-    let key = path.display().to_string();
-    let row: Option<(i64, i64)> = conn
+    let canon = canonical_cursor_path(path);
+    let canon_key = canon.display().to_string();
+    let raw_key = path.display().to_string();
+    let canon_row: Option<(i64, i64)> = conn
         .query_row(
             "SELECT byte_offset, last_total_tokens FROM token_cursors WHERE file_path = ?1",
-            params![key],
+            params![canon_key],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    Ok(row.map(|(o, t)| (o.max(0) as u64, t)).unwrap_or((0, 0)))
+    let raw_row: Option<(i64, i64)> = if raw_key != canon_key {
+        conn.query_row(
+            "SELECT byte_offset, last_total_tokens FROM token_cursors WHERE file_path = ?1",
+            params![raw_key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    Ok(match (canon_row, raw_row) {
+        (Some((o1, t1)), Some((o2, t2))) => (o1.max(o2).max(0) as u64, t1.max(t2)),
+        (Some((o, t)), None) | (None, Some((o, t))) => (o.max(0) as u64, t),
+        (None, None) => (0, 0),
+    })
 }
 
 fn save_cursor(
@@ -5891,15 +6346,18 @@ fn save_cursor(
     byte_offset: u64,
     last_total: i64,
 ) -> Result<()> {
+    let canon = canonical_cursor_path(path);
+    let canon_key = canon.display().to_string();
+    let raw_key = path.display().to_string();
     conn.execute(
         "INSERT INTO token_cursors (file_path, peer_id, account_id, cli, byte_offset, last_total_tokens, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(file_path) DO UPDATE SET
-           byte_offset = excluded.byte_offset,
-           last_total_tokens = excluded.last_total_tokens,
+           byte_offset = MAX(byte_offset, excluded.byte_offset),
+           last_total_tokens = MAX(last_total_tokens, excluded.last_total_tokens),
            updated_at = excluded.updated_at",
         params![
-            path.display().to_string(),
+            canon_key,
             peer_id,
             account_id,
             cli,
@@ -5908,6 +6366,9 @@ fn save_cursor(
             now_iso(),
         ],
     )?;
+    if raw_key != canon_key {
+        conn.execute("DELETE FROM token_cursors WHERE file_path = ?1", params![raw_key])?;
+    }
     Ok(())
 }
 
@@ -18273,6 +18734,475 @@ env = {{ GROK_HOME = "{}" }}
             .unwrap();
         assert_eq!(t_name, "Fix #6133 addendum BLOCKER 3 + …");
         assert_eq!(t_model, "Gemini Helium Extra High");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cursor_canonicalization_dedups_symlinks_across_all_clis() {
+        use std::io::Write;
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real_home = tmp.path().join("real-home");
+        let overlay = tmp.path().join("agy2-home");
+        let noop = |s: &str| s.to_string();
+        let conn = crate::db::open_db(&tmp.path().join("test.db")).unwrap();
+        let ts = now_iso();
+
+        // Real dirs & files for all 4 CLIs
+        let claude_dir = real_home.join(".claude/projects/-repo");
+        let codex_dir = real_home.join(".codex/sessions/2027/01/01");
+        let agy_dir = real_home.join(".gemini/antigravity-cli-birdwhiz/brain/conv-1/.system_generated/logs");
+        let grok_dir = real_home.join(".grok/agent-host/sessions/sess-1");
+        for d in [&claude_dir, &codex_dir, &agy_dir, &grok_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::create_dir_all(overlay.join(".gemini")).unwrap();
+        symlink(real_home.join(".claude"), overlay.join(".claude")).unwrap();
+        symlink(real_home.join(".codex"), overlay.join(".codex")).unwrap();
+        symlink(real_home.join(".grok"), overlay.join(".grok")).unwrap();
+        symlink(
+            real_home.join(".gemini/antigravity-cli-birdwhiz"),
+            overlay.join(".gemini/antigravity-cli"),
+        )
+        .unwrap();
+
+        let claude_real = claude_dir.join("c1.jsonl");
+        let claude_sym = overlay.join(".claude/projects/-repo/c1.jsonl");
+        let claude_l1 = format!(
+            "{{\"timestamp\":\"{ts}\",\"message\":{{\"id\":\"m1\",\"stop_reason\":\"end_turn\",\"model\":\"claude-opus-5-6\",\"usage\":{{\"input_tokens\":100,\"cache_read_input_tokens\":200,\"cache_creation_input_tokens\":50,\"output_tokens\":25}}}}}}\n"
+        );
+        std::fs::write(&claude_real, &claude_l1).unwrap();
+
+        let codex_real = codex_dir.join("rollout-2027-01-01T00-00-00-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl");
+        let codex_sym = overlay.join(".codex/sessions/2027/01/01/rollout-2027-01-01T00-00-00-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl");
+        let codex_l1 = format!(
+            "{{\"timestamp\":\"{ts}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":500}},\"last_token_usage\":{{\"input_tokens\":300,\"cached_input_tokens\":100,\"output_tokens\":200}}}}}}}}\n"
+        );
+        std::fs::write(&codex_real, &codex_l1).unwrap();
+
+        let agy_real = agy_dir.join("transcript.jsonl");
+        let agy_sym = overlay.join(".gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript.jsonl");
+        let agy_l1 = format!(
+            "{{\"created_at\":\"{ts}\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":400,\"cache_read_tokens\":100,\"output_tokens\":50}}\n"
+        );
+        std::fs::write(&agy_real, &agy_l1).unwrap();
+
+        let grok_real = grok_dir.join("usage.json");
+        let grok_sym = overlay.join(".grok/agent-host/sessions/sess-1/usage.json");
+        let write_grok = |turns: serde_json::Value, total: i64| {
+            std::fs::write(
+                &grok_real,
+                serde_json::json!({
+                    "sessionId": "sess-1",
+                    "updatedAt": ts,
+                    "session": { "totalTokens": total },
+                    "turns": turns,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write_grok(
+            serde_json::json!([{
+                "turnNumber": 1,
+                "endedAt": ts,
+                "modelUsage": {
+                    "gemini-helium": {
+                        "inputTokens": 200,
+                        "cachedReadTokens": 50,
+                        "cacheCreationTokens": 0,
+                        "outputTokens": 40,
+                        "reasoningTokens": 10
+                    }
+                }
+            }]),
+            240,
+        );
+
+        // First pass via real paths
+        assert_eq!(tail_claude_jsonl(&conn, "claude", "tpurtell", &claude_real, false, &noop).unwrap(), (1, 375));
+        assert_eq!(tail_codex_jsonl(&conn, "codex", "default", &codex_real, &noop).unwrap().0, 1);
+        assert_eq!(tail_agy_jsonl(&conn, "agy", "birdwhiz", &agy_real, false, &noop).unwrap(), (1, 550));
+        assert_eq!(tail_grok_usage_json(&conn, "grok", "default", "sess-1", &grok_real, false).unwrap(), (1, 240));
+
+        // Second pass via symlink paths must record 0 new deltas and keep exactly 4 canonical rows
+        assert_eq!(tail_claude_jsonl(&conn, "claude", "vimoin", &claude_sym, false, &noop).unwrap(), (0, 0));
+        assert_eq!(tail_codex_jsonl(&conn, "codex", "default", &codex_sym, &noop).unwrap().0, 0);
+        assert_eq!(tail_agy_jsonl(&conn, "agy", "tpurtell", &agy_sym, false, &noop).unwrap(), (0, 0));
+        assert_eq!(tail_grok_usage_json(&conn, "grok", "default", "sess-1", &grok_sym, false).unwrap(), (0, 0));
+
+        let cur_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM token_cursors", [], |r| r.get(0)).unwrap();
+        let delta_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM token_deltas", [], |r| r.get(0)).unwrap();
+        assert_eq!((cur_cnt, delta_cnt), (4, 4));
+
+        // Append one new event per file and tail via symlink paths -> only 1 new delta each, still 4 canonical cursors
+        let mut fc = std::fs::OpenOptions::new().append(true).open(&claude_real).unwrap();
+        write!(
+            fc,
+            "{{\"timestamp\":\"{ts}\",\"message\":{{\"id\":\"m2\",\"stop_reason\":\"end_turn\",\"model\":\"claude-opus-5-6\",\"usage\":{{\"input_tokens\":10,\"cache_read_input_tokens\":20,\"cache_creation_input_tokens\":0,\"output_tokens\":5}}}}}}\n"
+        ).unwrap();
+        let mut fx = std::fs::OpenOptions::new().append(true).open(&codex_real).unwrap();
+        write!(
+            fx,
+            "{{\"timestamp\":\"{ts}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":600}},\"last_token_usage\":{{\"input_tokens\":80,\"cached_input_tokens\":20,\"output_tokens\":20}}}}}}}}\n"
+        ).unwrap();
+        let mut fa = std::fs::OpenOptions::new().append(true).open(&agy_real).unwrap();
+        write!(
+            fa,
+            "{{\"created_at\":\"{ts}\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":40,\"cache_read_tokens\":10,\"output_tokens\":5}}\n"
+        ).unwrap();
+        write_grok(
+            serde_json::json!([
+                {"turnNumber": 1, "endedAt": ts, "modelUsage": {"gemini-helium": {"inputTokens": 200, "cachedReadTokens": 50, "cacheCreationTokens": 0, "outputTokens": 40, "reasoningTokens": 10}}},
+                {"turnNumber": 2, "endedAt": ts, "modelUsage": {"gemini-helium": {"inputTokens": 50, "cachedReadTokens": 10, "cacheCreationTokens": 0, "outputTokens": 10, "reasoningTokens": 2}}}
+            ]),
+            300,
+        );
+
+        assert_eq!(tail_claude_jsonl(&conn, "claude", "vimoin", &claude_sym, false, &noop).unwrap(), (1, 35));
+        assert_eq!(tail_codex_jsonl(&conn, "codex", "default", &codex_sym, &noop).unwrap().0, 1);
+        assert_eq!(tail_agy_jsonl(&conn, "agy", "tpurtell", &agy_sym, false, &noop).unwrap(), (1, 55));
+        assert_eq!(tail_grok_usage_json(&conn, "grok", "default", "sess-1", &grok_sym, false).unwrap(), (1, 60));
+
+        let paths: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT file_path FROM token_cursors ORDER BY file_path").unwrap();
+            stmt.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(paths.len(), 4);
+        assert!(paths.iter().all(|p| !p.contains("agy2-home")), "unexpected symlink cursor path: {paths:?}");
+        let delta_cnt2: i64 = conn.query_row("SELECT COUNT(*) FROM token_deltas", [], |r| r.get(0)).unwrap();
+        assert_eq!(delta_cnt2, 8);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_legacy_non_canonical_cursor_prevents_reingest_from_byte_zero() {
+        use std::io::Write;
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let real_home = tmp.path().join("home");
+        let overlay = real_home.join(".gemini/agy2-home");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(overlay.join(".gemini")).unwrap();
+        let peer_main = repo.join("peerswarm.state/peers/claude/main");
+        std::fs::create_dir_all(&peer_main).unwrap();
+
+        let claude_proj = real_home.join(".claude/projects").join(encode_claude_project_dir(&repo));
+        std::fs::create_dir_all(&claude_proj).unwrap();
+        symlink(real_home.join(".claude"), overlay.join(".claude")).unwrap();
+
+        let ts = now_iso();
+        let c_real = claude_proj.join("legacy.jsonl");
+        let c_sym = overlay.join(".claude/projects").join(encode_claude_project_dir(&repo)).join("legacy.jsonl");
+        let line1 = format!(
+            "{{\"timestamp\":\"{ts}\",\"message\":{{\"id\":\"m1\",\"stop_reason\":\"end_turn\",\"model\":\"claude-opus-5-6\",\"usage\":{{\"input_tokens\":1000,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":100}}}}}}\n"
+        );
+        std::fs::write(&c_real, &line1).unwrap();
+
+        let toml = "[project]\nname = \"t\"\nstate_dir = \"peerswarm.state\"\nmaster = \"claude\"\n\n[peers.claude]\ncli = \"claude\"\nvendor = \"anthropic\"\nmodel = \"opus\"\n";
+        std::fs::write(repo.join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(repo).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        // Seed ONLY a legacy symlink cursor row pointing at the end of line1.
+        conn.execute(
+            "INSERT INTO token_cursors (file_path, peer_id, account_id, cli, byte_offset, last_total_tokens, updated_at)
+             VALUES (?1, 'claude', 'default', 'claude', ?2, 1100, ?3)",
+            params![c_sym.display().to_string(), line1.len() as i64, ts],
+        )
+        .unwrap();
+
+        // Direct tail via symlink path must not re-ingest line1.
+        let noop = |s: &str| s.to_string();
+        assert_eq!(tail_claude_jsonl(&conn, "claude", "default", &c_sym, false, &noop).unwrap(), (0, 0));
+
+        // sync_token_usage_with_home migrates the legacy row via one-time meta-guarded dedup and sets meta = "1".
+        let s1 = sync_token_usage_with_home(&ws, &conn, &real_home).unwrap();
+        assert_eq!((s1.deltas_recorded, s1.total_new_tokens), (0, 0));
+        assert_eq!(get_meta(&conn, TOKEN_CURSORS_CANON_META_KEY).as_deref(), Some("1"));
+        let stored_path: String = conn.query_row("SELECT file_path FROM token_cursors", [], |r| r.get(0)).unwrap();
+        assert_eq!(stored_path, std::fs::canonicalize(&c_real).unwrap().display().to_string());
+
+        // Appending line2 only records line2 (not line1).
+        let mut f = std::fs::OpenOptions::new().append(true).open(&c_real).unwrap();
+        write!(
+            f,
+            "{{\"timestamp\":\"{ts}\",\"message\":{{\"id\":\"m2\",\"stop_reason\":\"end_turn\",\"model\":\"claude-opus-5-6\",\"usage\":{{\"input_tokens\":50,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":10}}}}}}\n"
+        ).unwrap();
+        let s2 = sync_token_usage_with_home(&ws, &conn, &real_home).unwrap();
+        assert_eq!((s2.deltas_recorded, s2.total_new_tokens), (1, 60));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_agy2_home_resolution_avoids_misattribution_and_double_ingest() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let login_home = tmp.path().join("login-home");
+        let nested_overlay = login_home.join(".gemini/agy2-home");
+        let sibling_overlay = tmp.path().join("agy2-sibling");
+        let isolated_home = tmp.path().join("isolated-home");
+
+        let prof_tp = login_home.join(".gemini/antigravity-cli");
+        let prof_bw = login_home.join(".gemini/antigravity-cli-birdwhiz");
+        let peer_main = repo.join("peerswarm.state/peers/agy/main");
+        for d in [&repo, &peer_main, &prof_tp.join("cache"), &prof_bw.join("cache"), &isolated_home] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for ov in [&nested_overlay, &sibling_overlay] {
+            std::fs::create_dir_all(ov.join(".gemini")).unwrap();
+            symlink(&prof_bw, ov.join(".gemini/antigravity-cli")).unwrap();
+            symlink(&prof_bw, ov.join(".gemini/antigravity-cli-birdwhiz")).unwrap();
+        }
+
+        // Both nested and sibling overlay homes resolve to login_home; isolated home stays untouched.
+        assert_eq!(
+            resolve_usage_home_with_passwd(&nested_overlay, Some(&login_home)),
+            login_home
+        );
+        assert_eq!(
+            resolve_usage_home_with_passwd(&sibling_overlay, Some(&login_home)),
+            login_home
+        );
+        assert_eq!(
+            resolve_usage_home_with_passwd(&isolated_home, Some(&login_home)),
+            isolated_home
+        );
+        assert_eq!(
+            resolve_usage_home_with_passwd(&nested_overlay, None),
+            nested_overlay
+        );
+
+        let toml = "[project]\nname = \"test\"\nstate_dir = \"peerswarm.state\"\nmaster = \"agy\"\n\n[peers.agy]\ncli = \"agy\"\nvendor = \"google\"\nmodel = \"gemini-4-neon-xhigh\"\n\n[[peers.agy.accounts]]\nid = \"tpurtell\"\nplan_usd = 200\nexecutable = \"agy\"\nprofile_dir = \"~/.gemini/antigravity-cli\"\n\n[[peers.agy.accounts]]\nid = \"birdwhiz\"\nplan_usd = 200\nexecutable = \"agy2\"\nprofile_dir = \"~/.gemini/antigravity-cli-birdwhiz\"\n";
+        std::fs::write(repo.join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(repo).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let ts = now_iso();
+        let t_tp = agy_transcript_path_in(&prof_tp, "conv-tp");
+        let t_bw = agy_transcript_path_in(&prof_bw, "conv-bw");
+        std::fs::create_dir_all(t_tp.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(t_bw.parent().unwrap()).unwrap();
+        std::fs::write(
+            &t_tp,
+            format!("{{\"cwd\":\"{}\",\"created_at\":\"{ts}\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":100,\"cache_read_tokens\":0,\"output_tokens\":20}}\n", ws.repo_root.display()),
+        ).unwrap();
+        std::fs::write(
+            &t_bw,
+            format!("{{\"cwd\":\"{}\",\"created_at\":\"{ts}\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":300,\"cache_read_tokens\":0,\"output_tokens\":40}}\n", ws.repo_root.display()),
+        ).unwrap();
+        std::fs::write(
+            prof_tp.join("cache/last_conversations.json"),
+            serde_json::json!({ peer_main.display().to_string(): "conv-tp" }).to_string(),
+        ).unwrap();
+        std::fs::write(
+            prof_bw.join("cache/last_conversations.json"),
+            serde_json::json!({ peer_main.display().to_string(): "conv-bw" }).to_string(),
+        ).unwrap();
+
+        // Even with tpurtell active while launched under agy2-home, birdwhiz stays attributed to birdwhiz.
+        conn.execute(
+            "UPDATE accounts SET is_active = CASE WHEN account_id = 'tpurtell' THEN 1 ELSE 0 END WHERE peer_id = 'agy'",
+            [],
+        ).unwrap();
+        let effective_home = resolve_usage_home_with_passwd(&nested_overlay, Some(&login_home));
+        let st1 = sync_token_usage_with_home(&ws, &conn, &effective_home).unwrap();
+        assert_eq!((st1.deltas_recorded, st1.total_new_tokens), (2, 460));
+
+        let rows: Vec<(String, String, i64)> = {
+            let mut stmt = conn.prepare("SELECT session_id, account_id, input_tokens + output_tokens FROM token_deltas ORDER BY session_id").unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(
+            rows,
+            vec![
+                ("conv-bw".to_string(), "birdwhiz".to_string(), 340),
+                ("conv-tp".to_string(), "tpurtell".to_string(), 120),
+            ]
+        );
+
+        let st2 = sync_token_usage_with_home(&ws, &conn, &effective_home).unwrap();
+        assert_eq!((st2.deltas_recorded, st2.total_new_tokens), (0, 0));
+        let cur_paths: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT file_path FROM token_cursors ORDER BY file_path").unwrap();
+            stmt.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(cur_paths.len(), 2);
+        assert!(cur_paths.iter().all(|p| !p.contains("agy2-home")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_dedup_token_cursors_merges_max_and_is_idempotent() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real_home = tmp.path().join("home");
+        let overlay = tmp.path().join("agy2-home");
+        let bw_dir = real_home.join(".gemini/antigravity-cli-birdwhiz");
+        let cl_dir = real_home.join(".claude/projects/-repo");
+        std::fs::create_dir_all(&bw_dir).unwrap();
+        std::fs::create_dir_all(&cl_dir).unwrap();
+        std::fs::create_dir_all(overlay.join(".gemini")).unwrap();
+        symlink(&bw_dir, overlay.join(".gemini/antigravity-cli")).unwrap();
+        symlink(real_home.join(".claude"), overlay.join(".claude")).unwrap();
+
+        let f1_real = bw_dir.join("t1.jsonl");
+        let f1_sym = overlay.join(".gemini/antigravity-cli/t1.jsonl");
+        let f2_real = cl_dir.join("t2.jsonl");
+        let f2_sym = overlay.join(".claude/projects/-repo/t2.jsonl");
+        let f3_sym_only = overlay.join(".claude/projects/-repo/t3.jsonl");
+        std::fs::write(&f1_real, "a").unwrap();
+        std::fs::write(&f2_real, "b").unwrap();
+        std::fs::write(cl_dir.join("t3.jsonl"), "c").unwrap();
+        // Deleted leaf under existing symlinked parent dir
+        let f4_real = cl_dir.join("deleted.jsonl");
+        let f4_sym = overlay.join(".claude/projects/-repo/deleted.jsonl");
+
+        let conn = crate::db::open_db(&tmp.path().join("test.db")).unwrap();
+        let insert = |p: &Path, peer: &str, acc: &str, cli: &str, off: i64, tot: i64, upd: &str| {
+            conn.execute(
+                "INSERT INTO token_cursors (file_path, peer_id, account_id, cli, byte_offset, last_total_tokens, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![p.display().to_string(), peer, acc, cli, off, tot, upd],
+            )
+            .unwrap();
+        };
+        // Canonical account 'birdwhiz' wins over symlink 'tpurtell', while max offset/total/updated win.
+        insert(&f1_real, "agy", "birdwhiz", "agy", 100, 500, "2027-01-01T01:00:00Z");
+        insert(&f1_sym, "agy", "tpurtell", "agy", 250, 900, "2027-01-01T02:00:00Z");
+        insert(&f2_real, "claude", "tpurtell", "claude", 800, 4000, "2027-01-01T03:00:00Z");
+        insert(&f2_sym, "claude", "vimoin", "claude", 300, 1200, "2027-01-01T02:00:00Z");
+        insert(&f3_sym_only, "claude", "vimoin", "claude", 77, 333, "2027-01-01T00:00:00Z");
+        insert(&f4_real, "claude", "tpurtell", "claude", 500, 2500, "2026-12-20T00:00:00Z");
+        insert(&f4_sym, "claude", "vimoin", "claude", 600, 2900, "2026-12-21T00:00:00Z");
+
+        let stats1 = dedup_token_cursors(&conn).unwrap();
+        assert_eq!(stats1.merged_groups, 3);
+        assert_eq!(stats1.rewritten_rows, 1);
+        assert_eq!(stats1.deleted_rows, 4);
+
+        let rows: Vec<(String, String, i64, i64, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT file_path, account_id, byte_offset, last_total_tokens, updated_at FROM token_cursors ORDER BY file_path"
+            ).unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap().map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().all(|(p, ..)| !p.contains("agy2-home")));
+        let f1_row = rows.iter().find(|(p, ..)| p.ends_with("t1.jsonl")).unwrap();
+        assert_eq!((f1_row.1.as_str(), f1_row.2, f1_row.3, f1_row.4.as_str()), ("birdwhiz", 250, 900, "2027-01-01T02:00:00Z"));
+        let f4_row = rows.iter().find(|(p, ..)| p.ends_with("deleted.jsonl")).unwrap();
+        assert_eq!((f4_row.1.as_str(), f4_row.2, f4_row.3, f4_row.4.as_str()), ("tpurtell", 600, 2900, "2026-12-21T00:00:00Z"));
+
+        // Second pass is strictly idempotent
+        let stats2 = dedup_token_cursors(&conn).unwrap();
+        assert_eq!(stats2, TokenCursorDedupStats::default());
+    }
+
+    #[test]
+    fn test_dedup_token_deltas_preserves_rollup_and_prefers_specific_model_and_owner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("test.db")).unwrap();
+
+        let ins = |peer: &str, acc: &str, model: &str, sid: &str, sub: i64, inp: i64, cr: i64, cw: i64, out: i64, th: i64, ts: &str| {
+            conn.execute(
+                "INSERT INTO token_deltas (peer_id, account_id, model, session_id, is_subagent, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![peer, acc, model, sid, sub, inp, cr, cw, out, th, ts],
+            )
+            .unwrap();
+        };
+
+        // Claude dup across accounts
+        ins("claude", "tpurtell", "claude-opus-5-6", "cs1", 0, 100, 200, 50, 25, 0, "2027-01-01T01:00:01Z");
+        ins("claude", "vimoin", "claude-opus-5-6", "cs1", 0, 100, 200, 50, 25, 0, "2027-01-01T01:00:01Z");
+        // Codex dup where earlier row has generic 'codex' model and different is_subagent
+        ins("codex", "default", "codex", "xs1", 1, 300, 100, 0, 50, 5, "2027-01-01T01:00:02Z");
+        ins("codex", "default", "gpt-6.3-astra", "xs1", 0, 300, 100, 0, 50, 5, "2027-01-01T01:00:02Z");
+        // Agy dup where earlier row was misattributed to tpurtell; owner map prefers birdwhiz
+        ins("agy", "tpurtell", "gemini-4-neon-xhigh", "as1", 0, 400, 100, 0, 60, 0, "2027-01-01T01:00:03Z");
+        ins("agy", "birdwhiz", "gemini-4-neon-xhigh", "as1", 0, 400, 100, 0, 60, 0, "2027-01-01T01:00:03Z");
+        // Agy surviving row misattributed to tpurtell (no birdwhiz duplicate) -> reattributed
+        ins("agy", "tpurtell", "gemini-4-neon-xhigh", "as1", 0, 500, 0, 0, 20, 0, "2027-01-01T01:00:04Z");
+        // Grok dup + distinct turn + empty session_id rows (must be kept)
+        ins("grok", "default", "gemini-helium", "gs1", 0, 80, 20, 0, 10, 4, "2027-01-01T01:00:05Z");
+        ins("grok", "default", "gemini-helium", "gs1", 0, 80, 20, 0, 10, 4, "2027-01-01T01:00:05Z");
+        ins("claude", "tpurtell", "claude-opus-5-6", "", 0, 10, 0, 0, 5, 0, "2027-01-01T01:00:06Z");
+        ins("claude", "tpurtell", "claude-opus-5-6", "", 0, 10, 0, 0, 5, 0, "2027-01-01T01:00:06Z");
+
+        let mut owners = std::collections::HashMap::new();
+        owners.insert("as1".to_string(), "birdwhiz".to_string());
+
+        let dry = dedup_token_deltas(&conn, &owners, true).unwrap();
+        assert_eq!(
+            dry,
+            TokenDeltaDedupStats {
+                total_before: 11,
+                duplicate_rows: 4,
+                total_after: 7,
+                agy_reattributed_rows: 1,
+            }
+        );
+        let unchanged: i64 = conn.query_row("SELECT COUNT(*) FROM token_deltas", [], |r| r.get(0)).unwrap();
+        assert_eq!(unchanged, 11);
+
+        let applied = dedup_token_deltas(&conn, &owners, false).unwrap();
+        assert_eq!(applied, dry);
+
+        let kept: Vec<(String, String, String, String)> = {
+            let mut stmt = conn.prepare("SELECT peer_id, account_id, model, session_id FROM token_deltas ORDER BY peer_id, session_id, input_tokens").unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(
+            kept,
+            vec![
+                ("agy".to_string(), "birdwhiz".to_string(), "gemini-4-neon-xhigh".to_string(), "as1".to_string()),
+                ("agy".to_string(), "birdwhiz".to_string(), "gemini-4-neon-xhigh".to_string(), "as1".to_string()),
+                ("claude".to_string(), "tpurtell".to_string(), "claude-opus-5-6".to_string(), "".to_string()),
+                ("claude".to_string(), "tpurtell".to_string(), "claude-opus-5-6".to_string(), "".to_string()),
+                ("claude".to_string(), "tpurtell".to_string(), "claude-opus-5-6".to_string(), "cs1".to_string()),
+                ("codex".to_string(), "default".to_string(), "gpt-6.3-astra".to_string(), "xs1".to_string()),
+                ("grok".to_string(), "default".to_string(), "gemini-helium".to_string(), "gs1".to_string()),
+            ]
+        );
+
+        // Verify token_rollup_hourly matches raw token_deltas with zero drift
+        let drift: i64 = conn.query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM (
+                    SELECT peer_id, account_id, substr(created_at, 1, 13), model, is_subagent,
+                           SUM(input_tokens), SUM(cache_read_tokens), SUM(cache_write_tokens), SUM(output_tokens), COUNT(*)
+                    FROM token_deltas GROUP BY 1,2,3,4,5
+                    EXCEPT
+                    SELECT peer_id, account_id, hour, model, is_subagent,
+                           input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, row_count
+                    FROM token_rollup_hourly
+                )) +
+                (SELECT COUNT(*) FROM (
+                    SELECT peer_id, account_id, hour, model, is_subagent,
+                           input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, row_count
+                    FROM token_rollup_hourly
+                    EXCEPT
+                    SELECT peer_id, account_id, substr(created_at, 1, 13), model, is_subagent,
+                           SUM(input_tokens), SUM(cache_read_tokens), SUM(cache_write_tokens), SUM(output_tokens), COUNT(*)
+                    FROM token_deltas GROUP BY 1,2,3,4,5
+                ))",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(drift, 0);
+
+        let again = dedup_token_deltas(&conn, &owners, false).unwrap();
+        assert_eq!(again.duplicate_rows, 0);
+        assert_eq!(again.agy_reattributed_rows, 0);
     }
 }
 
