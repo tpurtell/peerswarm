@@ -1234,6 +1234,12 @@ pub struct ResourceExecArgs {
     /// Comma-separated resource names (canonicalized automatically per peerswarm.toml)
     #[arg(long, value_delimiter = ',', required = true)]
     pub locks: Vec<String>,
+    /// Comma-separated preferred member names for counted pool grants (tried in listed order)
+    #[arg(long)]
+    pub prefer: Option<String>,
+    /// Restrict a counted pool grant to an explicit member subset: `<pool>=<m1,m2,...>` (repeatable)
+    #[arg(long = "pool-allow")]
+    pub pool_allow: Vec<String>,
     /// Acquire ALL slots of any counting resource exclusively (umbrella lock)
     #[arg(long)]
     pub exclusive: bool,
@@ -1295,8 +1301,12 @@ pub struct ResourceHoldArgs {
     /// Auto-pick a resource from a configured pool instead of naming --locks
     #[arg(long)]
     pub pool: Option<String>,
+    /// Comma-separated preferred member names (single host for --pool, ordered list for counted pools)
     #[arg(long)]
     pub prefer: Option<String>,
+    /// Restrict a counted pool grant to an explicit member subset: `<pool>=<m1,m2,...>` (repeatable)
+    #[arg(long = "pool-allow")]
+    pub pool_allow: Vec<String>,
     #[arg(long, value_delimiter = ',')]
     pub fallback: Vec<String>,
     #[arg(long)]

@@ -299,7 +299,7 @@ pub fn sleep_poll_loop_sqlite_busy(
 // Forward-only schema rule: every schema or column change (including any ensure_column) MUST bump SCHEMA_VERSION.
 // Keep migrations strictly additive while pre-guard v23 binaries may still open the DB: pre-guard v23 runs
 // CREATE/ALTER in autocommit before writing schema_meta.version, so destructive drops require retiring pre-guard binaries first.
-pub const SCHEMA_VERSION: &str = "33";
+pub const SCHEMA_VERSION: &str = "34";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -477,6 +477,8 @@ CREATE TABLE IF NOT EXISTS resource_tickets (
     enclosing_gate_seq INTEGER,
     fenced_job_id INTEGER,
     fence_reason TEXT,
+    pool_prefer_json TEXT,
+    pool_allow_json TEXT,
     created_at TEXT NOT NULL,
     granted_at TEXT,
     released_at TEXT
@@ -812,6 +814,8 @@ const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
     ("resource_tickets", "granted_resources_json", "TEXT"),
     ("resource_tickets", "fenced_job_id", "INTEGER"),
     ("resource_tickets", "fence_reason", "TEXT"),
+    ("resource_tickets", "pool_prefer_json", "TEXT"),
+    ("resource_tickets", "pool_allow_json", "TEXT"),
     ("resource_tickets", "job_id", "INTEGER"),
     ("resource_tickets", "task", "TEXT"),
     ("resource_tickets", "branch", "TEXT"),
@@ -3139,6 +3143,71 @@ capacity = 1
         assert!(
             open_db_for_version(&path, "32").is_err(),
             "v32 binary must refuse v33 database"
+        );
+        let reopened = open_db(&path).unwrap();
+        assert_eq!(get_meta(&reopened, "version").as_deref(), Some(SCHEMA_VERSION));
+    }
+
+    #[test]
+    fn v33_to_v34_migration_adds_pool_prefer_and_allow_columns() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("v33.db");
+        {
+            let conn = open_db(&path).unwrap();
+            conn.execute_batch(
+                "DROP TRIGGER trg_schema_meta_no_downgrade_insert;
+                 DROP TRIGGER trg_schema_meta_no_downgrade_update;
+                 ALTER TABLE resource_tickets DROP COLUMN pool_prefer_json;
+                 ALTER TABLE resource_tickets DROP COLUMN pool_allow_json;
+                 INSERT INTO resource_tickets (resources_json, granted_resources_json, state, pid, pid_start_ticks, owner, command, created_at)
+                 VALUES ('[\"ostrich\"]', '[\"ostrich\"]', 'held', 42, 100, 'grok', 'test', '2027-01-01T00:00:00Z');
+                 INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (1, 'ostrich', 0);
+                 UPDATE schema_meta SET value = '33' WHERE key = 'version';",
+            )
+            .unwrap();
+            conn.execute_batch(VERSION_GUARD_TRIGGERS_SQL).unwrap();
+            assert_eq!(get_meta(&conn, "version").as_deref(), Some("33"));
+        }
+
+        let conn = open_db(&path).unwrap();
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some(SCHEMA_VERSION));
+        let cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(resource_tickets)").unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert!(
+            cols.iter().any(|c| c == "pool_prefer_json"),
+            "v34 migration must add resource_tickets.pool_prefer_json"
+        );
+        assert!(
+            cols.iter().any(|c| c == "pool_allow_json"),
+            "v34 migration must add resource_tickets.pool_allow_json"
+        );
+        let (prefer, allow): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT pool_prefer_json, pool_allow_json FROM resource_tickets WHERE seq = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(prefer.is_none());
+        assert!(allow.is_none());
+        let allocs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM resource_allocations WHERE ticket_seq = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(allocs, 1, "existing v33 allocations must survive v34 migration");
+        drop(conn);
+
+        assert!(
+            open_db_for_version(&path, "33").is_err(),
+            "v33 binary must refuse v34 database"
         );
         let reopened = open_db(&path).unwrap();
         assert_eq!(get_meta(&reopened, "version").as_deref(), Some(SCHEMA_VERSION));

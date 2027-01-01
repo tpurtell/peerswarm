@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerRecord {
@@ -410,6 +411,10 @@ pub struct ResourceTicket {
     pub fenced_job_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fence_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pool_prefer: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pool_allow: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub job_id: Option<i64>,
     #[serde(default)]

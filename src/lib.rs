@@ -95,6 +95,8 @@ fn run_worker(ws: &Workspace, json_mode: bool, command: Commands) -> Result<i32>
                     ws,
                     resource::ExecOptions {
                         locks: a.locks,
+                        prefer: a.prefer.as_deref(),
+                        pool_allow: a.pool_allow,
                         exclusive: a.exclusive,
                         wait_secs: a.wait,
                         wait_deadline: None,
@@ -131,6 +133,7 @@ fn run_worker(ws: &Workspace, json_mode: bool, command: Commands) -> Result<i32>
                         locks: a.locks,
                         pool: a.pool.as_deref(),
                         prefer: a.prefer.as_deref(),
+                        pool_allow: a.pool_allow,
                         fallback: a.fallback,
                         probe_ssh: a.probe_ssh,
                         exclusive: a.exclusive,
@@ -2960,6 +2963,8 @@ pub fn run(cli: Cli) -> Result<i32> {
                         &mut conn,
                         resource::ExecOptions {
                             locks: a.locks,
+                            prefer: a.prefer.as_deref(),
+                            pool_allow: a.pool_allow,
                             exclusive: a.exclusive,
                             wait_secs: a.wait,
                             wait_deadline,
@@ -2997,6 +3002,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                             locks: a.locks,
                             pool: a.pool.as_deref(),
                             prefer: a.prefer.as_deref(),
+                            pool_allow: a.pool_allow,
                             fallback: a.fallback,
                             probe_ssh: a.probe_ssh,
                             exclusive: a.exclusive,
@@ -5762,11 +5768,28 @@ fn format_resource_table(rep: &resource::ResourceStatusReport) -> String {
                         .as_deref()
                         .map(|why| format!(" [INFEASIBLE: {why}]"))
                         .unwrap_or_default();
+                    let prefer_suffix = if q.pool_prefer.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" prefer={}", q.pool_prefer.join(","))
+                    };
+                    let allow_suffix = if q.pool_allow.is_empty() {
+                        String::new()
+                    } else {
+                        let specs: Vec<String> = q
+                            .pool_allow
+                            .iter()
+                            .map(|(pool, members)| format!("{pool}={}", members.join(",")))
+                            .collect();
+                        format!(" allow={}", specs.join(";"))
+                    };
                     format!(
-                        "#{}({}:{}{})",
+                        "#{}({}:{}{}{}{})",
                         q.seq,
                         q.owner,
                         q.resources.join("+"),
+                        prefer_suffix,
+                        allow_suffix,
                         infeasible_suffix
                     )
                 })

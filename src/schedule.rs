@@ -1091,11 +1091,39 @@ pub fn live_hardware_availability(ws: &Workspace, conn: &Connection) -> LiveHard
     let mut queued_pool_demand: HashMap<String, usize> = HashMap::new();
     let mut queued_pool_tickets: HashMap<String, usize> = HashMap::new();
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT resources_json, exclusive FROM resource_tickets WHERE state = 'queued'",
+        "SELECT resources_json, exclusive, pool_allow_json FROM resource_tickets WHERE state = 'queued'",
     ) {
-        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))) {
-            for (raw, exclusive) in rows.flatten() {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)? != 0,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        }) {
+            for (raw, exclusive, allow_raw) in rows.flatten() {
                 if let Ok(locks) = serde_json::from_str::<Vec<String>>(&raw) {
+                    let pool_allow = match allow_raw.as_deref() {
+                        None => std::collections::BTreeMap::new(),
+                        Some(s) => match serde_json::from_str::<
+                            std::collections::BTreeMap<String, Vec<String>>,
+                        >(s)
+                        {
+                            Ok(map) => map,
+                            Err(_) => {
+                                // Corrupt allowlist fails closed: treat queued ticket as infeasible.
+                                for lock in locks {
+                                    if let Some((pool_name, _)) =
+                                        crate::config::parse_pool_count_token(&lock)
+                                    {
+                                        *queued_pool_tickets
+                                            .entry(pool_name.to_string())
+                                            .or_insert(0) += 1;
+                                    }
+                                }
+                                continue;
+                            }
+                        },
+                    };
                     let feasible = crate::resource::check_ticket_feasibility(
                         ws,
                         &locks,
@@ -1103,6 +1131,7 @@ pub fn live_hardware_availability(ws: &Workspace, conn: &Connection) -> LiveHard
                         false,
                         &drains,
                         &dead_fenced,
+                        &pool_allow,
                     )
                     .is_ok();
                     for lock in locks {

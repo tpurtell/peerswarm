@@ -416,6 +416,8 @@ fn make_pool_ticket(
         enclosing_gate_seq: None,
         fenced_job_id,
         fence_reason: fence_reason.map(str::to_string),
+        pool_prefer: Vec::new(),
+        pool_allow: BTreeMap::new(),
         job_id: None,
         task: None,
         branch: None,
@@ -662,6 +664,7 @@ members = ["moa"]
             locks: vec!["gpu:1".into(), "sparks:2".into()],
             pool: None,
             prefer: None,
+            pool_allow: Vec::new(),
             fallback: Vec::new(),
             probe_ssh: false,
             exclusive: false,
@@ -719,6 +722,7 @@ members = ["moa"]
             locks: vec!["sparks".into(), "gpu:1".into()],
             pool: None,
             prefer: None,
+            pool_allow: Vec::new(),
             fallback: Vec::new(),
             probe_ssh: false,
             exclusive: false,
@@ -1249,7 +1253,7 @@ fn suite4_healthy_remote_fence_and_live_teardown_are_busy_not_dead_fenced() {
     let q_gpu2 = make_pool_ticket(2, &["gpu:2"], "queued", live_pid, live_ticks, None, None, None, None);
     let q_gpu1 = make_pool_ticket(3, &["gpu:1"], "queued", live_pid, live_ticks, None, None, None, None);
     assert!(
-        check_ticket_feasibility(&ws, &q_gpu2.resources, false, false, &empty_drains, &df).is_ok(),
+        check_ticket_feasibility(&ws, &q_gpu2.resources, false, false, &empty_drains, &df, &BTreeMap::new()).is_ok(),
         "gpu:2 must stay FEASIBLE behind healthy remote fenced_job_id"
     );
     assert!(
@@ -1295,7 +1299,7 @@ fn suite4_healthy_remote_fence_and_live_teardown_are_busy_not_dead_fenced() {
         "claude E: live 'teardown in progress' must NOT be dead-fenced"
     );
     assert!(
-        check_ticket_feasibility(&ws, &q_gpu2.resources, false, false, &empty_drains, &df_td).is_ok(),
+        check_ticket_feasibility(&ws, &q_gpu2.resources, false, false, &empty_drains, &df_td, &BTreeMap::new()).is_ok(),
         "claude E: waiting gpu:2 must NEVER drop to [INFEASIBLE] during sibling gpu0 teardown"
     );
     for max_run in [None, Some(300u64)] {
@@ -1907,6 +1911,8 @@ fn suite7_cutover_v30_migrated_guard_legacy_sparks_mode_fence_and_step3a_teardow
         &mut conn,
         ExecOptions {
             locks: vec!["sparks".into(), "gpu:1".into()],
+            prefer: None,
+            pool_allow: Vec::new(),
             exclusive: false,
             wait_secs: 5,
             wait_deadline: None,
@@ -2641,12 +2647,12 @@ fn review4650_b1_counting_lock_with_one_dead_fenced_slot_grants_remaining_free_s
     let mut df_one = HashMap::new();
     df_one.insert("build".to_string(), 1usize);
     assert!(
-        check_ticket_feasibility(&ws_old, &["build".into()], false, false, &empty_drains, &df_one)
+        check_ticket_feasibility(&ws_old, &["build".into()], false, false, &empty_drains, &df_one, &BTreeMap::new())
             .is_ok(),
         "B1: 1-slot build must be feasible with 1/5 slots dead-fenced"
     );
     assert!(
-        check_ticket_feasibility(&ws_old, &["build".into()], true, false, &empty_drains, &df_one)
+        check_ticket_feasibility(&ws_old, &["build".into()], true, false, &empty_drains, &df_one, &BTreeMap::new())
             .is_err(),
         "B1: exclusive build (needs 5) must be infeasible with 1/5 slots dead-fenced"
     );
@@ -2669,7 +2675,7 @@ fn review4650_b1_counting_lock_with_one_dead_fenced_slot_grants_remaining_free_s
     let mut df_all = HashMap::new();
     df_all.insert("build".to_string(), 5usize);
     assert!(
-        check_ticket_feasibility(&ws_old, &["build".into()], false, false, &empty_drains, &df_all)
+        check_ticket_feasibility(&ws_old, &["build".into()], false, false, &empty_drains, &df_all, &BTreeMap::new())
             .is_err(),
         "B1: 1-slot build must be infeasible when all 5/5 slots are dead-fenced"
     );
@@ -4975,16 +4981,16 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             },
         );
         assert!(check_ticket_feasibility(
-            &ws, &lock_vec(&["kakapo"]), true, false, &drains, &HashMap::new()
+            &ws, &lock_vec(&["kakapo"]), true, false, &drains, &HashMap::new(), &BTreeMap::new()
         ).is_err());
         let mut dead = HashMap::new();
         dead.insert("kakapo-gpu".to_string(), 1usize);
         assert!(check_ticket_feasibility(
-            &ws, &lock_vec(&["kakapo"]), true, false, &BTreeMap::new(), &dead
+            &ws, &lock_vec(&["kakapo"]), true, false, &BTreeMap::new(), &dead, &BTreeMap::new()
         ).is_err());
         // Non-exclusive 1/3 kakapo build slot is unaffected by drained kakapo-gpu.
         assert!(check_ticket_feasibility(
-            &ws, &lock_vec(&["kakapo"]), false, false, &drains, &HashMap::new()
+            &ws, &lock_vec(&["kakapo"]), false, false, &drains, &HashMap::new(), &BTreeMap::new()
         ).is_ok());
 
         // 2. Exclusive concrete kakapo acquires all 3 slots + kakapo-gpu atomically.
@@ -5621,7 +5627,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
 
         let run_nest = |conn: &mut Connection, parsed: &ParsedResourceRequest, exclusive: bool| {
             let tx = conn.transaction().unwrap();
-            let res = check_nesting_in_tx(&ws, &tx, parsed, exclusive).unwrap();
+            let res = check_nesting_in_tx(&ws, &tx, parsed, exclusive, &BTreeMap::new()).unwrap();
             tx.commit().unwrap();
             res
         };
@@ -6053,6 +6059,8 @@ exit 0"#,
                     &mut wconn,
                     ExecOptions {
                         locks: lock_vec(&["gpu0", "build"]),
+                        prefer: None,
+                        pool_allow: Vec::new(),
                         exclusive: false,
                         wait_secs: 5,
                         wait_deadline: None,
@@ -6154,6 +6162,7 @@ exit 0"#,
                         locks: lock_vec(&["gpu0", "build"]),
                         pool: None,
                         prefer: None,
+                        pool_allow: Vec::new(),
                         fallback: Vec::new(),
                         probe_ssh: false,
                         exclusive: false,
@@ -6454,7 +6463,7 @@ exit 0"#,
         let sib = LiveSibling::spawn();
         let run_nest = |conn: &mut Connection, parsed: &ParsedResourceRequest, exclusive: bool| {
             let tx = conn.transaction().unwrap();
-            let res = check_nesting_in_tx(&ws, &tx, parsed, exclusive).unwrap();
+            let res = check_nesting_in_tx(&ws, &tx, parsed, exclusive, &BTreeMap::new()).unwrap();
             tx.commit().unwrap();
             res
         };
@@ -7074,7 +7083,7 @@ exit 0"#,
         let req_kakapo = ws.parse_resource_request(&lock_vec(&["kakapo"])).unwrap();
         let run_nest = |conn: &mut Connection, parsed: &ParsedResourceRequest, exclusive: bool| {
             let tx = conn.transaction().unwrap();
-            let res = check_nesting_in_tx(&ws, &tx, parsed, exclusive).unwrap();
+            let res = check_nesting_in_tx(&ws, &tx, parsed, exclusive, &BTreeMap::new()).unwrap();
             tx.commit().unwrap();
             res
         };
@@ -7087,6 +7096,7 @@ exit 0"#,
                 &req_kakapo.canonical_tokens,
                 exclusive,
                 &lock_vec(&["kakapo"]),
+                &BTreeMap::new(),
             )
             .unwrap();
             tx.commit().unwrap();
@@ -7210,12 +7220,12 @@ exit 0"#,
         }
         let tx = conn2.transaction().unwrap();
         assert!(matches!(
-            check_nesting_in_tx(&ws2, &tx, &req2, true).unwrap(),
+            check_nesting_in_tx(&ws2, &tx, &req2, true, &BTreeMap::new()).unwrap(),
             NestCheck::Refused(m) if m.contains("1/2") && m.contains("kakapo-gpu")
         ));
         assert!(matches!(
             revalidate_nested_backing_in_tx(
-                &ws2, &tx, 1, &req2.canonical_tokens, true, &lock_vec(&["kakapo"])
+                &ws2, &tx, 1, &req2.canonical_tokens, true, &lock_vec(&["kakapo"]), &BTreeMap::new()
             ).unwrap(),
             NestedBackingStatus::Invalid(m) if m.contains("kakapo-gpu(1/2)")
         ));
@@ -7251,6 +7261,8 @@ exit 0"#,
             enclosing_gate_seq: None,
             fenced_job_id: None,
             fence_reason: None,
+            pool_prefer: Vec::new(),
+            pool_allow: BTreeMap::new(),
             job_id: None,
             task: None,
             branch: None,
@@ -7402,7 +7414,7 @@ exit 0"#,
                 let grant_11 = evaluate_grant_eligibility_core(
                     ws_cb, 11, &lock_vec(&["build"]), false, false, None, false, 60, false,
                     &HashSet::new(), &held_cb, &[q10.clone(), q11.clone()], &allocs_cb,
-                    &drains_cb, &pending_cb, now, true,
+                    &drains_cb, &pending_cb, &[], &BTreeMap::new(), now, true,
                 );
                 assert!(grant_11.is_none(), "#11 must be blocked during export-mem teardown");
                 saw_blocked_during_teardown = true;
@@ -7981,6 +7993,7 @@ exit 0"#,
                     locks: lock_vec(&["ostrich", "build"]),
                     pool: None,
                     prefer: None,
+                    pool_allow: Vec::new(),
                     fallback: Vec::new(),
                     probe_ssh: false,
                     exclusive: false,
@@ -8064,6 +8077,7 @@ exit 0"#,
                     locks: lock_vec(&["ostrich", "build"]),
                     pool: None,
                     prefer: None,
+                    pool_allow: Vec::new(),
                     fallback: Vec::new(),
                     probe_ssh: false,
                     exclusive: false,
@@ -8184,6 +8198,7 @@ exit 0"#,
                     locks: lock_vec(&["maxq-build", "build"]),
                     pool: None,
                     prefer: None,
+                    pool_allow: Vec::new(),
                     fallback: Vec::new(),
                     probe_ssh: false,
                     exclusive: false,
@@ -8463,6 +8478,7 @@ esac"#,
                         locks: lock_vec(&["gpu0", "build"]),
                         pool: None,
                         prefer: None,
+                        pool_allow: Vec::new(),
                         fallback: Vec::new(),
                         probe_ssh: false,
                         exclusive: false,
@@ -8545,6 +8561,7 @@ esac"#,
                         locks: lock_vec(&["ostrich", &second_s]),
                         pool: None,
                         prefer: None,
+                        pool_allow: Vec::new(),
                         fallback: Vec::new(),
                         probe_ssh: false,
                         exclusive: false,
@@ -8860,5 +8877,799 @@ esac"#,
             .expect("ticket with bound job_id must resolve DB identity");
         assert_eq!(ident.job_id, Some(999));
         assert_eq!(ident.unit_name.as_deref(), Some("ps-j999.service"));
+    }
+
+    // =========================================================================
+    // PR 1b Part 1 (#1719): --prefer and --pool-allow on counted pool tickets
+    // =========================================================================
+
+    #[test]
+    fn pr1b_prefer_and_pool_allow_parsing_and_validation() {
+        let (_tmp, ws, mut conn) = setup_ws(ROCE_8SPARK_RELEASE_BUILD_TOML, true);
+        let meta = TicketMeta::default();
+        let dl = Instant::now() + Duration::from_secs(5);
+
+        // Trimming + deduplication preserving first occurrence.
+        assert_eq!(
+            parse_pool_prefer_arg(" cassowary , kakapo , cassowary , moa ").unwrap(),
+            vec!["cassowary", "kakapo", "moa"]
+        );
+        for bad in ["", "   ", "kakapo,", ",kakapo", "kakapo,,cassowary"] {
+            assert!(
+                parse_pool_prefer_arg(bad).is_err(),
+                "expected --prefer '{bad}' to fail"
+            );
+        }
+
+        // Strict --pool-allow syntax parsing.
+        let parsed_allow = parse_pool_allow_args(&[
+            "sparks= kakapo , cassowary , kakapo ".to_string(),
+            "gpu=gpu1,gpu0".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(parsed_allow["sparks"], vec!["kakapo", "cassowary"]);
+        assert_eq!(parsed_allow["gpu"], vec!["gpu1", "gpu0"]);
+        for bad in [
+            vec!["sparks"],
+            vec!["=kakapo"],
+            vec!["sparks="],
+            vec!["sparks=kakapo,"],
+            vec!["sparks=,kakapo"],
+            vec!["sparks=kakapo,,cassowary"],
+            vec!["sparks=a=b"],
+            vec!["sparks=kakapo", "sparks=cassowary"],
+        ] {
+            let specs: Vec<String> = bad.into_iter().map(str::to_string).collect();
+            assert!(
+                parse_pool_allow_args(&specs).is_err(),
+                "expected --pool-allow {specs:?} to fail"
+            );
+        }
+
+        // Fail-closed request validation for --prefer.
+        assert!(acquire_ticket_with_pool_options_deadline(
+            &ws,
+            &mut conn,
+            &lock_vec(&["ostrich"]),
+            Some("kakapo"),
+            &[],
+            false,
+            false,
+            0,
+            dl,
+            None,
+            false,
+            10,
+            "grok",
+            "prefer-no-pool",
+            &meta,
+            false,
+            false,
+        )
+        .is_err());
+        assert!(acquire_ticket_with_pool_options_deadline(
+            &ws,
+            &mut conn,
+            &lock_vec(&["sparks:1"]),
+            Some("nonexistent"),
+            &[],
+            false,
+            false,
+            0,
+            dl,
+            None,
+            false,
+            10,
+            "grok",
+            "prefer-unknown",
+            &meta,
+            false,
+            false,
+        )
+        .is_err());
+        assert!(acquire_ticket_with_pool_options_deadline(
+            &ws,
+            &mut conn,
+            &lock_vec(&["gpu:1"]),
+            Some("kakapo"),
+            &[],
+            false,
+            false,
+            0,
+            dl,
+            None,
+            false,
+            10,
+            "grok",
+            "prefer-wrong-pool",
+            &meta,
+            false,
+            false,
+        )
+        .is_err());
+
+        // Fail-closed request validation for --pool-allow (incl. infeasible len < k even with --wait-fenced).
+        for (label, locks, allow, wait_fenced) in [
+            ("unknown-pool", vec!["sparks:1"], vec!["bogus=kakapo"], false),
+            ("unknown-member", vec!["sparks:1"], vec!["sparks=bogus"], false),
+            ("no-counted-pool", vec!["ostrich"], vec!["sparks=kakapo"], false),
+            ("wrong-pool", vec!["gpu:1"], vec!["sparks=kakapo"], false),
+            ("pin-excluded", vec!["ostrich", "sparks:1"], vec!["sparks=kakapo,cassowary"], false),
+            ("len-lt-k", vec!["sparks:2"], vec!["sparks=kakapo"], false),
+            ("len-lt-k-wait-fenced", vec!["sparks:2"], vec!["sparks=kakapo"], true),
+            ("len-lt-pin-plus-k", vec!["kakapo", "sparks:2"], vec!["sparks=kakapo,cassowary"], true),
+        ] {
+            let err = acquire_ticket_with_pool_options_deadline(
+                &ws,
+                &mut conn,
+                &lock_vec(&locks),
+                None,
+                &lock_vec(&allow),
+                false,
+                false,
+                0,
+                dl,
+                None,
+                false,
+                10,
+                "grok",
+                label,
+                &meta,
+                wait_fenced,
+                false,
+            );
+            assert!(err.is_err(), "expected validation failure for '{label}'");
+        }
+
+        // Legacy --pool cannot be combined with --pool-allow.
+        let pool_err = hold_locks_with_teardown(
+            &ws,
+            &mut conn,
+            HoldOptions {
+                locks: Vec::new(),
+                pool: Some("sparks"),
+                prefer: Some("kakapo"),
+                pool_allow: lock_vec(&["sparks=kakapo"]),
+                fallback: Vec::new(),
+                probe_ssh: false,
+                exclusive: false,
+                wait_secs: 0,
+                wait_deadline: Some(dl),
+                max_run_secs: None,
+                stop_grace_secs: 1,
+                is_gate: false,
+                ready_file: None,
+                container: None,
+                owner: "grok",
+                task: None,
+                branch: None,
+                sha: None,
+                wait_fenced: false,
+                allow_drained: false,
+            },
+            &AtomicI32::new(0),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            |_, _, _| Ok(()),
+        );
+        assert!(pool_err.is_err(), "--pool with --pool-allow must fail closed");
+    }
+
+    #[test]
+    fn pr1b_cli_parses_exec_and_hold_prefer_and_pool_allow() {
+        use clap::Parser;
+        let exec_cli = crate::cli::Cli::try_parse_from([
+            "peerswarm",
+            "resource",
+            "exec",
+            "--locks",
+            "gpu:1,sparks:1",
+            "--prefer",
+            "kakapo,cassowary",
+            "--pool-allow",
+            "sparks=kakapo,cassowary",
+            "--pool-allow",
+            "gpu=gpu1",
+            "--",
+            "true",
+        ])
+        .unwrap();
+        match exec_cli.command {
+            crate::cli::Commands::Resource {
+                cmd: crate::cli::ResourceCmd::Exec(a),
+            } => {
+                assert_eq!(a.prefer.as_deref(), Some("kakapo,cassowary"));
+                assert_eq!(a.pool_allow, vec!["sparks=kakapo,cassowary", "gpu=gpu1"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let hold_cli = crate::cli::Cli::try_parse_from([
+            "peerswarm",
+            "resource",
+            "hold",
+            "--locks",
+            "sparks:1",
+            "--prefer",
+            "kakapo,cassowary",
+            "--pool-allow",
+            "sparks=kakapo,cassowary",
+        ])
+        .unwrap();
+        match hold_cli.command {
+            crate::cli::Commands::Resource {
+                cmd: crate::cli::ResourceCmd::Hold(a),
+            } => {
+                assert_eq!(a.prefer.as_deref(), Some("kakapo,cassowary"));
+                assert_eq!(a.pool_allow, vec!["sparks=kakapo,cassowary"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pr1b_prefer_ordering_fallback_and_pinned_waiter_precedence() {
+        let (_tmp, ws, mut conn) = setup_ws(ROCE_8SPARK_RELEASE_BUILD_TOML, true);
+        let meta = TicketMeta::default();
+        let dl = Instant::now() + Duration::from_secs(5);
+
+        // 1. Single-host --pool --prefer remains backward compatible and supports CSV order.
+        assert_eq!(
+            pick_from_pool(&ws, &mut conn, "sparks", Some("kakapo"), &[], false).unwrap(),
+            "kakapo"
+        );
+        assert_eq!(
+            pick_from_pool(&ws, &mut conn, "sparks", Some("cassowary,kakapo"), &[], false).unwrap(),
+            "cassowary"
+        );
+        let sib_k = LiveSibling::spawn();
+        let sib1 = LiveSibling::spawn();
+        let sib2 = LiveSibling::spawn();
+        let k_build = acquire_now(&ws, &mut conn, &["kakapo"], false, "grok", "k-build-1");
+        reassign_ticket_to_sibling(&conn, k_build.ticket_seq, &sib_k);
+        // With 1/3 held on kakapo, counted sparks:1 --prefer kakapo,cassowary skips kakapo and picks cassowary.
+        let g1 = acquire_ticket_with_pool_options_deadline(
+            &ws,
+            &mut conn,
+            &lock_vec(&["sparks:1"]),
+            Some("kakapo,cassowary"),
+            &[],
+            false,
+            false,
+            0,
+            dl,
+            None,
+            false,
+            10,
+            "grok",
+            "pref-1",
+            &meta,
+            false,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(g1.pool_grants["sparks"], vec!["cassowary"]);
+        assert_eq!(g1.slots["cassowary"], vec![0, 1, 2]);
+        assert_eq!(g1.slots["cassowary-gpu"], vec![0]);
+        reassign_ticket_to_sibling(&conn, g1.ticket_seq, &sib1);
+
+        // 2. Release k_build so kakapo is free again, then hold cassowary: next --prefer kakapo,cassowary picks kakapo.
+        manual_release(&mut conn, k_build.ticket_seq, true).unwrap();
+        let g2 = acquire_ticket_with_pool_options_deadline(
+            &ws,
+            &mut conn,
+            &lock_vec(&["sparks:1"]),
+            Some("kakapo,cassowary"),
+            &[],
+            false,
+            false,
+            0,
+            dl,
+            None,
+            false,
+            10,
+            "grok",
+            "pref-2",
+            &meta,
+            false,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(g2.pool_grants["sparks"], vec!["kakapo"]);
+        assert_eq!(g2.slots["kakapo"], vec![0, 1, 2]);
+        assert_eq!(g2.slots["kakapo-gpu"], vec![0]);
+        reassign_ticket_to_sibling(&conn, g2.ticket_seq, &sib2);
+
+        // 3. When both preferred hosts are busy, falls back to default pool order (moa).
+        let g3 = acquire_ticket_with_pool_options_deadline(
+            &ws,
+            &mut conn,
+            &lock_vec(&["sparks:1"]),
+            Some("kakapo,cassowary"),
+            &[],
+            false,
+            false,
+            0,
+            dl,
+            None,
+            false,
+            10,
+            "grok",
+            "pref-3",
+            &meta,
+            false,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(g3.pool_grants["sparks"], vec!["moa"]);
+        manual_release(&mut conn, g1.ticket_seq, true).unwrap();
+        manual_release(&mut conn, g2.ticket_seq, true).unwrap();
+        manual_release(&mut conn, g3.ticket_seq, true).unwrap();
+
+        // 4. Older pinned-waiter anti-collision beats pref_rank (`is_pinned_by_older` stays first).
+        let now = 1_800_000_000.0;
+        let held = vec![make_pool_ticket(1, &["gpu0"], "held", 1, 1, None, None, None, None)];
+        let mut allocs = HashMap::new();
+        insert_alloc(&mut allocs, 1, "gpu0", vec![0]);
+        let older_pin = make_pool_ticket(
+            2,
+            &["gpu0", "kakapo"],
+            "queued",
+            2,
+            2,
+            None,
+            None,
+            None,
+            None,
+        );
+        let (chosen, _, _) = evaluate_grant_eligibility_core(
+            &ws,
+            3,
+            &lock_vec(&["sparks:1"]),
+            false,
+            false,
+            None,
+            false,
+            10,
+            false,
+            &HashSet::new(),
+            &held,
+            &[older_pin],
+            &allocs,
+            &BTreeMap::new(),
+            &HashMap::new(),
+            &lock_vec(&["kakapo", "cassowary"]),
+            &BTreeMap::new(),
+            now,
+            true,
+        )
+        .expect("sparks:1 should grant cassowary without colliding with older pin on kakapo");
+        assert!(chosen.contains_key("cassowary"), "got: {chosen:?}");
+        assert!(!chosen.contains_key("kakapo"), "older pin must beat pref_rank: {chosen:?}");
+
+        // 5. Exact-size older --pool-allow sparks=kakapo (blocked on gpu0):
+        //    - younger sparks:1 --prefer kakapo avoids kakapo and takes moa;
+        //    - younger concrete 1/3 kakapo build slot is blocked (dual-use seed exception honors allowlist),
+        //      while cassowary 1/3 build slot grants freely.
+        let mut exact_allow = BTreeMap::new();
+        exact_allow.insert("sparks".to_string(), lock_vec(&["kakapo"]));
+        let mut older_allow = make_pool_ticket(
+            4,
+            &["gpu0", "sparks:1"],
+            "queued",
+            4,
+            4,
+            None,
+            None,
+            None,
+            None,
+        );
+        older_allow.pool_allow = exact_allow;
+        let (chosen_y, _, _) = evaluate_grant_eligibility_core(
+            &ws,
+            5,
+            &lock_vec(&["sparks:1"]),
+            false,
+            false,
+            None,
+            false,
+            10,
+            false,
+            &HashSet::new(),
+            &held,
+            &[older_allow.clone()],
+            &allocs,
+            &BTreeMap::new(),
+            &HashMap::new(),
+            &lock_vec(&["kakapo"]),
+            &BTreeMap::new(),
+            now,
+            true,
+        )
+        .expect("younger sparks:1 --prefer kakapo should avoid older exact allowlist and take moa");
+        assert!(chosen_y.contains_key("moa"), "got: {chosen_y:?}");
+        assert!(!chosen_y.contains_key("kakapo"), "got: {chosen_y:?}");
+
+        let kakapo_seed = evaluate_grant_eligibility_core(
+            &ws,
+            6,
+            &lock_vec(&["kakapo"]),
+            false,
+            false,
+            None,
+            false,
+            10,
+            false,
+            &HashSet::new(),
+            &held,
+            &[older_allow.clone()],
+            &allocs,
+            &BTreeMap::new(),
+            &HashMap::new(),
+            &[],
+            &BTreeMap::new(),
+            now,
+            true,
+        );
+        assert!(
+            kakapo_seed.is_none(),
+            "1/3 kakapo build slot must not starve older sparks:1 --pool-allow sparks=kakapo"
+        );
+        let cassowary_seed = evaluate_grant_eligibility_core(
+            &ws,
+            7,
+            &lock_vec(&["cassowary"]),
+            false,
+            false,
+            None,
+            false,
+            10,
+            false,
+            &HashSet::new(),
+            &held,
+            &[older_allow],
+            &allocs,
+            &BTreeMap::new(),
+            &HashMap::new(),
+            &[],
+            &BTreeMap::new(),
+            now,
+            true,
+        );
+        assert!(
+            cassowary_seed.is_some(),
+            "1/3 cassowary build slot must remain unaffected by older sparks:1 --pool-allow sparks=kakapo"
+        );
+    }
+
+    #[test]
+    fn pr1b_pool_allow_filtering_persistence_across_reopen_and_corrupt_fail_closed() {
+        let (tmp, ws, mut conn) = setup_ws(ROCE_8SPARK_RELEASE_BUILD_TOML, true);
+        let meta = TicketMeta::default();
+        let dl = Instant::now() + Duration::from_secs(5);
+        let (my_pid, my_ticks) = current_pid_and_ticks();
+
+        // Hold both allowed members (kakapo, cassowary) as sibling processes while moa..ostrich are completely free.
+        let sib_k = LiveSibling::spawn();
+        let sib_c = LiveSibling::spawn();
+        let h_k = acquire_now(&ws, &mut conn, &["kakapo"], true, "grok", "hold-kakapo");
+        reassign_ticket_to_sibling(&conn, h_k.ticket_seq, &sib_k);
+        let h_c = acquire_now(&ws, &mut conn, &["cassowary"], true, "grok", "hold-cassowary");
+        reassign_ticket_to_sibling(&conn, h_c.ticket_seq, &sib_c);
+
+        // Enqueue a single-shot request restricted to sparks=kakapo,cassowary with --prefer cassowary,kakapo:
+        // must time out (exit 75) rather than spilling onto free moa..ostrich.
+        let timed_out = acquire_ticket_with_pool_options_deadline(
+            &ws,
+            &mut conn,
+            &lock_vec(&["sparks:1"]),
+            Some("cassowary,kakapo"),
+            &lock_vec(&["sparks=kakapo,cassowary"]),
+            false,
+            false,
+            0,
+            dl,
+            None,
+            false,
+            10,
+            "grok",
+            "allow-no-spill",
+            &meta,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(timed_out.err(), Some(EXIT_WAIT_TIMEOUT));
+
+        // Insert a queued ticket with persisted pool_prefer_json and pool_allow_json directly
+        // to simulate a queued waiter surviving a DB close/reopen cycle.
+        let allow_json = r#"{"sparks":["kakapo","cassowary"]}"#;
+        let prefer_json = r#"["cassowary","kakapo"]"#;
+        conn.execute(
+            "INSERT INTO resource_tickets (
+                resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+                owner, command, stop_grace_secs, created_at, no_backfill,
+                pool_prefer_json, pool_allow_json
+            ) VALUES ('[\"sparks:1\"]', 0, 0, 'queued', ?1, ?2, 'grok', 'persisted-allow', 10, '2027-01-01T00:00:00Z', 0, ?3, ?4)",
+            params![my_pid, my_ticks, prefer_json, allow_json],
+        )
+        .unwrap();
+        let q_seq = conn.last_insert_rowid();
+
+        // Drain check: when both allowed members are drained, resource_status reports INFEASIBLE
+        // AND surfaces pool_prefer / pool_allow on QueueSummary.
+        drain_resource(&ws, &mut conn, "kakapo", "maint", "grok").unwrap();
+        drain_resource(&ws, &mut conn, "cassowary", "maint", "grok").unwrap();
+        let status = resource_status(&ws, &mut conn).unwrap();
+        let sparks_status = status.pools.iter().find(|p| p.name == "sparks").unwrap();
+        let q_sum = sparks_status.queued.iter().find(|q| q.seq == q_seq).unwrap();
+        assert_eq!(q_sum.pool_prefer, vec!["cassowary", "kakapo"]);
+        assert_eq!(q_sum.pool_allow["sparks"], vec!["kakapo", "cassowary"]);
+        assert!(
+            q_sum
+                .infeasible_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("allowed [kakapo,cassowary]")),
+            "expected allowlist infeasible reason, got: {:?}",
+            q_sum.infeasible_reason
+        );
+        undrain_resource(&ws, &mut conn, "kakapo", "grok").unwrap();
+        undrain_resource(&ws, &mut conn, "cassowary", "grok").unwrap();
+
+        // Close and reopen DB; verify persisted columns drive eligibility re-evaluation with zero in-memory opts.
+        drop(conn);
+        let ws_reopened = Workspace::load_from_root(tmp.path().join("repo")).unwrap();
+        let mut conn_reopened = open_workspace_db(&ws_reopened).unwrap();
+        let active = load_active_tickets(&conn_reopened).unwrap();
+        let loaded_q = active.iter().find(|t| t.seq == q_seq).unwrap();
+        assert_eq!(loaded_q.pool_prefer, vec!["cassowary", "kakapo"]);
+        assert_eq!(loaded_q.pool_allow["sparks"], vec!["kakapo", "cassowary"]);
+
+        // Tick 1: both allowed hosts held, moa..ostrich free -> still None.
+        let (grant_tick1, _) = try_grant_ticket_with_opts(
+            &ws_reopened,
+            &mut conn_reopened,
+            q_seq,
+            &lock_vec(&["sparks:1"]),
+            &[],
+            false,
+            false,
+            None,
+            false,
+            10,
+            false,
+            &HashSet::new(),
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
+        assert!(
+            grant_tick1.is_none(),
+            "persisted pool_allow must block spilling onto free moa..ostrich"
+        );
+
+        // Release cassowary (kakapo still held), reopen again, Tick 2 grants cassowary.
+        manual_release(&mut conn_reopened, h_c.ticket_seq, true).unwrap();
+        drop(conn_reopened);
+        let mut conn_reopened2 = open_workspace_db(&ws_reopened).unwrap();
+        let (grant_tick2, _) = try_grant_ticket_with_opts(
+            &ws_reopened,
+            &mut conn_reopened2,
+            q_seq,
+            &lock_vec(&["sparks:1"]),
+            &[],
+            false,
+            false,
+            None,
+            false,
+            10,
+            false,
+            &HashSet::new(),
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
+        let g = grant_tick2.expect("persisted pool_allow ticket must grant once cassowary frees");
+        assert_eq!(g.pool_grants["sparks"], vec!["cassowary"]);
+        assert_eq!(g.slots["cassowary"], vec![0, 1, 2]);
+        assert_eq!(g.slots["cassowary-gpu"], vec![0]);
+
+        manual_release(&mut conn_reopened2, h_k.ticket_seq, true).unwrap();
+        manual_release(&mut conn_reopened2, q_seq, true).unwrap();
+
+        // Corrupt pool_allow_json must fail closed on load rather than silently widening the allowlist.
+        conn_reopened2
+            .execute(
+                "INSERT INTO resource_tickets (
+                    resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+                    owner, command, stop_grace_secs, created_at, no_backfill, pool_allow_json
+                ) VALUES ('[\"sparks:1\"]', 0, 0, 'queued', ?1, ?2, 'grok', 'corrupt-allow', 10, '2027-01-01T00:00:00Z', 0, '{bad-json')",
+                params![my_pid, my_ticks],
+            )
+            .unwrap();
+        assert!(
+            load_active_tickets(&conn_reopened2).is_err(),
+            "corrupt pool_allow_json must fail closed"
+        );
+    }
+
+    #[test]
+    fn pr1b_pool_allow_nested_inheritance_and_revalidation() {
+        let (_tmp, ws, mut conn) = setup_ws(ROCE_8SPARK_RELEASE_BUILD_TOML, true);
+        let meta = TicketMeta::default();
+        let dl = Instant::now() + Duration::from_secs(5);
+        let (my_pid, my_ticks) = current_pid_and_ticks();
+
+        // Acquire outer canonical lease with --pool-allow sparks=kakapo,cassowary and --prefer kakapo.
+        let outer = acquire_ticket_with_pool_options_deadline(
+            &ws,
+            &mut conn,
+            &lock_vec(&["release-build", "export-mem", "build", "sparks:1"]),
+            Some("kakapo"),
+            &lock_vec(&["sparks=kakapo,cassowary"]),
+            false,
+            false,
+            0,
+            dl,
+            None,
+            false,
+            10,
+            "grok",
+            "outer-allow",
+            &meta,
+            false,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(outer.pool_grants["sparks"], vec!["kakapo"]);
+
+        // Inner request whose allowlist INCLUDES kakapo passes nested inheritance.
+        let inner_ok = acquire_ticket_with_pool_options_deadline(
+            &ws,
+            &mut conn,
+            &lock_vec(&["release-build", "export-mem", "build", "sparks:1"]),
+            None,
+            &lock_vec(&["sparks=kakapo,moa"]),
+            false,
+            false,
+            0,
+            dl,
+            None,
+            false,
+            10,
+            "grok",
+            "inner-ok",
+            &meta,
+            false,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(inner_ok.pool_grants["sparks"], vec!["kakapo"]);
+        manual_release(&mut conn, inner_ok.ticket_seq, true).unwrap();
+
+        // Inner request whose allowlist EXCLUDES kakapo is refused with EXIT_NESTED_REFUSED (77).
+        let inner_bad = acquire_ticket_with_pool_options_deadline(
+            &ws,
+            &mut conn,
+            &lock_vec(&["release-build", "export-mem", "build", "sparks:1"]),
+            None,
+            &lock_vec(&["sparks=cassowary,moa"]),
+            false,
+            false,
+            0,
+            dl,
+            None,
+            false,
+            10,
+            "grok",
+            "inner-bad",
+            &meta,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(inner_bad.err(), Some(EXIT_NESTED_REFUSED));
+
+        // Direct check_nesting_in_tx + revalidate_nested_backing_in_tx verification.
+        let parsed = ws
+            .parse_resource_request(&lock_vec(&["release-build", "export-mem", "build", "sparks:1"]))
+            .unwrap();
+        let mut bad_allow = BTreeMap::new();
+        bad_allow.insert("sparks".to_string(), lock_vec(&["cassowary"]));
+        let mut good_allow = BTreeMap::new();
+        good_allow.insert("sparks".to_string(), lock_vec(&["kakapo", "cassowary"]));
+        {
+            let tx = conn.transaction().unwrap();
+            assert!(matches!(
+                check_nesting_in_tx(&ws, &tx, &parsed, false, &good_allow).unwrap(),
+                NestCheck::Enclosed { .. }
+            ));
+            assert!(matches!(
+                check_nesting_in_tx(&ws, &tx, &parsed, false, &bad_allow).unwrap(),
+                NestCheck::Refused(_)
+            ));
+            let inherited = lock_vec(&["build", "export-mem", "kakapo", "kakapo-gpu", "release-build"]);
+            assert!(matches!(
+                revalidate_nested_backing_in_tx(
+                    &ws,
+                    &tx,
+                    outer.ticket_seq,
+                    &parsed.canonical_tokens,
+                    false,
+                    &inherited,
+                    &good_allow,
+                )
+                .unwrap(),
+                NestedBackingStatus::Ready(_)
+            ));
+            assert!(matches!(
+                revalidate_nested_backing_in_tx(
+                    &ws,
+                    &tx,
+                    outer.ticket_seq,
+                    &parsed.canonical_tokens,
+                    false,
+                    &inherited,
+                    &bad_allow,
+                )
+                .unwrap(),
+                NestedBackingStatus::Invalid(_)
+            ));
+            tx.rollback().unwrap();
+        }
+        manual_release(&mut conn, outer.ticket_seq, true).unwrap();
+
+        // Outer ticket whose own pool_allow disagrees with its granted member fails closed on nested requests.
+        insert_held_ticket(
+            &conn,
+            900,
+            my_pid,
+            my_ticks,
+            &["sparks:1"],
+            Some(&["kakapo", "kakapo-gpu"]),
+            false,
+            &[("kakapo", &[0, 1, 2]), ("kakapo-gpu", &[0])],
+        );
+        conn.execute(
+            "UPDATE resource_tickets SET pool_allow_json = '{\"sparks\":[\"cassowary\"]}' WHERE seq = 900",
+            [],
+        )
+        .unwrap();
+        let parsed_sparks1 = ws.parse_resource_request(&lock_vec(&["sparks:1"])).unwrap();
+        let parsed_kakapo = ws.parse_resource_request(&lock_vec(&["kakapo"])).unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            assert!(matches!(
+                check_nesting_in_tx(&ws, &tx, &parsed_sparks1, false, &BTreeMap::new()).unwrap(),
+                NestCheck::Refused(_)
+            ));
+            assert!(matches!(
+                check_nesting_in_tx(&ws, &tx, &parsed_kakapo, false, &BTreeMap::new()).unwrap(),
+                NestCheck::Refused(_)
+            ));
+            let inherited = lock_vec(&["kakapo", "kakapo-gpu"]);
+            assert!(matches!(
+                revalidate_nested_backing_in_tx(
+                    &ws,
+                    &tx,
+                    900,
+                    &parsed_sparks1.canonical_tokens,
+                    false,
+                    &inherited,
+                    &BTreeMap::new(),
+                )
+                .unwrap(),
+                NestedBackingStatus::Invalid(_)
+            ));
+            tx.rollback().unwrap();
+        }
+        manual_release(&mut conn, 900, true).unwrap();
     }
 }
