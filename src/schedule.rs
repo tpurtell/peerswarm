@@ -6167,21 +6167,62 @@ fn maybe_dispatch_wip_hygiene_poke_at(
     }
 }
 
+const UNSUPPORTED_STALLED_NOTICE_SUBJECT_PREFIX: &str =
+    "Owned stalled work outside supported tiers:";
+const UNSUPPORTED_STALLED_NOTICE_COOLDOWN_MINS: i64 = 24 * 60;
+
 fn unsupported_stalled_notice_key(peer_id: &str) -> String {
     format!("schedule.unsupported_stalled_notice_at.{peer_id}")
+}
+
+fn unsupported_stalled_notice_ids_key(peer_id: &str) -> String {
+    format!("schedule.unsupported_stalled_notice_ids.{peer_id}")
+}
+
+fn unsupported_stalled_item_set_key(ids: &[i64]) -> String {
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn has_unread_unsupported_stalled_notice_for_peer(conn: &Connection, peer_id: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM messages
+         WHERE to_peer = ?1
+           AND acked_at IS NULL
+           AND read_at IS NULL
+           AND kind = 'alert'
+           AND subject LIKE ?2",
+        params![
+            peer_id,
+            format!("{UNSUPPORTED_STALLED_NOTICE_SUBJECT_PREFIX}%")
+        ],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+        > 0
 }
 
 /// Tell a tier-restricted owner about stalled `in_progress` items outside
 /// `effective_supported_tiers()`. Owner visibility on a poke covers the case
 /// where the peer is selected; this notice covers the case where they are not
 /// surplus (0 claimable matching-tier items) so owned work is not lost.
+///
+/// Re-notify immediately when the stalled item-id set changes. The same set
+/// waits 24 hours, and an unread notice of this kind already in the peer inbox
+/// suppresses another send. Mail errors are logged and ignored so pacing
+/// evaluation can continue; cooldown metadata is recorded only after a
+/// successful send.
 fn maybe_notify_restricted_peer_owned_unsupported_stalled(
     ws: &Workspace,
     conn: &Connection,
     plan: &SchedulingPokePlan,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    const COOLDOWN_MINS: i64 = 60;
     let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let master = ws.config.project.master.as_str();
     for p in &plan.peers {
@@ -6207,21 +6248,31 @@ fn maybe_notify_restricted_peer_owned_unsupported_stalled(
         if owned.is_empty() {
             continue;
         }
-        if has_unread_scheduling_poke_for_peer(conn, &p.peer_id) {
+        if has_unread_scheduling_poke_for_peer(conn, &p.peer_id)
+            || has_unread_unsupported_stalled_notice_for_peer(conn, &p.peer_id)
+        {
             continue;
         }
+        let mut item_ids: Vec<i64> = owned.iter().map(|s| s.id).collect();
+        item_ids.sort_unstable();
+        let set_key = unsupported_stalled_item_set_key(&item_ids);
+        let ids_key = unsupported_stalled_notice_ids_key(&p.peer_id);
+        let last_set = get_meta(conn, &ids_key);
+        let set_changed = last_set.as_deref() != Some(set_key.as_str());
         let key = unsupported_stalled_notice_key(&p.peer_id);
-        if let Some(last) = get_meta(conn, &key)
-            .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
-            .map(|dt| dt.with_timezone(&Utc))
-        {
-            if (now - last).num_minutes() < COOLDOWN_MINS {
-                continue;
+        if !set_changed {
+            if let Some(last) = get_meta(conn, &key)
+                .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+                .map(|dt| dt.with_timezone(&Utc))
+            {
+                if (now - last).num_minutes() < UNSUPPORTED_STALLED_NOTICE_COOLDOWN_MINS {
+                    continue;
+                }
             }
         }
         let ids: Vec<String> = owned.iter().map(|s| format!("#{}", s.id)).collect();
         let subject = format!(
-            "Owned stalled work outside supported tiers: {}",
+            "{UNSUPPORTED_STALLED_NOTICE_SUBJECT_PREFIX} {}",
             ids.join(", ")
         );
         let body = format!(
@@ -6230,7 +6281,7 @@ fn maybe_notify_restricted_peer_owned_unsupported_stalled(
             cfg.effective_supported_tiers().join(", "),
             ids.join(", ")
         );
-        let _ = mail::send_mail(
+        match mail::send_mail(
             ws,
             conn,
             SendMailInput {
@@ -6246,8 +6297,23 @@ fn maybe_notify_restricted_peer_owned_unsupported_stalled(
                 artifact_path: None,
                 allow_nudge: true,
             },
-        )?;
-        set_meta(conn, &key, &now_s)?;
+        ) {
+            Ok(_) => {
+                set_meta(conn, &key, &now_s)?;
+                set_meta(conn, &ids_key, &set_key)?;
+            }
+            Err(err) => {
+                append_swarm_log(
+                    ws,
+                    "WARN",
+                    "pacing-poke",
+                    &format!(
+                        "unsupported-tier stalled-item notice to '{}' failed: {err}",
+                        p.peer_id
+                    ),
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -11186,6 +11252,225 @@ fast = "grok-4.7 (xhigh)"
             hint.stalled.iter().all(|s| s.id != 51),
             "soft hint must hide claude's unsupported-tier stalled item: {:?}",
             hint.stalled
+        );
+    }
+
+    fn grok_unsupported_stalled_notice_count(conn: &Connection) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM messages
+             WHERE to_peer = 'grok' AND subject LIKE 'Owned stalled work outside supported tiers:%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn ack_grok_unsupported_stalled_notices(conn: &Connection, at: DateTime<Utc>) {
+        let at_s = at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute(
+            "UPDATE messages SET read_at = ?1, acked_at = ?1
+             WHERE to_peer = 'grok' AND subject LIKE 'Owned stalled work outside supported tiers:%'",
+            params![at_s],
+        )
+        .unwrap();
+    }
+
+    fn seed_grok_owned_stalled_standard_item(
+        conn: &Connection,
+        id: i64,
+        title: &str,
+        stalled_s: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (?1, ?2, 'task', 'in_progress', 'p1', 'standard', 'grok', '', ?3, ?3)",
+            params![id, title, stalled_s],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_unsupported_stalled_notice_same_set_skips_hourly_repeat() {
+        let (_dir, ws, conn) = fast_only_tier_workspace("unsupported-stalled-same-set");
+        let t0 = DateTime::parse_from_rfc3339("2026-12-22T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        seed_fast_only_peers(&conn, t0, 95.0, 4.0);
+        let stalled_s = (t0 - chrono::Duration::minutes(20))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        seed_grok_owned_stalled_standard_item(
+            &conn,
+            50,
+            "Grok owned stalled standard lane",
+            &stalled_s,
+        );
+
+        assert!(evaluate_pacing_poke_at(&ws, &conn, t0).unwrap().is_none());
+        assert_eq!(
+            grok_unsupported_stalled_notice_count(&conn),
+            1,
+            "first evaluation must notify the restricted owner"
+        );
+        assert_eq!(
+            get_meta(&conn, &unsupported_stalled_notice_ids_key("grok")).as_deref(),
+            Some("50")
+        );
+
+        // Unread notice of the same kind must suppress a repeat even after the old 60-minute window.
+        seed_fast_only_peers(&conn, t0, 95.0, 4.0);
+        assert!(
+            evaluate_pacing_poke_at(&ws, &conn, t0 + chrono::Duration::minutes(60))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            grok_unsupported_stalled_notice_count(&conn),
+            1,
+            "unread unsupported-tier stalled notice must not be stacked"
+        );
+
+        ack_grok_unsupported_stalled_notices(&conn, t0 + chrono::Duration::minutes(60));
+        seed_fast_only_peers(&conn, t0, 95.0, 4.0);
+        assert!(
+            evaluate_pacing_poke_at(&ws, &conn, t0 + chrono::Duration::minutes(61))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            grok_unsupported_stalled_notice_count(&conn),
+            1,
+            "same stalled item set must not re-notify after 60 minutes"
+        );
+
+        seed_fast_only_peers(&conn, t0, 95.0, 4.0);
+        assert!(
+            evaluate_pacing_poke_at(&ws, &conn, t0 + chrono::Duration::hours(24))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            grok_unsupported_stalled_notice_count(&conn),
+            2,
+            "same stalled item set may re-notify after the 24-hour cooldown"
+        );
+    }
+
+    #[test]
+    fn test_unsupported_stalled_notice_changed_set_sends_again() {
+        let (_dir, ws, conn) = fast_only_tier_workspace("unsupported-stalled-changed-set");
+        let t0 = DateTime::parse_from_rfc3339("2026-12-22T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        seed_fast_only_peers(&conn, t0, 95.0, 4.0);
+        let stalled_s = (t0 - chrono::Duration::minutes(20))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        seed_grok_owned_stalled_standard_item(
+            &conn,
+            50,
+            "Grok owned stalled standard lane",
+            &stalled_s,
+        );
+
+        assert!(evaluate_pacing_poke_at(&ws, &conn, t0).unwrap().is_none());
+        assert_eq!(grok_unsupported_stalled_notice_count(&conn), 1);
+        ack_grok_unsupported_stalled_notices(&conn, t0);
+        seed_fast_only_peers(&conn, t0, 95.0, 4.0);
+
+        seed_grok_owned_stalled_standard_item(
+            &conn,
+            53,
+            "Second grok owned stalled standard lane",
+            &stalled_s,
+        );
+        assert!(
+            evaluate_pacing_poke_at(&ws, &conn, t0 + chrono::Duration::minutes(5))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            grok_unsupported_stalled_notice_count(&conn),
+            2,
+            "a changed stalled item set must re-notify immediately"
+        );
+        let latest: String = conn
+            .query_row(
+                "SELECT body FROM messages
+                 WHERE to_peer = 'grok' AND subject LIKE 'Owned stalled work outside supported tiers:%'
+                 ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            latest.contains("#50") && latest.contains("#53"),
+            "changed-set notice must name the new stalled item set:\n{latest}"
+        );
+        assert_eq!(
+            get_meta(&conn, &unsupported_stalled_notice_ids_key("grok")).as_deref(),
+            Some("50,53")
+        );
+    }
+
+    #[test]
+    fn test_unsupported_stalled_notice_mail_failure_does_not_abort_pacing() {
+        let (_dir, ws, conn) = fast_only_tier_workspace("unsupported-stalled-mail-fail");
+        let t0 = DateTime::parse_from_rfc3339("2026-12-22T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        seed_fast_only_peers(&conn, t0, 95.0, 4.0);
+        let stalled_s = (t0 - chrono::Duration::minutes(20))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        seed_grok_owned_stalled_standard_item(
+            &conn,
+            50,
+            "Grok owned stalled standard lane",
+            &stalled_s,
+        );
+        conn.execute_batch(
+            "CREATE TRIGGER fail_unsupported_stalled_notice
+             BEFORE INSERT ON messages
+             WHEN NEW.subject LIKE 'Owned stalled work outside supported tiers:%'
+             BEGIN
+               SELECT RAISE(ABORT, 'forced unsupported stalled notice send failure');
+             END;",
+        )
+        .unwrap();
+
+        let failed = evaluate_pacing_poke_at(&ws, &conn, t0);
+        assert!(
+            failed.is_ok(),
+            "send_mail failure on the unsupported-tier notice must not abort pacing evaluation: {failed:?}"
+        );
+        assert_eq!(
+            grok_unsupported_stalled_notice_count(&conn),
+            0,
+            "forced send failure must not persist a notice"
+        );
+        assert!(
+            get_meta(&conn, &unsupported_stalled_notice_key("grok")).is_none(),
+            "failed send must not record the notice cooldown timestamp"
+        );
+        assert!(
+            get_meta(&conn, &unsupported_stalled_notice_ids_key("grok")).is_none(),
+            "failed send must not record the notified item set"
+        );
+
+        conn.execute_batch("DROP TRIGGER fail_unsupported_stalled_notice;")
+            .unwrap();
+        seed_fast_only_peers(&conn, t0, 95.0, 4.0);
+        assert!(
+            evaluate_pacing_poke_at(&ws, &conn, t0 + chrono::Duration::minutes(1))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            grok_unsupported_stalled_notice_count(&conn),
+            1,
+            "later evaluation must retry the notice after a transient send failure"
+        );
+        assert_eq!(
+            get_meta(&conn, &unsupported_stalled_notice_ids_key("grok")).as_deref(),
+            Some("50")
         );
     }
 
