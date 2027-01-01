@@ -10123,11 +10123,11 @@ esac"#,
             "Probe D: 5h 1/3 kakapo must not jump ahead of W(B)=1h"
         );
         // Younger 1/3 kakapo with 30m max_run fits inside W(B)=1h (and W(A)=10h) -> backfills!
-        // Both #3 (a_d) and #4 (b_d) jointly contend on kakapo under bipartite matching
-        // (cap1_plus_touched=7 matches 2 vs cap1_avail=6 matches 1), so contending_older[0] is #3.
+        // Unrestricted #3 (a_d) fits inside the 6 dedicated cap=1 Sparks per the per-waiter rule,
+        // so only allowlisted #4 (b_d) contends on kakapo -> contending_older[0] is #4.
         let bf_d = eval(5, &["kakapo"], Some(1800), &held_d, &qs_d, &al_d, &[], &none, now)
             .expect("Probe D: 30m 1/3 kakapo must backfill before W(B)=1h");
-        assert_eq!(bf_d.1, Some(3));
+        assert_eq!(bf_d.1, Some(4));
         // When kakapo frees at 1h, B grants immediately.
         let mut al_d_1h = al_d.clone();
         al_d_1h.remove(&2);
@@ -10311,6 +10311,394 @@ esac"#,
         assert!(
             eval(4, &["cassowary"], None, &held_pu, &o_pu, &al_pu, &[], &none, now).is_none(),
             "younger 1/3 cassowary must not keep partly-used cassowary busy behind waiting sparks:7"
+        );
+    }
+
+    #[test]
+    fn test_review_6203_fixes() {
+        const PRESSURE_TOML: &str = r#"
+[project]
+name = "rv6203"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[resources]
+order = ["gpu0", "gpu1", "ostrich", "dodo", "emu", "kiwi", "rhea", "moa", "kakapo", "cassowary", "kakapo-gpu", "cassowary-gpu", "maxq-build", "build", "export-mem"]
+compat_env_prefix = "CUTEAFD_HW"
+
+[resources.definitions]
+gpu0 = { capacity = 1, device_id = "0", fail_closed_teardown = true }
+gpu1 = { capacity = 1, device_id = "1", fail_closed_teardown = true }
+ostrich = { capacity = 1, ssh_host = "ostrich", fail_closed_teardown = true }
+dodo = { capacity = 1, ssh_host = "dodo", fail_closed_teardown = true }
+emu = { capacity = 1, ssh_host = "emu", fail_closed_teardown = true }
+kiwi = { capacity = 1, ssh_host = "kiwi", fail_closed_teardown = true }
+rhea = { capacity = 1, ssh_host = "rhea", fail_closed_teardown = true }
+moa = { capacity = 1, ssh_host = "moa", fail_closed_teardown = true }
+kakapo = { capacity = 3, ssh_host = "kakapo" }
+cassowary = { capacity = 3, ssh_host = "cassowary" }
+kakapo-gpu = { capacity = 1, ssh_host = "kakapo", fail_closed_teardown = true }
+cassowary-gpu = { capacity = 1, ssh_host = "cassowary", fail_closed_teardown = true }
+maxq-build = { capacity = 2, ssh_host = "maxq", pressure_check = true }
+build = { capacity = 5 }
+export-mem = { capacity = 1 }
+
+[resources.pools.gpu]
+allocatable = true
+members = ["gpu0", "gpu1"]
+export_env = "PEERSWARM_GPU_DEVICES"
+export_locks_env = "PEERSWARM_GPU_LOCKS"
+
+[resources.pools.sparks]
+allocatable = true
+members = ["moa", "rhea", "kiwi", "emu", "dodo", "ostrich", "kakapo", "cassowary"]
+export_env = "PEERSWARM_SPARK_HOSTS"
+exclusive_members = true
+member_companions = { kakapo = ["kakapo-gpu"], cassowary = ["cassowary-gpu"] }
+legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
+"#;
+        let (_tmp, ws, mut conn) = setup_ws(PRESSURE_TOML, true);
+        let now = 1_800_000_000.0;
+        let h = 3600.0;
+        let iso = |t: f64| {
+            chrono::DateTime::<chrono::Utc>::from_timestamp(t as i64, 0)
+                .unwrap()
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        };
+        let q = |s: i64, r: &[&str], mr: Option<i64>| {
+            let mut t = make_pool_ticket(s, r, "queued", s, s, mr, None, None, None);
+            t.stop_grace_secs = 10;
+            t.created_at = iso(now - 60.0);
+            t
+        };
+        let held_t = |s: i64, r: &[&str], rel: Option<f64>| {
+            let mut t = make_pool_ticket(s, r, "held", s, s, rel.map(|x| x as i64), rel.map(|x| now + x), None, None);
+            t.stop_grace_secs = 10;
+            t
+        };
+        let with_allow = |mut t: ResourceTicket, pool: &str, ms: &[&str]| {
+            t.pool_allow.insert(pool.to_string(), lock_vec(ms));
+            t
+        };
+        let eval = |t: &ResourceTicket,
+                    held: &[ResourceTicket],
+                    queued: &[ResourceTicket],
+                    allocs: &HashMap<i64, HashMap<String, Vec<i64>>>| {
+            evaluate_grant_eligibility_core(
+                &ws,
+                t.seq,
+                &t.resources,
+                t.exclusive,
+                t.is_gate,
+                t.max_run_secs.map(|x| x as u64),
+                t.no_backfill,
+                t.stop_grace_secs as u64,
+                false,
+                &HashSet::new(),
+                held,
+                queued,
+                allocs,
+                &BTreeMap::new(),
+                &HashMap::new(),
+                &t.pool_prefer,
+                &t.pool_allow,
+                now,
+                true,
+            )
+            .map(|(c, b, _)| (c.into_keys().collect::<Vec<_>>(), b))
+        };
+
+        // 1a. Blocker repro 1 (card): older #10 gpu:1,sparks:7 + older #11 gpu0,export-mem must
+        // block younger #12 gpu0 --max-run 32400 (which would delay #10 from 15 min to ~9 h).
+        let mut al1 = HashMap::new();
+        insert_alloc(&mut al1, 1, "gpu1", vec![0]);
+        insert_alloc(&mut al1, 2, "export-mem", vec![0]);
+        insert_alloc(&mut al1, 3, "moa", vec![0]);
+        insert_alloc(&mut al1, 3, "rhea", vec![0]);
+        let held1 = vec![
+            held_t(1, &["gpu1"], Some(20.0 * h)),
+            held_t(2, &["export-mem"], Some(10.0 * h)),
+            held_t(3, &["moa", "rhea"], Some(900.0)),
+        ];
+        let o1 = q(10, &["gpu:1", "sparks:7"], Some(3600));
+        let o2 = q(11, &["gpu0", "export-mem"], None);
+        let k_long = q(12, &["gpu0"], Some(32400));
+        let k_short = q(12, &["gpu0"], Some(600));
+        let q_long = vec![o1.clone(), o2.clone(), k_long.clone()];
+        let q_short = vec![o1.clone(), o2.clone(), k_short.clone()];
+        assert!(
+            eval(&k_long, &held1, &q_long, &al1).is_none(),
+            "blocker repro 1: gpu0 --max-run 32400 must be refused behind gpu:1,sparks:7 + gpu0,export-mem"
+        );
+        assert!(
+            eval(&k_short, &held1, &q_short, &al1).is_some(),
+            "blocker repro 1: gpu0 --max-run 600 fits before 15-min #10 deadline"
+        );
+        let w1 = compute_blocking_deadlines_core(
+            &ws,
+            &held1,
+            &q_long,
+            &al1,
+            &BTreeMap::new(),
+            &HashMap::new(),
+            99,
+            now,
+        );
+        // #10 starts at now + 900.0 with finish capped at 900.0 + LOOKAHEAD_SECS (1800.0) = 2700.0;
+        // #12 waits for #10 to finish (not 0.0, because touched soft-pin gpu0 stays in avail_before).
+        assert_eq!(w1[&12], Some(now + 2700.0));
+        // Direct check of pool_surplus_ok_at_time when touched_t intersects a soft-pin member.
+        let elig_gpu = vec!["gpu0".to_string(), "gpu1".to_string()];
+        let o1_pins = BTreeSet::new();
+        let o2_pins = BTreeSet::from(["gpu0".to_string()]);
+        let touched_gpu0 = BTreeSet::from(["gpu0".to_string()]);
+        let a1 = (&o1, o1_pins, 1usize, now + 900.0, false);
+        let a2 = (&o2, o2_pins, 0usize, now + 10.0 * h, true);
+        assert!(
+            !pool_surplus_ok_at_time(
+                &elig_gpu,
+                &["gpu0"],
+                &[&a1, &a2],
+                "gpu",
+                0,
+                &BTreeSet::new(),
+                &touched_gpu0,
+                None,
+                false,
+            ),
+            "pool_surplus_ok_at_time must count touched soft-pin member gpu0 in avail_before"
+        );
+
+        // 1b. Blocker repro 2 (seed, no limit) + partly-used seed variant.
+        let mut al2 = HashMap::new();
+        insert_alloc(&mut al2, 1, "export-mem", vec![0]);
+        insert_alloc(&mut al2, 2, "moa", vec![0]);
+        let held2 = vec![
+            held_t(1, &["export-mem"], Some(1800.0)),
+            held_t(2, &["moa"], Some(h)),
+        ];
+        let s1 = q(10, &["sparks:8"], Some(600));
+        let s2 = q(11, &["cassowary", "export-mem"], Some(600));
+        let sk = q(12, &["cassowary"], None);
+        let qs2 = vec![s1.clone(), s2.clone(), sk.clone()];
+        assert!(
+            eval(&sk, &held2, &qs2, &al2).is_none(),
+            "blocker repro 2: unbounded cassowary must be refused behind sparks:8 + cassowary,export-mem"
+        );
+        let mut al2_pu = al2.clone();
+        insert_alloc(&mut al2_pu, 3, "cassowary", vec![0]);
+        let mut held2_pu = held2.clone();
+        held2_pu.push(held_t(3, &["cassowary"], None));
+        assert!(
+            eval(&sk, &held2_pu, &qs2, &al2_pu).is_none(),
+            "blocker repro 2 (partly used): unbounded 1/3 cassowary must also be refused"
+        );
+
+        // 2. Important repro: unrestricted older pool waiters use the per-waiter dual-use seed
+        // exemption (never summed together); allowlisted waiters remain checked jointly.
+        for (a, b) in [("sparks:4", "sparks:4"), ("sparks:4", "sparks:2"), ("sparks:6", "sparks:1")] {
+            let mut al3 = HashMap::new();
+            insert_alloc(&mut al3, 1, "gpu0", vec![0]);
+            insert_alloc(&mut al3, 1, "gpu1", vec![0]);
+            let held3 = vec![held_t(1, &["gpu0", "gpu1"], None)];
+            let base = vec![q(10, &["gpu:1", a], None), q(11, &["gpu:1", b], None)];
+            for kr in [&["kakapo"][..], &["kakapo", "kakapo-gpu"], &["build", "cassowary"]] {
+                for mr in [None, Some(600)] {
+                    let mut qs3 = base.clone();
+                    let k3 = q(12, kr, mr);
+                    qs3.push(k3.clone());
+                    assert!(
+                        eval(&k3, &held3, &qs3, &al3).is_some(),
+                        "behind gpu:1+{a} and gpu:1+{b}, seed build {kr:?} (max_run={mr:?}) must grant"
+                    );
+                }
+            }
+        }
+        // Mixed unrestricted + allowlisted states.
+        let mut al_mix = HashMap::new();
+        insert_alloc(&mut al_mix, 1, "gpu0", vec![0]);
+        insert_alloc(&mut al_mix, 2, "gpu1", vec![0]);
+        let held_mix = vec![held_t(1, &["gpu0"], None), held_t(2, &["gpu1"], None)];
+        let k_kakapo = q(20, &["kakapo"], None);
+        let k_cassowary = q(20, &["cassowary"], None);
+        let mix_ok = vec![
+            q(10, &["gpu0", "sparks:4"], None),
+            q(11, &["gpu1", "sparks:4"], None),
+            with_allow(q(12, &["gpu0", "sparks:1"], None), "sparks", &["kakapo", "rhea"]),
+            k_kakapo.clone(),
+        ];
+        assert!(
+            eval(&k_kakapo, &held_mix, &mix_ok, &al_mix).is_some(),
+            "two unrestricted sparks:4 + non-blocking allowlisted sparks:1 must not stall kakapo"
+        );
+        let mix_block = vec![
+            q(10, &["gpu0", "sparks:4"], None),
+            with_allow(q(11, &["gpu0", "sparks:1"], None), "sparks", &["kakapo", "rhea"]),
+            with_allow(q(12, &["gpu1", "sparks:1"], None), "sparks", &["rhea"]),
+            k_kakapo.clone(),
+        ];
+        assert!(
+            eval(&k_kakapo, &held_mix, &mix_block, &al_mix).is_none(),
+            "overlapping allowlisted waiters must still reserve kakapo alongside unrestricted sparks:4"
+        );
+        assert!(
+            eval(&k_cassowary, &held_mix, &mix_block, &al_mix).is_some(),
+            "cassowary remains free when overlapping allowlists only compete for {{kakapo,rhea}}"
+        );
+        // Dropped unrestricted waiter pinning rhea must stay visible as a soft pin when an
+        // allowlisted waiter competing for {rhea, kakapo} is kept.
+        let mix_pin = vec![
+            q(10, &["gpu0", "rhea", "sparks:1"], None),
+            with_allow(q(11, &["gpu1", "sparks:1"], None), "sparks", &["rhea", "kakapo"]),
+            k_kakapo.clone(),
+        ];
+        assert!(
+            eval(&k_kakapo, &held_mix, &mix_pin, &al_mix).is_none(),
+            "unrestricted pin on rhea must prevent allowlisted {{rhea,kakapo}} from freeing kakapo"
+        );
+        // Two unrestricted waiters where one pins rhea and the other asks for sparks:6 still match
+        // the per-waiter 050762d rule (5 >= 1 and 6 >= 6).
+        let unres_pin = vec![
+            q(10, &["gpu0", "rhea", "sparks:1"], None),
+            q(11, &["gpu1", "sparks:6"], None),
+            k_kakapo.clone(),
+        ];
+        assert!(
+            eval(&k_kakapo, &held_mix, &unres_pin, &al_mix).is_some(),
+            "unrestricted waiters must match per-waiter 050762d rule without cross-waiter pin removal"
+        );
+        // Deterministic 500-case parity check of active_older_pool_waiters_for with empty allowlists
+        // against the legacy 050762d per-waiter dual-use seed formula.
+        let sparks_pool = ws.allocatable_pool("sparks").unwrap();
+        let elig_all = sparks_pool.members.clone();
+        let touched_kak = BTreeSet::from(["kakapo".to_string()]);
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |k: usize| -> usize {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            ((rng.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) % k as u64) as usize
+        };
+        for _ in 0..500 {
+            let mut older = Vec::new();
+            let nq = 1 + next(5);
+            for idx in 0..nq {
+                let sc = 1 + next(8);
+                let mut toks = vec![format!("sparks:{sc}")];
+                if next(4) == 0 {
+                    toks.push(["moa", "rhea", "kiwi"][next(3)].to_string());
+                }
+                let tr: Vec<&str> = toks.iter().map(String::as_str).collect();
+                older.push(q(10 + idx as i64, &tr, None));
+            }
+            let refs: Vec<&ResourceTicket> = older.iter().collect();
+            let got = active_older_pool_waiters_for(
+                &ws, "sparks", sparks_pool, 0, &touched_kak, &refs, &elig_all,
+            );
+            let cap1_cnt_fn = |pins: &BTreeSet<String>| {
+                elig_all
+                    .iter()
+                    .filter(|m| ws.resource_capacity(m) == 1 && !pins.contains(*m))
+                    .count()
+            };
+            let expected_seqs: Vec<i64> = refs
+                .iter()
+                .filter_map(|o| {
+                    let (oc, op) = ws.parse_ticket_tokens(&o.resources);
+                    let cnt = op.get("sparks").copied().unwrap_or(0);
+                    let pins = ticket_pinned_members_in_pool(&oc, sparks_pool);
+                    (cnt.saturating_sub(cap1_cnt_fn(&pins)) > 0).then_some(o.seq)
+                })
+                .collect();
+            let got_seqs: Vec<i64> = got.contending.iter().map(|(o, _, _)| o.seq).collect();
+            assert_eq!(got_seqs, expected_seqs);
+            assert!(got.soft_pin_waiters.is_empty());
+        }
+
+        // 3. Nit picker repro: older-ticket named host cassowary is excluded from DFS search
+        // when non-named hosts suffice (picks ostrich, matching 050762d).
+        let mut al4 = HashMap::new();
+        for host in ["gpu0", "gpu1", "moa", "rhea", "kiwi", "emu", "dodo"] {
+            insert_alloc(&mut al4, 1, host, vec![0]);
+        }
+        let held4 = vec![held_t(
+            1,
+            &["gpu0", "gpu1", "moa", "rhea", "kiwi", "emu", "dodo"],
+            Some(h),
+        )];
+        let kp = q(12, &["sparks:1"], Some(600));
+        let q4 = vec![
+            q(10, &["gpu:2", "sparks:6"], None),
+            q(11, &["gpu0", "cassowary"], None),
+            kp.clone(),
+        ];
+        let g4 = eval(&kp, &held4, &q4, &al4).expect("sparks:1 --max-run 600 must backfill");
+        assert_eq!(
+            g4.0,
+            vec!["ostrich".to_string()],
+            "picker must avoid older-ticket named host cassowary when unpinned hosts exist"
+        );
+        // Fallback: if non-named hosts are fewer than requested count, named host may still be picked.
+        let mut al4_fb = al4.clone();
+        insert_alloc(&mut al4_fb, 1, "kakapo", vec![0, 1, 2]);
+        insert_alloc(&mut al4_fb, 1, "kakapo-gpu", vec![0]);
+        let held4_fb = vec![held_t(
+            1,
+            &["gpu0", "gpu1", "moa", "rhea", "kiwi", "emu", "dodo", "kakapo", "kakapo-gpu"],
+            Some(h),
+        )];
+        let kp2 = q(12, &["sparks:2"], Some(600));
+        let q4_fb = vec![q(11, &["gpu0", "cassowary"], None), kp2.clone()];
+        let g4_fb = eval(&kp2, &held4_fb, &q4_fb, &al4_fb)
+            .expect("fallback must still allow picking cassowary when unpinned hosts < count");
+        assert!(g4_fb.0.contains(&"ostrich".to_string()));
+        assert!(g4_fb.0.contains(&"cassowary".to_string()));
+
+        // 4. Nit warning dedup: repeated loads of the same corrupt (seq, field, err) warn once.
+        let test_seq = 900_620_301i64;
+        assert!(should_warn_corrupt_ticket_field(test_seq, "pool_allow_json", "bad json"));
+        assert!(!should_warn_corrupt_ticket_field(test_seq, "pool_allow_json", "bad json"));
+        assert!(should_warn_corrupt_ticket_field(test_seq, "pool_prefer_json", "bad json"));
+        assert!(!should_warn_corrupt_ticket_field(test_seq, "pool_prefer_json", "bad json"));
+        assert!(should_warn_corrupt_ticket_field(test_seq, "pool_allow_json", "other err"));
+
+        // 5. Nit corrupt ticket with pressure_check lock fails fast with explicit error instead of
+        // waiting until --wait expires.
+        assert_eq!(
+            ws.config.resources.definitions["maxq-build"].pressure_check,
+            Some(true)
+        );
+        let (pid, ticks) = current_pid_and_ticks();
+        conn.execute(
+            "INSERT INTO resource_tickets (seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, stop_grace_secs, created_at, no_backfill, pool_allow_json)
+             VALUES (50, '[\"maxq-build\",\"sparks:1\"]', 0, 0, 'queued', ?1, ?2, 'grok', 'bad', 10, '2027-01-01T00:00:00Z', 0, '{bad')",
+            params![pid, ticks],
+        )
+        .unwrap();
+        let err = can_ticket_grant_now_with_opts(
+            &ws,
+            &mut conn,
+            50,
+            &lock_vec(&["maxq-build", "sparks:1"]),
+            &[],
+            false,
+            false,
+            None,
+            false,
+            10,
+            false,
+            &HashSet::new(),
+            None,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("corrupt pool_allow_json on ticket #50"),
+            "expected explicit corrupt pool_allow_json error, got: {msg}"
         );
     }
 }

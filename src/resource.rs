@@ -6165,11 +6165,11 @@ fn pool_surplus_ok_at_time(
         let mut avail_after: Vec<&str> = Vec::new();
         for m in elig_names {
             let ms = m.as_str();
-            if p_ahead_all.contains(ms) {
+            let is_touched = touched_t.contains(ms);
+            if p_ahead_all.contains(ms) && !is_touched {
                 continue;
             }
             let is_free = free_set.contains(ms);
-            let is_touched = touched_t.contains(ms);
             if is_free {
                 avail_before.push(ms);
                 if !is_touched {
@@ -6225,11 +6225,11 @@ impl PoolOlderContention<'_> {
         let mut avail_after: Vec<&str> = Vec::new();
         for m in eligible_members {
             let ms = m.as_str();
-            if p_older_all.contains(ms) {
+            let is_touched = touched_members.contains(ms);
+            if p_older_all.contains(ms) && !is_touched {
                 continue;
             }
             let is_free = pool_member_is_completely_free(ws, ms, pool, used_count_by_res);
-            let is_touched = touched_members.contains(ms);
             if is_free {
                 avail_before.push(ms);
                 if !is_touched {
@@ -6290,34 +6290,74 @@ fn active_older_pool_waiters_for<'a>(
             .iter()
             .all(|m| !p_older_from_counted.contains(m));
 
+    let mut dropped_unrestricted_with_pins: Vec<(&'a ResourceTicket, BTreeSet<String>)> =
+        Vec::new();
+    let mut allowlisted_kept = false;
+
     if is_dual_use_seed_only && !counted_waiters.is_empty() {
-        let mut cap1_avail: Vec<&str> = Vec::new();
-        let mut cap1_plus_touched: Vec<&str> = Vec::new();
-        for m in eligible_members {
-            let ms = m.as_str();
-            if p_older_from_counted.contains(ms) {
-                continue;
-            }
-            if ws.resource_capacity(ms) == 1 {
-                cap1_avail.push(ms);
-                cap1_plus_touched.push(ms);
-            } else if touched_members.contains(ms) {
-                cap1_plus_touched.push(ms);
-            }
-        }
-        let demands: Vec<PoolDemand<'_>> = counted_waiters
+        let eligible_cap1: Vec<&str> = eligible_members
             .iter()
-            .map(|(o, o_pins, o_count)| PoolDemand {
-                pins: o_pins,
-                allow: o.pool_allow.get(pool_name).map(Vec::as_slice),
-                count: *o_count,
-            })
+            .filter(|m| ws.resource_capacity(m) == 1)
+            .map(String::as_str)
             .collect();
-        let before = max_older_pool_demand_served(&cap1_plus_touched, &demands);
-        let after = max_older_pool_demand_served(&cap1_avail, &demands);
-        if after >= before {
-            counted_waiters.clear();
+        let (unrestricted, mut allowlisted): (Vec<_>, Vec<_>) = counted_waiters
+            .into_iter()
+            .partition(|(o, _, _)| !o.pool_allow.contains_key(pool_name));
+
+        // Preserve the per-waiter rule for unrestricted older waiters so two ordinary
+        // `gpu:1,sparks:N` waiters (each fitting inside dedicated cap=1 members) never sum
+        // together to stall LAN build seeds.
+        let mut kept_unrestricted = Vec::with_capacity(unrestricted.len());
+        for (o, o_pins, o_count) in unrestricted {
+            let unpinned_cap1 = eligible_cap1
+                .iter()
+                .filter(|m| !o_pins.contains(**m))
+                .count();
+            let seed_need = o_count.saturating_sub(unpinned_cap1);
+            if seed_need > 0 {
+                kept_unrestricted.push((o, o_pins, o_count));
+            } else if !o_pins.is_empty() {
+                dropped_unrestricted_with_pins.push((o, o_pins));
+            }
         }
+
+        // Only evaluate joint bipartite matching across waiters that specify an allowlist on
+        // this pool (so overlapping allowlists like {kakapo,rhea} + {rhea} still reserve kakapo).
+        if !allowlisted.is_empty() {
+            let mut cap1_avail: Vec<&str> = Vec::new();
+            let mut cap1_plus_touched: Vec<&str> = Vec::new();
+            for m in eligible_members {
+                let ms = m.as_str();
+                if p_older_from_counted.contains(ms) {
+                    continue;
+                }
+                if ws.resource_capacity(ms) == 1 {
+                    cap1_avail.push(ms);
+                    cap1_plus_touched.push(ms);
+                } else if touched_members.contains(ms) {
+                    cap1_plus_touched.push(ms);
+                }
+            }
+            let demands: Vec<PoolDemand<'_>> = allowlisted
+                .iter()
+                .map(|(o, o_pins, o_count)| PoolDemand {
+                    pins: o_pins,
+                    allow: o.pool_allow.get(pool_name).map(Vec::as_slice),
+                    count: *o_count,
+                })
+                .collect();
+            let before = max_older_pool_demand_served(&cap1_plus_touched, &demands);
+            let after = max_older_pool_demand_served(&cap1_avail, &demands);
+            if after >= before {
+                allowlisted.clear();
+            } else {
+                allowlisted_kept = true;
+            }
+        }
+
+        counted_waiters = kept_unrestricted;
+        counted_waiters.extend(allowlisted);
+        counted_waiters.sort_by_key(|(o, _, _)| o.seq);
     }
 
     let has_active_counted = !counted_waiters.is_empty();
@@ -6335,6 +6375,12 @@ fn active_older_pool_waiters_for<'a>(
         }
     } else if has_active_counted {
         soft_pin_waiters = concrete_pin_waiters;
+        if allowlisted_kept {
+            // Keep pins from dropped unrestricted counted waiters visible in `p_older_all` so
+            // kept allowlisted waiters cannot treat those pinned cap=1 hosts as free in
+            // `allows_surplus` / `pool_surplus_ok_at_time`.
+            soft_pin_waiters.extend(dropped_unrestricted_with_pins);
+        }
     }
 
     PoolOlderContention {
@@ -6613,8 +6659,25 @@ fn evaluate_grant_eligibility_core(
             .collect();
         let pick_demands = pick_contention.demands();
         let cand_names: Vec<&str> = candidates.iter().map(|&(_, _, _, m)| m).collect();
-        let picked_members =
-            pick_pool_members_preserving_matching(&cand_names, count, &avail_before_pick, &pick_demands);
+        // Exclude hosts named by older tickets (`p_older_pick`) from the DFS search when enough
+        // unpinned candidates exist: those hosts are absent from `avail_before_pick`, so the DFS
+        // would otherwise treat them as zero-cost and pick them ahead of ordinary hosts.
+        let unpinned_cand_names: Vec<&str> = cand_names
+            .iter()
+            .copied()
+            .filter(|m| !p_older_pick.contains(*m))
+            .collect();
+        let search_cands = if unpinned_cand_names.len() >= count {
+            &unpinned_cand_names
+        } else {
+            &cand_names
+        };
+        let picked_members = pick_pool_members_preserving_matching(
+            search_cands,
+            count,
+            &avail_before_pick,
+            &pick_demands,
+        );
         for member in picked_members {
             let cap = ws.resource_capacity(member);
             let used = used_slots_by_res.get(member);
@@ -6974,6 +7037,11 @@ fn can_ticket_grant_now_with_opts(
         require_pool_mode_ready_in_tx(ws, &tx, canonical, legacy_bare_aliases)?;
         let held = load_tickets_by_state_in_tx(&tx, "held")?;
         let queued = load_tickets_by_state_in_tx(&tx, "queued")?;
+        if let Some(self_ticket) = queued.iter().find(|t| t.seq == seq) {
+            if let Some(ref reason) = self_ticket.pool_allow_corrupt_reason {
+                bail!("refusing grant for ticket #{seq}: {reason}");
+            }
+        }
         let allocs = load_allocations_in_tx(&tx)?;
         let drains = load_drains_in_tx(&tx)?;
         let pending_drops = load_partial_release_dropping_in_tx(&tx)?;
@@ -7005,8 +7073,8 @@ fn can_ticket_grant_now_with_opts(
             let Some(self_ticket) = queued.iter().find(|t| t.seq == seq) else {
                 return Ok((false, orphaned_fences));
             };
-            if self_ticket.pool_allow_corrupt_reason.is_some() {
-                return Ok((false, orphaned_fences));
+            if let Some(ref reason) = self_ticket.pool_allow_corrupt_reason {
+                bail!("refusing grant for ticket #{seq}: {reason}");
             }
             evaluate_grant_eligibility_with_pending(
                 ws,
@@ -14093,6 +14161,14 @@ fn load_allocations_in_tx(
     Ok(out)
 }
 
+fn should_warn_corrupt_ticket_field(seq: i64, field: &'static str, err: &str) -> bool {
+    static WARNED: std::sync::OnceLock<std::sync::Mutex<HashSet<(i64, &'static str, String)>>> =
+        std::sync::OnceLock::new();
+    let set = WARNED.get_or_init(|| std::sync::Mutex::new(HashSet::new()));
+    let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert((seq, field, err.to_string()))
+}
+
 fn map_ticket(r: &rusqlite::Row<'_>) -> rusqlite::Result<ResourceTicket> {
     let seq: i64 = r.get(0)?;
     let res_json: String = r.get(1)?;
@@ -14107,9 +14183,12 @@ fn map_ticket(r: &rusqlite::Row<'_>) -> rusqlite::Result<ResourceTicket> {
         Some(s) => match serde_json::from_str::<Vec<String>>(s) {
             Ok(v) => v,
             Err(e) => {
-                eprintln!(
-                    "peerswarm resource: warning: ignoring corrupt pool_prefer_json on ticket #{seq} ({e}); falling back to default pool order"
-                );
+                let err_msg = e.to_string();
+                if should_warn_corrupt_ticket_field(seq, "pool_prefer_json", &err_msg) {
+                    eprintln!(
+                        "peerswarm resource: warning: ignoring corrupt pool_prefer_json on ticket #{seq} ({err_msg}); falling back to default pool order"
+                    );
+                }
                 Vec::new()
             }
         },
@@ -14120,8 +14199,11 @@ fn map_ticket(r: &rusqlite::Row<'_>) -> rusqlite::Result<ResourceTicket> {
         Some(s) => match serde_json::from_str::<BTreeMap<String, Vec<String>>>(s) {
             Ok(m) => (m, None),
             Err(e) => {
-                let reason = format!("corrupt pool_allow_json on ticket #{seq}: {e}");
-                eprintln!("peerswarm resource: warning: {reason}; treating ticket as infeasible");
+                let err_msg = e.to_string();
+                let reason = format!("corrupt pool_allow_json on ticket #{seq}: {err_msg}");
+                if should_warn_corrupt_ticket_field(seq, "pool_allow_json", &err_msg) {
+                    eprintln!("peerswarm resource: warning: {reason}; treating ticket as infeasible");
+                }
                 (BTreeMap::new(), Some(reason))
             }
         },
