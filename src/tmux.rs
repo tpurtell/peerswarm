@@ -6946,7 +6946,7 @@ fn classify_screen_inner(cli: &str, raw_screen: &str, detect_limits: bool) -> (&
     let spinner_window_start = prompt_at.map(|p| p.saturating_sub(8)).unwrap_or_else(|| lines.len().saturating_sub(6));
     let has_spinner = lines[spinner_window_start..]
         .iter()
-        .any(|l| spinner_re.is_match(l));
+        .any(|l| !(cli == "grok" && is_grok_bg_subagent_row(l)) && spinner_re.is_match(l));
     let has_agy_bg = cli == "agy"
         && prompt_at
             .map(|p| lines[p + 1..].iter().any(|l| agy_bg_re.is_match(l)))
@@ -6976,7 +6976,7 @@ fn classify_screen_inner(cli: &str, raw_screen: &str, detect_limits: bool) -> (&
     let has_grok_status_busy = cli == "grok"
         && lines[lines.len().saturating_sub(14)..]
             .iter()
-            .any(|l| grok_row_shows_work(l));
+            .any(|l| grok_main_turn_working(l));
 
     if has_spinner || has_agy_bg || has_footer_busy || has_bottom_busy || has_codex_status_busy || has_grok_status_busy {
         return ("busy", None, None);
@@ -7637,14 +7637,37 @@ pub(crate) fn grok_prompt_box_inner(line: &str) -> Option<&str> {
     Some(inner.trim())
 }
 
-fn grok_row_shows_work(line: &str) -> bool {
+/// True when a Grok pane row is a background-subagent list entry (`⋅ Subagent <title> ... 30m02s`
+/// or `⁙ Subagent <title> ... 4s`). When Grok's main coordinator turn has finished (`Worked for ...`,
+/// no `Ctrl+c:cancel`), these rows sit directly above the idle `│ ❯ │` prompt while background
+/// subagents continue running.
+fn is_grok_bg_subagent_row(line: &str) -> bool {
+    let mut parts = line.split_whitespace();
+    let Some(_glyph) = parts.next() else {
+        return false;
+    };
+    parts.next() == Some("Subagent")
+}
+
+/// True ONLY when Grok's main coordinator turn is actively executing (blocks mail nudges).
+fn grok_main_turn_working(line: &str) -> bool {
     let t = line.trim();
     let lower = t.to_ascii_lowercase();
     lower.contains("ctrl+c:cancel")
         || lower.contains("waiting for response")
         || lower.contains("waiting for subagent")
-        || lower.contains("subagent running:")
         || t.ends_with("[stop]")
+}
+
+/// True when Grok has active main-turn work OR visible running background subagents
+/// (used by strict `idle_footer_proven` to refuse account switches / session rotations).
+fn grok_row_shows_work(line: &str) -> bool {
+    if grok_main_turn_working(line) || is_grok_bg_subagent_row(line) {
+        return true;
+    }
+    let t = line.trim();
+    let lower = t.to_ascii_lowercase();
+    lower.contains("subagent running:")
         || (t.contains("Subagents ")
             && t.split("Subagents ")
                 .nth(1)
@@ -11757,6 +11780,32 @@ model = "gemini-4-neon-xhigh"
 ";
         assert_eq!(classify_screen("grok", subagent_busy).0, "busy");
         assert!(!idle_footer_proven("grok", subagent_busy));
+
+        // Main coordinator turn finished (`Worked for 23s`, no `Ctrl+c:cancel`, empty prompt)
+        // while a background subagent keeps running: must classify as `idle` so mail nudges
+        // wake Grok, while `idle_footer_proven` stays false so rotation/switch never kills it.
+        let idle_with_bg_subagent = "\
+     Worked for 23s
+
+   ▾ Subagents 1
+   ⋅ Subagent Fix #6133 addendum BLOCKER 3 + … Gemini Helium Extra High 30m02s
+
+  ╭──────────────────────────────────────────────────────────────────────────╮
+  │ ❯                                                                        │
+  ╰───────────────────────────────── Gemini Helium (xhigh) · always-approve ─╯
+
+  Shift+Tab:mode  │  Ctrl+x:shortcuts                                [unified]
+";
+        assert_eq!(classify_screen("grok", idle_with_bg_subagent).0, "idle");
+        assert!(screen_has_empty_prompt("grok", idle_with_bg_subagent));
+        assert!(!nudge_text_refused("grok", idle_with_bg_subagent));
+        assert!(!idle_footer_proven("grok", idle_with_bg_subagent));
+
+        // Same screen if Grok renders a Braille spinner glyph on the background subagent row:
+        let idle_with_braille_bg_sub = idle_with_bg_subagent.replace("⋅ Subagent", "⠇ Subagent");
+        assert_eq!(classify_screen("grok", &idle_with_braille_bg_sub).0, "idle");
+        assert!(!nudge_text_refused("grok", &idle_with_braille_bg_sub));
+        assert!(!idle_footer_proven("grok", &idle_with_braille_bg_sub));
 
         let draft = idle.replace(
             "│ ❯                                                                        │",

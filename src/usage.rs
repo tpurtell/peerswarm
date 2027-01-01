@@ -7446,7 +7446,12 @@ pub fn sync_grok_pane_subagents(conn: &Connection, peer_id: &str, plain_pane: &s
     let header_re = SUB_HEADER_RE.get_or_init(|| Regex::new(r"[▾▸]\s*Subagents\s+(\d+)\b").unwrap());
     static SUB_ROW_RE: OnceLock<Regex> = OnceLock::new();
     let row_re = SUB_ROW_RE.get_or_init(|| {
-        Regex::new(r"^\s*\S+\s+Subagent\s+(.+?)\s{2,}(.+?)\s+(?:\d+h)?(?:\d+m)?\d+s\s*$").unwrap()
+        Regex::new(r"^\s*\S+\s+Subagent\s+(.+?)\s+(?:\d+h)?(?:\d+m)?\d+s\s*$").unwrap()
+    });
+    static SUB_MODEL_TAIL_RE: OnceLock<Regex> = OnceLock::new();
+    let model_tail_re = SUB_MODEL_TAIL_RE.get_or_init(|| {
+        Regex::new(r"\s+((?:Gemini|Grok|Claude|GPT-[A-Za-z0-9.-]+|Composer|DeepSeek|Kimi|GLM|Muse)\b.*)$")
+            .unwrap()
     });
     static SUB_RUNNING_RE: OnceLock<Regex> = OnceLock::new();
     let running_re = SUB_RUNNING_RE.get_or_init(|| {
@@ -7460,8 +7465,16 @@ pub fn sync_grok_pane_subagents(conn: &Connection, peer_id: &str, plain_pane: &s
             header_count = c[1].parse::<usize>().ok();
         }
         if let Some(c) = row_re.captures(l) {
-            let title = c[1].trim().to_string();
-            let model = c[2].trim().to_string();
+            let body = c[1].trim();
+            let (title, model) = if let Some(mc) = model_tail_re.captures(body) {
+                let m = mc.get(1).unwrap();
+                let t = body[..mc.get(0).unwrap().start()].trim().to_string();
+                (t, m.as_str().trim().to_string())
+            } else if let Some((t, m)) = body.rsplit_once("  ") {
+                (t.trim().to_string(), m.trim().to_string())
+            } else {
+                (body.to_string(), String::new())
+            };
             if !title.is_empty() && !active_rows.iter().any(|(t, _)| t.eq_ignore_ascii_case(&title)) {
                 active_rows.push((title, model));
             }
@@ -18240,6 +18253,26 @@ env = {{ GROK_HOME = "{}" }}
         assert_eq!(name, "Run sleep 5 and reply");
         assert_eq!(model, "Gemini Helium High");
         assert_eq!(status, "running");
+
+        // Also parse 80-col single-space truncated live subagent row (`30m02s` elapsed).
+        let truncated_pane = "\
+   ▾ Subagents 1
+   ⋅ Subagent Fix #6133 addendum BLOCKER 3 + … Gemini Helium Extra High 30m02s
+  ╭──────────────────────────────────────────────────────────────────────────╮
+  │ ❯                                                                        │
+  ╰───────────────────────────────── Gemini Helium (xhigh) · always-approve ─╯
+  Shift+Tab:mode  │  Ctrl+x:shortcuts                                [unified]
+";
+        sync_grok_pane_subagents(&conn, "grok", truncated_pane).unwrap();
+        let (t_name, t_model): (String, String) = conn
+            .query_row(
+                "SELECT name, model FROM subagents WHERE peer_id = 'grok' AND name LIKE 'Fix #6133%'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(t_name, "Fix #6133 addendum BLOCKER 3 + …");
+        assert_eq!(t_model, "Gemini Helium Extra High");
     }
 }
 
