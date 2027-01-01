@@ -1604,7 +1604,9 @@ fn ids_have_one_exact_form_and_a_time_window() {
     assert_eq!(f.days().questions, 3);
     // Only the time and the start of the hash are saved, and nothing is logged.
     let id = new_id();
-    send_at(&f, &f.conn, &f.ws, &press(&id, "Why?"), now_ms());
+    let (result, calls) = send_at(&f, &f.conn, &f.ws, &press(&id, "Why?"), now_ms());
+    result.unwrap();
+    assert_eq!(calls, 1);
     let hash = &auth::sha256_hex(id.as_bytes())[..32];
     assert!(asked(&f.conn).unwrap().iter().any(|(_, saved)| saved == hash));
     let everything: String = f.conn.query_row("SELECT group_concat(key || value) FROM schema_meta", [], |r| r.get(0)).unwrap();

@@ -417,7 +417,7 @@ fn cleaner(ws: &Workspace) -> impl Fn(&str) -> String {
 
 /// Count the question once, then each call, before sending it. If that can't be saved, nothing is sent.
 fn save_before_call(
-    ws: &Workspace,
+    _ws: &Workspace,
     conn: &Connection,
     spent: &mut Spent,
     route: &SummaryRoute<'_>,

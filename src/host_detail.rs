@@ -380,17 +380,6 @@ mod tests {
         conn.last_insert_rowid()
     }
 
-    /// Every configured host free (the in-use source's answer when nothing is leased).
-    fn free(ws: &Workspace) -> impl FnMut(&[i64]) -> Result<host_gc::InUseMap> + '_ {
-        move |_| Ok(host_gc::fleet_hosts(ws).into_iter().map(|h| (h, host_gc::HostUse::default())).collect())
-    }
-    fn used<'a>(ws: &'a Workspace, host: &'a str) -> impl FnMut(&[i64]) -> Result<host_gc::InUseMap> + 'a {
-        move |_| Ok(host_gc::fleet_hosts(ws).into_iter().map(|h| {
-            let u = if h == host { host_gc::HostUse { in_use: true, reason: Some("exclusive_held".into()), holder: Some("codex job #7".into()), group: None } } else { host_gc::HostUse::default() };
-            (h, u)
-        }).collect())
-    }
-
     type Calls = Vec<(String, Vec<String>)>;
     fn recorder(calls: &mut Calls) -> impl FnMut(&str, Vec<String>, u64) -> Result<i64> + '_ {
         |name, cmd, _| {

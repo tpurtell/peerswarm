@@ -1311,7 +1311,7 @@ fn handle_request(
     let mut range_hdr: Option<String> = None;
     let mut if_range_hdr: Option<String> = None;
     let mut hdr = String::new();
-    let mut head_complete = false;
+    let head_complete;
     loop {
         hdr.clear();
         let n = reader.read_line(&mut hdr)?;

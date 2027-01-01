@@ -390,8 +390,9 @@ pub fn encrypt_web_push_payload(
     record.push(0x02);
 
     let cipher = Aes128Gcm::new_from_slice(&cek).context("init AES-128-GCM")?;
+    let nonce = Nonce::from(nonce_bytes);
     let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce_bytes), record.as_ref())
+        .encrypt(&nonce, record.as_ref())
         .map_err(|_| anyhow::anyhow!("AES-128-GCM encryption failed"))?;
 
     // Step 4: RFC 8188 header: salt(16) || rs(4 BE=4096) || idlen(1=65) || as_pub(65) || ciphertext
@@ -654,7 +655,7 @@ struct DeviceThread;
 impl DeviceThread {
     fn reserve() -> Option<Self> {
         DEVICE_THREADS
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < MAX_DEVICE_THREADS).then_some(n + 1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < MAX_DEVICE_THREADS).then_some(n + 1))
             .ok()
             .map(|_| Self)
     }
