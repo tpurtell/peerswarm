@@ -2096,6 +2096,34 @@ fn discover_peer_files(
                 });
             }
         }
+        "grok" => {
+            for (sid, sdir, is_sub) in usage::discover_all_grok_coordinator_sessions(
+                home,
+                ws,
+                peer_id,
+                peer_cfg,
+                session_id.as_deref(),
+            ) {
+                let db_path = sdir.join("session.sqlite");
+                if !db_path.is_file() {
+                    continue;
+                }
+                let agent = if is_sub {
+                    sid.clone()
+                } else {
+                    "main".to_string()
+                };
+                let wal_path = sdir.join("session.sqlite-wal");
+                let mtime_secs = file_mtime_secs(&db_path).max(file_mtime_secs(&wal_path));
+                out.push(DiscoveredSessionFile {
+                    path: db_path,
+                    cli: "grok".into(),
+                    session_id: sid,
+                    agent,
+                    mtime_secs,
+                });
+            }
+        }
         _ => {}
     }
 
@@ -2264,6 +2292,17 @@ pub fn index_session_file_bounded(
     } else {
         lock.lock().unwrap_or_else(|e| e.into_inner())
     };
+
+    if cli == "grok" {
+        return index_grok_sqlite_session(
+            conn,
+            peer_id,
+            session_id,
+            agent,
+            path,
+            secret_literals,
+        );
+    }
 
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
@@ -2523,6 +2562,461 @@ pub fn index_session_file_bounded(
             &started_at,
             &last_model,
             tail_seeded,
+            &mut chunk,
+        )?;
+    }
+
+    Ok(total_inserted)
+}
+
+fn extract_xml_tag_inner<'a>(s: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    let start = s.find(open)? + open.len();
+    let rest = &s[start..];
+    let end = rest.find(close)?;
+    Some(rest[..end].trim())
+}
+
+fn parse_grok_message_json(
+    v: &serde_json::Value,
+    default_ts: &str,
+    default_model: Option<&str>,
+    call_names: &mut HashMap<String, String>,
+) -> Vec<ParsedRawEvent> {
+    let mut out = Vec::new();
+    let role = v.get("role").and_then(|x| x.as_str()).unwrap_or("");
+    let (ts, ts_ms) = parse_ts_ms(None, default_ts);
+    let model = default_model.map(str::to_string);
+
+    match role {
+        "user" => {
+            let text_raw = match v.get("content") {
+                Some(serde_json::Value::String(s)) => s.clone(),
+                Some(serde_json::Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|part| {
+                        if part.get("type").and_then(|t| t.as_str()) == Some("text") {
+                            part.get("text").and_then(|t| t.as_str())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => String::new(),
+            };
+            let trimmed = text_raw.trim();
+            // Skip synthetic environment/workspace preamble blobs
+            if trimmed.is_empty() || trimmed.starts_with("<user_info>") {
+                return out;
+            }
+            let cleaned = extract_xml_tag_inner(trimmed, "<user_query>", "</user_query>")
+                .unwrap_or(trimmed);
+            if !cleaned.is_empty() {
+                out.push(ParsedRawEvent {
+                    ts,
+                    ts_ms,
+                    role: "user".to_string(),
+                    kind: "message".to_string(),
+                    text: cleaned.to_string(),
+                    model: None,
+                    tool: None,
+                });
+            }
+        }
+        "assistant" => {
+            if let Some(s) = v.get("content").and_then(|c| c.as_str()) {
+                let t = s.trim();
+                if !t.is_empty() {
+                    out.push(ParsedRawEvent {
+                        ts,
+                        ts_ms,
+                        role: "assistant".to_string(),
+                        kind: "message".to_string(),
+                        text: t.to_string(),
+                        model,
+                        tool: None,
+                    });
+                }
+                return out;
+            }
+            if let Some(arr) = v.get("content").and_then(|c| c.as_array()) {
+                for part in arr {
+                    let ptype = part.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                    match ptype {
+                        "text" => {
+                            let t = part.get("text").and_then(|x| x.as_str()).unwrap_or("").trim();
+                            if !t.is_empty() {
+                                out.push(ParsedRawEvent {
+                                    ts: ts.clone(),
+                                    ts_ms,
+                                    role: "assistant".to_string(),
+                                    kind: "message".to_string(),
+                                    text: t.to_string(),
+                                    model: model.clone(),
+                                    tool: None,
+                                });
+                            }
+                        }
+                        "reasoning" => {
+                            let t = part.get("text").and_then(|x| x.as_str()).unwrap_or("").trim();
+                            if !t.is_empty() {
+                                out.push(ParsedRawEvent {
+                                    ts: ts.clone(),
+                                    ts_ms,
+                                    role: "assistant".to_string(),
+                                    kind: "thinking".to_string(),
+                                    text: t.to_string(),
+                                    model: model.clone(),
+                                    tool: None,
+                                });
+                            }
+                        }
+                        "tool-call" => {
+                            let name = part
+                                .get("toolName")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("tool")
+                                .to_string();
+                            let call_id = part
+                                .get("toolCallId")
+                                .and_then(|x| x.as_str())
+                                .map(str::to_string);
+                            if let Some(ref cid) = call_id {
+                                call_names.insert(cid.clone(), name.clone());
+                            }
+                            let args_str = part
+                                .get("args")
+                                .or_else(|| part.get("input"))
+                                .map(|a| {
+                                    if let Some(s) = a.as_str() {
+                                        s.to_string()
+                                    } else {
+                                        serde_json::to_string_pretty(a).unwrap_or_default()
+                                    }
+                                })
+                                .unwrap_or_default();
+                            out.push(ParsedRawEvent {
+                                ts: ts.clone(),
+                                ts_ms,
+                                role: "assistant".to_string(),
+                                kind: "tool_call".to_string(),
+                                text: if args_str.is_empty() {
+                                    name.clone()
+                                } else {
+                                    format!("{name}({args_str})")
+                                },
+                                model: model.clone(),
+                                tool: Some(SessionToolMeta {
+                                    name,
+                                    call_id,
+                                    ok: None,
+                                    exit_code: None,
+                                    duration_ms: None,
+                                }),
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        "tool" => {
+            if let Some(arr) = v.get("content").and_then(|c| c.as_array()) {
+                for part in arr {
+                    if part.get("type").and_then(|x| x.as_str()) != Some("tool-result") {
+                        continue;
+                    }
+                    let call_id = part
+                        .get("toolCallId")
+                        .and_then(|x| x.as_str())
+                        .map(str::to_string);
+                    let name = part
+                        .get("toolName")
+                        .and_then(|x| x.as_str())
+                        .map(str::to_string)
+                        .or_else(|| call_id.as_ref().and_then(|cid| call_names.get(cid).cloned()))
+                        .unwrap_or_else(|| "tool".to_string());
+                    let body = part
+                        .get("result")
+                        .or_else(|| part.get("output"))
+                        .map(|r| {
+                            if let Some(s) = r.as_str() {
+                                s.to_string()
+                            } else {
+                                serde_json::to_string(r).unwrap_or_default()
+                            }
+                        })
+                        .unwrap_or_default();
+                    let is_err = part.get("isError").and_then(|x| x.as_bool());
+                    if !body.trim().is_empty() {
+                        out.push(ParsedRawEvent {
+                            ts: ts.clone(),
+                            ts_ms,
+                            role: "tool".to_string(),
+                            kind: "tool_result".to_string(),
+                            text: body,
+                            model: None,
+                            tool: Some(SessionToolMeta {
+                                name,
+                                call_id,
+                                ok: is_err.map(|e| !e),
+                                exit_code: None,
+                                duration_ms: None,
+                            }),
+                        });
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Incrementally index a Grok 2.x `[unified]` `session.sqlite` database into `sessions.db`.
+/// Opens `session.sqlite` read-only with a short busy timeout so it never blocks Grok's writer,
+/// and tracks the highest indexed `cursorDiskKV.rowid` in `session_file_offsets.byte_offset`.
+fn index_grok_sqlite_session(
+    conn: &mut Connection,
+    peer_id: &str,
+    session_id: &str,
+    agent: &str,
+    path: &Path,
+    secret_literals: &[String],
+) -> Result<usize> {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => return Ok(0),
+    };
+    let wal_path = path.with_file_name("session.sqlite-wal");
+    let wal_len = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    let cur_size = meta.len().saturating_add(wal_len);
+    let cur_inode = file_inode(&meta);
+    let file_key = path.display().to_string();
+
+    let existing: Option<(i64, i64, i64, i64, String, String, String)> = conn
+        .query_row(
+            "SELECT inode, file_size, byte_offset, next_seq, started_at, last_model, agent
+             FROM session_file_offsets WHERE file_path = ?1",
+            params![file_key],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let (mut last_rowid, mut next_seq, mut started_at, mut last_model, is_new_file) = match existing
+    {
+        Some((saved_inode, _saved_size, saved_rowid, seq, st, lm, saved_agent)) => {
+            let inode_changed = saved_inode != 0 && cur_inode != 0 && saved_inode != cur_inode;
+            if inode_changed {
+                let tx = conn.transaction()?;
+                tx.execute(
+                    "DELETE FROM session_events WHERE file_path = ?1",
+                    params![file_key],
+                )?;
+                tx.execute(
+                    "DELETE FROM session_file_offsets WHERE file_path = ?1",
+                    params![file_key],
+                )?;
+                tx.commit()?;
+                (0i64, 0i64, String::new(), String::new(), true)
+            } else {
+                if saved_agent != agent {
+                    let tx = conn.transaction()?;
+                    tx.execute(
+                        "UPDATE session_events SET agent = ?1 WHERE file_path = ?2 AND agent != ?1",
+                        params![agent, file_key],
+                    )?;
+                    tx.execute(
+                        "UPDATE session_file_offsets SET agent = ?1 WHERE file_path = ?2",
+                        params![agent, file_key],
+                    )?;
+                    tx.commit()?;
+                }
+                (saved_rowid.max(0), seq.max(0), st, lm, false)
+            }
+        }
+        None => (0i64, 0i64, String::new(), String::new(), true),
+    };
+
+    let sdir = path.parent();
+    let meta_json = sdir
+        .and_then(|d| std::fs::read_to_string(d.join("meta.json")).ok())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    let default_ts = meta_json
+        .as_ref()
+        .and_then(|v| {
+            v.get("updatedAtMs")
+                .or_else(|| v.get("createdAtMs"))
+                .and_then(|x| x.as_i64())
+        })
+        .and_then(DateTime::<Utc>::from_timestamp_millis)
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_else(|| {
+            meta.modified()
+                .ok()
+                .map(|m| {
+                    DateTime::<Utc>::from(m).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                })
+                .unwrap_or_else(now_iso)
+        });
+    if started_at.is_empty() {
+        started_at = meta_json
+            .as_ref()
+            .and_then(|v| v.get("createdAtMs").and_then(|x| x.as_i64()))
+            .and_then(DateTime::<Utc>::from_timestamp_millis)
+            .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            .unwrap_or_else(|| default_ts.clone());
+    }
+    if last_model.is_empty() {
+        if let Some(m) = sdir
+            .and_then(|d| std::fs::read_to_string(d.join("grok-session-model")).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            last_model = m;
+        }
+    }
+
+    let Ok(src) = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return Ok(0);
+    };
+    let _ = src.busy_timeout(Duration::from_millis(150));
+
+    let Ok(mut stmt) = src.prepare(
+        "SELECT rowid, value FROM cursorDiskKV WHERE rowid > ?1 ORDER BY rowid ASC LIMIT 200",
+    ) else {
+        return Ok(0);
+    };
+    let rows: Vec<(i64, Vec<u8>)> = stmt
+        .query_map(params![last_rowid], |r| {
+            let rid: i64 = r.get(0)?;
+            let val_ref = r.get_ref(1)?;
+            let bytes = match val_ref {
+                rusqlite::types::ValueRef::Blob(b) => b.to_vec(),
+                rusqlite::types::ValueRef::Text(t) => t.to_vec(),
+                _ => Vec::new(),
+            };
+            Ok((rid, bytes))
+        })
+        .ok()
+        .map(|it| it.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default();
+
+    if rows.is_empty() && !is_new_file {
+        return Ok(0);
+    }
+
+    let sid_tag = short_session_tag(session_id);
+    let mut call_names: HashMap<String, String> = HashMap::new();
+    let mut chunk: Vec<PendingEventTuple> = Vec::with_capacity(CHUNK_MAX_EVENTS);
+    let mut chunk_bytes = 0usize;
+    let mut total_inserted = 0usize;
+    let model_opt = (!last_model.is_empty()).then_some(last_model.as_str());
+
+    for (rid, bytes) in rows {
+        last_rowid = rid;
+        if !bytes.starts_with(b"{") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        let parsed = parse_grok_message_json(&v, &default_ts, model_opt, &mut call_names);
+        for raw_ev in parsed {
+            next_seq += 1;
+            let event_id = format!("{peer_id}:{sid_tag}:{next_seq}");
+            let (kind, role, tool_meta, raw_body) = if is_binary_or_base64_payload(&raw_ev.text) {
+                (
+                    "notice".to_string(),
+                    raw_ev.role.clone(),
+                    None,
+                    "[binary/base64 payload omitted]".to_string(),
+                )
+            } else {
+                (
+                    raw_ev.kind.clone(),
+                    raw_ev.role.clone(),
+                    raw_ev.tool.clone(),
+                    raw_ev.text,
+                )
+            };
+            let redacted = redact_secrets_with_literals(&raw_body, secret_literals);
+            let full_bytes = redacted.len() as i64;
+            let (full_text, _full_cut) = truncate_bytes(&redacted, MAX_FULL_EVENT_BYTES);
+            let display_cap = match kind.as_str() {
+                "tool_result" => MAX_TOOL_RESULT_CHARS,
+                "tool_call" => MAX_TOOL_CALL_CHARS,
+                _ => MAX_TEXT_CHARS,
+            };
+            let (display_text, truncated) = truncate_chars(&redacted, display_cap);
+            let tool_json = tool_meta
+                .as_ref()
+                .and_then(|t| serde_json::to_string(t).ok());
+            chunk_bytes += display_text.len() + full_text.len() + 128;
+            chunk.push((
+                event_id,
+                next_seq,
+                raw_ev.ts,
+                raw_ev.ts_ms,
+                role,
+                kind,
+                display_text,
+                full_text,
+                raw_ev.model,
+                tool_json,
+                truncated,
+                full_bytes,
+            ));
+            if chunk.len() >= CHUNK_MAX_EVENTS || chunk_bytes >= CHUNK_MAX_BYTES {
+                total_inserted += flush_session_chunk(
+                    conn,
+                    peer_id,
+                    "grok",
+                    session_id,
+                    agent,
+                    &file_key,
+                    cur_inode,
+                    cur_size as i64,
+                    last_rowid.max(0) as u64,
+                    next_seq,
+                    &started_at,
+                    &last_model,
+                    false,
+                    &mut chunk,
+                )?;
+                chunk_bytes = 0;
+            }
+        }
+    }
+
+    if !chunk.is_empty() || last_rowid > 0 || is_new_file {
+        total_inserted += flush_session_chunk(
+            conn,
+            peer_id,
+            "grok",
+            session_id,
+            agent,
+            &file_key,
+            cur_inode,
+            cur_size as i64,
+            last_rowid.max(0) as u64,
+            next_seq,
+            &started_at,
+            &last_model,
+            false,
             &mut chunk,
         )?;
     }
@@ -3634,5 +4128,56 @@ mod tests {
             .unwrap();
         assert_eq!(main_after, n1 as i64);
         assert_eq!(old_after, 0);
+    }
+
+    #[test]
+    fn test_index_grok_sqlite_session_incremental() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions_db = tmp.path().join("sessions.db");
+        let mut conn = open_sessions_db_at(&sessions_db).unwrap();
+
+        let sdir = tmp.path().join("grok-session");
+        std::fs::create_dir_all(&sdir).unwrap();
+        std::fs::write(
+            sdir.join("meta.json"),
+            r#"{"schemaVersion":1,"sessionId":"abc-123","createdAtMs":1798772658582,"updatedAtMs":1798772664029}"#,
+        )
+        .unwrap();
+        std::fs::write(sdir.join("grok-session-model"), "gemini-helium\n").unwrap();
+
+        let src_path = sdir.join("session.sqlite");
+        let src = Connection::open(&src_path).unwrap();
+        src.execute_batch(
+            "CREATE TABLE cursorDiskKV (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);",
+        )
+        .unwrap();
+        // System prompt, <user_info> boilerplate, protobuf blob, real user query, assistant reply + tool call, tool result
+        let blobs: Vec<(&str, Vec<u8>)> = vec![
+            ("agentKv:blob:1", br#"{"role":"system","content":"You are an AI"}"#.to_vec()),
+            ("agentKv:blob:2", br#"{"role":"user","content":"<user_info>\nOS: linux\n</user_info>"}"#.to_vec()),
+            ("agentKv:blob:3", vec![0x0a, 0x20, 0xde, 0xad, 0xbe, 0xef]),
+            ("agentKv:blob:4", br#"{"role":"user","content":[{"type":"text","text":"<timestamp>Fri Jan 1</timestamp>\n<user_query>\nCheck build status\n</user_query>"}]}"#.to_vec()),
+            ("agentKv:blob:5", br#"{"role":"assistant","content":[{"type":"reasoning","text":"Checking status"},{"type":"text","text":"Running cargo check."},{"type":"tool-call","toolCallId":"c1","toolName":"Shell","args":{"command":"cargo check"}}]}"#.to_vec()),
+            ("agentKv:blob:6", br#"{"role":"tool","content":[{"type":"tool-result","toolCallId":"c1","toolName":"Shell","result":"Finished ok"}]}"#.to_vec()),
+        ];
+        for (k, v) in blobs {
+            src.execute("INSERT INTO cursorDiskKV (key, value) VALUES (?1, ?2)", params![k, v])
+                .unwrap();
+        }
+
+        let n1 = index_session_file(&mut conn, "grok", "grok", "abc-123", "main", &src_path, None).unwrap();
+        assert_eq!(n1, 5, "expected user + thinking + assistant + tool_call + tool_result");
+        // Re-indexing without new rows inserts 0
+        let n2 = index_session_file(&mut conn, "grok", "grok", "abc-123", "main", &src_path, None).unwrap();
+        assert_eq!(n2, 0);
+
+        // Append one more assistant reply row -> indexes only the 1 new event
+        src.execute(
+            "INSERT INTO cursorDiskKV (key, value) VALUES (?1, ?2)",
+            params!["agentKv:blob:7", br#"{"role":"assistant","content":[{"type":"text","text":"All green!"}]}"#.as_slice()],
+        )
+        .unwrap();
+        let n3 = index_session_file(&mut conn, "grok", "grok", "abc-123", "main", &src_path, None).unwrap();
+        assert_eq!(n3, 1);
     }
 }

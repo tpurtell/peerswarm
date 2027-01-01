@@ -579,6 +579,9 @@ fn collect_pass(
                     let _ = usage::sync_agy_footer_credits(ws, conn, peer_id, &plain, captured_at);
                     let _ = usage::sync_agy_pane_subagents(conn, peer_id, &plain);
                 }
+                if peer_cfg.cli == "grok" {
+                    let _ = usage::sync_grok_pane_subagents(conn, peer_id, &plain);
+                }
                 if peer_cfg.cli == "claude" {
                     let _ = usage::sync_claude_cached_usage(ws, conn, peer_id);
                 }
@@ -810,10 +813,10 @@ fn collector_loop(
                         continue;
                     }
 
-                    // For `agy`, ALWAYS try non-interactive `<exe> usage --json` first (idle OR busy):
-                    // zero keystrokes, zero `Escape`, zero risk of interrupting work, and unaffected
-                    // by any 24h tmux-interruption lock.
-                    if ws.config.peers.get(peer_id).is_some_and(|p| p.cli == "agy") {
+                    // For `agy` and `grok`, ALWAYS try non-interactive `<exe> usage --json` first
+                    // (idle OR busy): zero keystrokes, zero `Escape`, zero risk of interrupting work.
+                    let cli_kind = ws.config.peers.get(peer_id).map(|p| p.cli.as_str());
+                    if matches!(cli_kind, Some("agy" | "grok")) {
                         let epoch = usage::begin_usage_probe(
                             &ws,
                             peer_id,
@@ -821,7 +824,11 @@ fn collector_loop(
                             Some("Refreshing usage via CLI…"),
                         );
                         version.fetch_add(1, Ordering::Relaxed);
-                        let agy_cli_res = usage::probe_agy_active_cli_usage(&ws, &conn, peer_id);
+                        let cli_res = if cli_kind == Some("grok") {
+                            usage::probe_grok_active_cli_usage(&ws, &conn, peer_id)
+                        } else {
+                            usage::probe_agy_active_cli_usage(&ws, &conn, peer_id)
+                        };
                         if usage::is_usage_probe_cancelled(&ws, peer_id, epoch) {
                             usage::clear_usage_probe_status(&ws, peer_id);
                             usage_waiting_idle.remove(peer_id);
@@ -829,7 +836,7 @@ fn collector_loop(
                             version.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
-                        match agy_cli_res {
+                        match cli_res {
                             Ok(Some(snap)) => {
                                 usage::clear_usage_probe_status(&ws, peer_id);
                                 usage_waiting_idle.remove(peer_id);
@@ -850,6 +857,14 @@ fn collector_loop(
                             }
                             Ok(None) => {
                                 usage::clear_usage_probe_status(&ws, peer_id);
+                                if cli_kind == Some("grok") {
+                                    // Grok has no interactive `/usage` slash command; retry later.
+                                    usage_retry_after.insert(
+                                        peer_id.to_string(),
+                                        now_inst + Duration::from_secs(120),
+                                    );
+                                    continue;
+                                }
                             }
                             Err(err) => {
                                 usage::clear_usage_probe_status(&ws, peer_id);
@@ -859,6 +874,13 @@ fn collector_loop(
                                     "usage-probe",
                                     &format!("CLI usage probe failed for {peer_id}: {err}"),
                                 );
+                                if cli_kind == Some("grok") {
+                                    usage_retry_after.insert(
+                                        peer_id.to_string(),
+                                        now_inst + Duration::from_secs(120),
+                                    );
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -4651,7 +4673,11 @@ fn handle_operator_post(
             let mut manual_epoch = usage::usage_probe_cancel_epoch(ws, peer_id);
             let refresh_res = match account_id_opt {
                 Some(acc_id) => usage::refresh_standby_account_budget(ws, &conn, peer_id, acc_id),
-                None => match usage::try_refresh_agy_cli_budget(ws, &conn, peer_id) {
+                None => match usage::try_refresh_agy_cli_budget(ws, &conn, peer_id)
+                    .and_then(|opt| match opt {
+                        Some(res) => Ok(Some(res)),
+                        None => usage::try_refresh_grok_cli_budget(ws, &conn, peer_id),
+                    }) {
                     Ok(Some(res)) => Ok(res),
                     Ok(None) => {
                         let already_probing = usage::current_usage_probe_status(ws, &conn, peer_id)

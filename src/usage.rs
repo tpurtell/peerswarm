@@ -219,6 +219,7 @@ pub fn pricing_for_model(
         || raw.eq_ignore_ascii_case("codex")
         || raw.eq_ignore_ascii_case("agy")
         || raw.eq_ignore_ascii_case("claude")
+        || raw.eq_ignore_ascii_case("grok")
     {
         peer_default_model.unwrap_or(raw)
     } else {
@@ -243,9 +244,9 @@ pub fn pricing_for_model(
         ModelPricing { input_per_mtok: 1.0, cache_read_per_mtok: 0.05, cache_write_per_mtok: 1.25, output_per_mtok: 5.0 }
     } else if m.contains("sol") {
         ModelPricing { input_per_mtok: 2.0, cache_read_per_mtok: 0.10, cache_write_per_mtok: 2.0, output_per_mtok: 10.0 }
-    } else if m.contains("hydrogen") {
+    } else if m.contains("hydrogen") || m.contains("helium") {
         ModelPricing { input_per_mtok: 1.5, cache_read_per_mtok: 0.075, cache_write_per_mtok: 1.5, output_per_mtok: 7.5 }
-    } else if m.contains("neon") {
+    } else if m.contains("neon") || m.contains("carbon") || m.contains("grok-5") || m.contains("grok-4") {
         ModelPricing { input_per_mtok: 3.0, cache_read_per_mtok: 0.15, cache_write_per_mtok: 3.0, output_per_mtok: 15.0 }
     } else if m.contains("inkling-2-mini") {
         ModelPricing { input_per_mtok: 0.06, cache_read_per_mtok: 0.012, cache_write_per_mtok: 0.0, output_per_mtok: 0.24 }
@@ -260,6 +261,7 @@ pub fn pricing_for_model(
             "claude" => ModelPricing { input_per_mtok: 4.0, cache_read_per_mtok: 0.20, cache_write_per_mtok: 5.0, output_per_mtok: 20.0 },
             "agy" => ModelPricing { input_per_mtok: 3.0, cache_read_per_mtok: 0.15, cache_write_per_mtok: 3.0, output_per_mtok: 15.0 },
             "codex" => ModelPricing { input_per_mtok: 2.0, cache_read_per_mtok: 0.10, cache_write_per_mtok: 2.0, output_per_mtok: 10.0 },
+            "grok" => ModelPricing { input_per_mtok: 3.0, cache_read_per_mtok: 0.15, cache_write_per_mtok: 3.0, output_per_mtok: 15.0 },
             _ => ModelPricing { input_per_mtok: 2.0, cache_read_per_mtok: 0.10, cache_write_per_mtok: 2.5, output_per_mtok: 10.0 },
         }
     }
@@ -600,6 +602,16 @@ fn probe_agy_cli_usage_json(
     for k in &acc.unset_env {
         cmd.env_remove(k);
     }
+    if peer_cfg.cli == "grok"
+        && !peer_cfg.env.contains_key("GROK_HOME")
+        && !acc.env.contains_key("GROK_HOME")
+    {
+        if let Some(ref pdir) = acc.profile_dir {
+            if !pdir.trim().is_empty() {
+                cmd.env("GROK_HOME", expand_standby_env_value(pdir, &home));
+            }
+        }
+    }
     for (k, v) in &acc.env {
         cmd.env(k, expand_standby_env_value(v, &home));
     }
@@ -788,6 +800,307 @@ pub fn try_refresh_agy_cli_budget(
     );
     let _ = set_meta(conn, &agy_check_key(peer_id), &now_iso());
     let _ = delete_meta(conn, &agy_sign_key(peer_id));
+    let _ = clear_pending_usage_refresh(conn, peer_id);
+    clear_usage_probe_status(ws, peer_id);
+    Ok(Some(Refreshed {
+        account_id,
+        observed_at,
+        reading,
+        exhausted,
+    }))
+}
+
+fn grok_check_key(peer_id: &str) -> String {
+    format!("usage.grok_check_at.{peer_id}")
+}
+
+/// Resolve the `GROK_HOME` directory for a configured `grok` peer/account (`GROK_HOME` env ->
+/// `account.profile_dir` -> `~/.grok`).
+pub(crate) fn grok_profile_dir_for_account(
+    home: &Path,
+    peer_cfg: &crate::config::PeerConfig,
+    acc: Option<&crate::config::AccountConfig>,
+) -> PathBuf {
+    if let Some(a) = acc {
+        if let Some(v) = a.env.get("GROK_HOME").filter(|s| !s.trim().is_empty()) {
+            return expand_tilde_path(&expand_standby_env_value(v, home), home);
+        }
+        if let Some(ref p) = a.profile_dir {
+            if !p.trim().is_empty() {
+                return expand_tilde_path(&expand_standby_env_value(p, home), home);
+            }
+        }
+    }
+    if let Some(v) = peer_cfg.env.get("GROK_HOME").filter(|s| !s.trim().is_empty()) {
+        return expand_tilde_path(&expand_standby_env_value(v, home), home);
+    }
+    home.join(".grok")
+}
+
+/// Parse `grok usage --json` output into a `ParsedUsage` reading.
+/// Format (`grok 2.0.31 [unified]`):
+/// `{"status":"ok","plan":"Ultra","period":"weekly","usedPercent":0.009,"resetsAt":"2027-01-07T22:54:42Z",...}`
+pub fn parse_grok_usage_json(raw: &str, now: DateTime<Utc>) -> Option<ParsedUsage> {
+    let cleaned = tmux::strip_ansi(raw);
+    let start = cleaned.find('{')?;
+    let end = cleaned.rfind('}')?;
+    if end < start {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(&cleaned[start..=end]).ok()?;
+    if let Some(status) = v.get("status").and_then(|s| s.as_str()) {
+        if !status.eq_ignore_ascii_case("ok") {
+            return None;
+        }
+    }
+    let used_pct = v.get("usedPercent").and_then(|x| x.as_f64())?;
+    if !used_pct.is_finite() || used_pct < 0.0 {
+        return None;
+    }
+    let remaining_pct = (((100.0 - used_pct) * 100.0).round() / 100.0).clamp(0.0, 100.0);
+    let resets_at = v
+        .get("resetsAt")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+        .filter(|dt| dt.year() > 1971)
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+
+    let out = ParsedUsage {
+        source: "grok_usage_json".to_string(),
+        observed_at: Some(now),
+        weekly_remaining_pct: Some(remaining_pct),
+        weekly_resets_at: resets_at,
+        exhausted: remaining_pct <= 0.5,
+        ..Default::default()
+    };
+    Some(out)
+}
+
+/// Run `<exe> usage --json` non-interactively with bounded timeout for a `grok` account.
+fn probe_grok_cli_usage_json(
+    peer_cfg: &crate::config::PeerConfig,
+    acc: &crate::config::AccountConfig,
+    timeout: Duration,
+) -> Option<ParsedUsage> {
+    if peer_cfg.cli != "grok" {
+        return None;
+    }
+    if crate::tmux::is_test_tmux_isolation_active()
+        && acc.executable.is_none()
+        && peer_cfg.executable.is_none()
+    {
+        return None;
+    }
+    let home = std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/root"));
+    let exe = acc
+        .executable
+        .as_deref()
+        .or(peer_cfg.executable.as_deref())
+        .unwrap_or("grok");
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["usage", "--json"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .env_remove("TMUX")
+        .env_remove("TMUX_TMPDIR")
+        .env_remove("PEERSWARM_TMUX_SOCKET");
+    for (k, v) in &peer_cfg.env {
+        cmd.env(k, expand_standby_env_value(v, &home));
+    }
+    for k in &acc.unset_env {
+        cmd.env_remove(k);
+    }
+    if !peer_cfg.env.contains_key("GROK_HOME") && !acc.env.contains_key("GROK_HOME") {
+        if let Some(ref pdir) = acc.profile_dir {
+            if !pdir.trim().is_empty() {
+                cmd.env("GROK_HOME", expand_standby_env_value(pdir, &home));
+            }
+        }
+    }
+    for (k, v) in &acc.env {
+        cmd.env(k, expand_standby_env_value(v, &home));
+    }
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = String::new();
+        let mut r = stdout.take(256 * 1024);
+        let _ = r.read_to_string(&mut buf);
+        buf
+    });
+
+    let started = std::time::Instant::now();
+    let mut succeeded = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                succeeded = status.success();
+                break;
+            }
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    let raw = reader.join().ok()?;
+    if !succeeded {
+        return None;
+    }
+    parse_grok_usage_json(&raw, Utc::now())
+}
+
+/// Non-interactive CLI quota refresh (`grok usage --json`) for an active `grok` account.
+pub(crate) fn probe_grok_cli_usage_for_account(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+) -> Result<Option<ParsedUsage>> {
+    let Some(peer_cfg) = ws.config.peers.get(peer_id) else {
+        return Ok(None);
+    };
+    if peer_cfg.cli != "grok" {
+        return Ok(None);
+    }
+    let Some(acc) = peer_cfg.find_account(account_id) else {
+        return Ok(None);
+    };
+    let Some(parsed) = probe_grok_cli_usage_json(peer_cfg, &acc, Duration::from_secs(15)) else {
+        return Ok(None);
+    };
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if crate::accounts::active_account_id(&tx, peer_id)? != account_id {
+        return Ok(None);
+    }
+    record_usage_snapshot_at(&tx, peer_id, account_id, &parsed, now_iso())?;
+    let _ = log_event(
+        &tx,
+        "usage.probe",
+        peer_id,
+        &format!(
+            "Usage CLI probe {}[{}]: weekly={}",
+            peer_id,
+            account_id,
+            fmt_opt_pct(parsed.weekly_remaining_pct),
+        ),
+        Some(&serde_json::json!({
+            "peer_id": peer_id,
+            "account_id": account_id,
+            "weekly_remaining_pct": parsed.weekly_remaining_pct,
+            "weekly_resets_at": parsed.weekly_resets_at,
+            "source": "grok_usage_json",
+        })),
+    );
+    tx.commit()?;
+    let _ = set_meta(conn, &grok_check_key(peer_id), &now_iso());
+    let _ = clear_pending_usage_refresh(conn, peer_id);
+    Ok(Some(parsed))
+}
+
+/// Out-of-band CLI quota refresh for an active `grok` peer (zero keystrokes, works idle or busy).
+pub fn probe_grok_active_cli_usage(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+) -> Result<Option<ParsedUsage>> {
+    let Some(peer_cfg) = ws.config.peers.get(peer_id) else {
+        return Ok(None);
+    };
+    if peer_cfg.cli != "grok" {
+        return Ok(None);
+    }
+    let pending = has_pending_usage_refresh(conn, peer_id);
+    let now = Utc::now();
+    let (cadence_secs, urgent) = active_usage_probe_cadence(ws, conn, peer_id, now);
+    let cooldown = if urgent { cadence_secs } else { AGY_CHECK_SECS };
+    if !pending && meta_time_within_at(conn, &grok_check_key(peer_id), cooldown, now) {
+        return Ok(None);
+    }
+    let account_id = crate::accounts::active_account_id(conn, peer_id)?;
+    probe_grok_cli_usage_for_account(ws, conn, peer_id, &account_id)
+}
+
+/// Operator-triggered zero-keystroke refresh for `grok` via `<exe> usage --json`.
+pub fn try_refresh_grok_cli_budget(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+) -> Result<Option<BudgetRefreshOutcome>> {
+    use BudgetRefreshOutcome::*;
+    let Some(peer) = ws.config.peers.get(peer_id) else {
+        return Ok(Some(UnknownPeer));
+    };
+    if peer.cli != "grok" {
+        return Ok(None);
+    }
+    let account_id = crate::accounts::active_account_id(conn, peer_id)?;
+    let Some(acc) = peer.find_account(&account_id) else {
+        return Ok(None);
+    };
+    let cooldown_key = format!("budget.refresh.{peer_id}");
+    if let Some(last) = get_meta(conn, &cooldown_key)
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+    {
+        let remaining = 30 - (Utc::now() - last.with_timezone(&Utc)).num_seconds();
+        if remaining > 0 {
+            return Ok(Some(RateLimited {
+                retry_after_secs: remaining.min(30),
+            }));
+        }
+    }
+    let epoch = begin_usage_probe(ws, peer_id, "manual", Some("Refreshing usage via CLI…"));
+    let parsed = probe_grok_cli_usage_json(peer, &acc, Duration::from_secs(15));
+    if is_usage_probe_cancelled(ws, peer_id, epoch) {
+        return Ok(Some(ScreenChanged));
+    }
+    let Some(reading) = parsed else {
+        clear_usage_probe_status(ws, peer_id);
+        return Ok(Some(NoReading));
+    };
+    let read_at = now_iso();
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if crate::accounts::active_account_id(&tx, peer_id)? != account_id {
+        clear_usage_probe_status(ws, peer_id);
+        return Ok(Some(NoReading));
+    }
+    record_usage_snapshot_at(&tx, peer_id, &account_id, &reading, read_at)?;
+    let (observed_at, exhausted): (String, bool) = tx.query_row(
+        "SELECT last_checked_at, exhausted FROM accounts WHERE peer_id=?1 AND account_id=?2",
+        params![peer_id, account_id],
+        |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
+    )?;
+    log_event(
+        &tx,
+        "usage.refresh",
+        "operator",
+        &format!("Refreshed usage for {peer_id}[{account_id}] (grok usage --json)"),
+        None,
+    )?;
+    tx.commit()?;
+    let _ = set_meta(
+        conn,
+        &cooldown_key,
+        &Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+    );
+    let _ = set_meta(conn, &grok_check_key(peer_id), &now_iso());
     let _ = clear_pending_usage_refresh(conn, peer_id);
     clear_usage_probe_status(ws, peer_id);
     Ok(Some(Refreshed {
@@ -2586,6 +2899,10 @@ pub(crate) fn probe_peer_usage_locked(
         .peers
         .get(peer_id)
         .ok_or_else(|| anyhow::anyhow!("unknown peer '{peer_id}'"))?;
+    if peer_cfg.cli == "grok" {
+        let account_id = crate::accounts::active_account_id(conn, peer_id)?;
+        return probe_grok_cli_usage_for_account(ws, conn, peer_id, &account_id);
+    }
     let health = tmux::probe_peer_health(ws, conn, peer_id)?;
     if !health.pane_alive {
         return Ok(None);
@@ -2749,6 +3066,9 @@ pub enum BudgetRefreshOutcome {
 pub fn refresh_peer_budget(ws: &Workspace, conn: &Connection, peer_id: &str) -> Result<BudgetRefreshOutcome> {
     use BudgetRefreshOutcome::*;
     let Some(peer) = ws.config.peers.get(peer_id) else { return Ok(UnknownPeer); };
+    if peer.cli == "grok" {
+        return Ok(try_refresh_grok_cli_budget(ws, conn, peer_id)?.unwrap_or(NoReading));
+    }
     let cmd = match peer.cli.as_str() {
         "agy" | "claude" => "/usage",
         "codex" => "/status",
@@ -3058,7 +3378,7 @@ fn active_usage_probe_cadence(
 /// `agy usage --json`.
 pub fn peer_usage_probe_due(ws: &Workspace, conn: &Connection, peer_id: &str, now: DateTime<Utc>) -> bool {
     let Some(peer_cfg) = ws.config.peers.get(peer_id) else { return false; };
-    if !matches!(peer_cfg.cli.as_str(), "agy" | "claude" | "codex") {
+    if !matches!(peer_cfg.cli.as_str(), "agy" | "claude" | "codex" | "grok") {
         return false;
     }
     let pending = has_pending_usage_refresh(conn, peer_id);
@@ -3067,6 +3387,12 @@ pub fn peer_usage_probe_due(ws: &Workspace, conn: &Connection, peer_id: &str, no
     if peer_cfg.cli == "agy"
         && !pending
         && meta_time_within_at(conn, &agy_check_key(peer_id), agy_cooldown, now)
+    {
+        return false;
+    }
+    if peer_cfg.cli == "grok"
+        && !pending
+        && meta_time_within_at(conn, &grok_check_key(peer_id), agy_cooldown, now)
     {
         return false;
     }
@@ -3660,6 +3986,39 @@ fn build_standby_prime_args(
             v.push("Reply with ok".to_string());
             v
         }
+        "grok" => {
+            let raw_model = peer_cfg
+                .tiers
+                .fast
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let m = peer_cfg.model.trim();
+                    (!m.is_empty()).then_some(m)
+                })
+                .unwrap_or("gemini-helium");
+            let model = raw_model
+                .split_once(' ')
+                .map(|(head, _)| head.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(raw_model);
+            let mut v = vec![
+                "-p".to_string(),
+                "Reply with ok".to_string(),
+                "--max-turns".to_string(),
+                "1".to_string(),
+                "--no-subagents".to_string(),
+                "--no-memory".to_string(),
+                "--always-approve".to_string(),
+                "-m".to_string(),
+                model.to_string(),
+                "--reasoning-effort".to_string(),
+                "low".to_string(),
+            ];
+            v.extend(acc.extra_args.clone());
+            v
+        }
         other => anyhow::bail!("standby reset primer unsupported for cli '{other}'"),
     };
     Ok((exe, args))
@@ -3721,6 +4080,16 @@ fn run_standby_prime_prompt(
     }
     for k in &acc.unset_env {
         cmd.env_remove(k);
+    }
+    if peer_cfg.cli == "grok"
+        && !peer_cfg.env.contains_key("GROK_HOME")
+        && !acc.env.contains_key("GROK_HOME")
+    {
+        if let Some(ref pdir) = acc.profile_dir {
+            if !pdir.trim().is_empty() {
+                cmd.env("GROK_HOME", expand_standby_env_value(pdir, &home));
+            }
+        }
     }
     for (k, v) in &acc.env {
         if peer_cfg.cli == "claude" && k == "CLAUDE_CONFIG_DIR" {
@@ -4379,7 +4748,7 @@ pub fn probe_standby_account(
     let Some(peer_cfg) = ws.config.peers.get(peer_id) else {
         anyhow::bail!("unknown peer '{peer_id}'");
     };
-    if !matches!(peer_cfg.cli.as_str(), "claude" | "agy" | "codex") {
+    if !matches!(peer_cfg.cli.as_str(), "claude" | "agy" | "codex" | "grok") {
         return Ok(StandbyProbeOutcome {
             peer_id: peer_id.to_string(),
             account_id: account_id.to_string(),
@@ -4435,12 +4804,31 @@ pub fn probe_standby_account(
 
     let _ = set_meta(conn, &standby_attempt_key(peer_id, account_id), &now_iso());
 
-    // Fast, exact non-interactive CLI path for Antigravity (`agy usage --json` / `agy2 usage --json`);
-    // falls back to scratch tmux for Claude, Codex, or older Agy binaries.
-    let mut used_agy_json = false;
-    let mut parsed = if peer_cfg.cli == "agy" {
+    // Fast, exact non-interactive CLI path for Antigravity (`agy usage --json`) and Grok
+    // (`grok usage --json`); falls back to scratch tmux for Claude, Codex, or older Agy binaries.
+    let mut used_cli_json = false;
+    let mut parsed = if peer_cfg.cli == "grok" {
+        if let Some(p) = probe_grok_cli_usage_json(peer_cfg, acc, Duration::from_secs(15)) {
+            used_cli_json = true;
+            p
+        } else {
+            return Ok(StandbyProbeOutcome {
+                peer_id: peer_id.to_string(),
+                account_id: account_id.to_string(),
+                probed: false,
+                skipped: false,
+                weekly_remaining_pct: None,
+                five_hour_remaining_pct: None,
+                weekly_resets_at: None,
+                paid_captured: false,
+                primed: false,
+                prime_reason: None,
+                note: "grok usage --json returned no reading".to_string(),
+            });
+        }
+    } else if peer_cfg.cli == "agy" {
         if let Some(p) = probe_agy_cli_usage_json(peer_cfg, acc, Duration::from_secs(15)) {
-            used_agy_json = true;
+            used_cli_json = true;
             p
         } else {
             match probe_standby_via_scratch_tmux(peer_cfg, acc, peer_id, account_id)? {
@@ -4494,7 +4882,7 @@ pub fn probe_standby_account(
     record_usage_snapshot_at(conn, peer_id, account_id, &parsed, now_iso())?;
     let _ = clear_standby_login_required_notice(conn, peer_id, account_id);
     set_meta(conn, &standby_probe_key(peer_id, account_id), &now_iso())?;
-    let probe_label = if used_agy_json {
+    let probe_label = if used_cli_json {
         "Standby probe (usage --json)"
     } else {
         "Standby probe"
@@ -4508,7 +4896,7 @@ pub fn probe_standby_account(
     );
     let _ = log_event(conn, "usage.standby_probe", peer_id, &msg, None);
 
-    let mut note = if used_agy_json {
+    let mut note = if used_cli_json {
         "ok (usage --json)".to_string()
     } else {
         "ok".to_string()
@@ -4554,7 +4942,9 @@ pub fn probe_standby_account(
                 Ok(StandbyPrimeExec::Succeeded) => {
                     // Re-probe once right after priming so the newly locked-in reset timestamp
                     // enters SQLite immediately.
-                    let refreshed = if used_agy_json {
+                    let refreshed = if used_cli_json && peer_cfg.cli == "grok" {
+                        probe_grok_cli_usage_json(peer_cfg, acc, Duration::from_secs(15))
+                    } else if used_cli_json {
                         probe_agy_cli_usage_json(peer_cfg, acc, Duration::from_secs(15))
                     } else {
                         thread::sleep(Duration::from_secs(1));
@@ -4661,7 +5051,7 @@ pub fn probe_due_standby_accounts(
         let Some(peer_cfg) = ws.config.peers.get(peer_id) else {
             continue;
         };
-        if !matches!(peer_cfg.cli.as_str(), "claude" | "agy" | "codex") {
+        if !matches!(peer_cfg.cli.as_str(), "claude" | "agy" | "codex" | "grok") {
             continue;
         }
         let accounts = peer_cfg.effective_accounts();
@@ -4820,6 +5210,49 @@ pub fn sync_token_usage(ws: &Workspace, conn: &Connection) -> Result<TokenSyncSt
                         )?;
                         stats.deltas_recorded += n;
                         stats.total_new_tokens += toks;
+                    }
+                }
+            }
+            "grok" => {
+                let eff_accounts = peer_cfg.effective_accounts();
+                let mut by_home: Vec<(PathBuf, PathBuf, Vec<String>)> = Vec::new();
+                for acc in &eff_accounts {
+                    let gdir = grok_profile_dir_for_account(&home, peer_cfg, Some(acc));
+                    let canon = std::fs::canonicalize(&gdir).unwrap_or_else(|_| gdir.clone());
+                    if let Some((_, _, ids)) = by_home.iter_mut().find(|(_, c, _)| *c == canon) {
+                        ids.push(acc.id.clone());
+                    } else {
+                        by_home.push((gdir, canon, vec![acc.id.clone()]));
+                    }
+                }
+                for (gdir, _, acc_ids) in by_home {
+                    let target_acc_id = if acc_ids.len() == 1 {
+                        acc_ids[0].as_str()
+                    } else {
+                        account_id.as_str()
+                    };
+                    let pinned_sid = if target_acc_id == account_id.as_str() {
+                        session_id.as_deref()
+                    } else {
+                        None
+                    };
+                    for (sid, sdir, is_sub) in
+                        discover_grok_coordinator_sessions_in(&gdir, ws, peer_id, pinned_sid)
+                    {
+                        let usage_path = sdir.join("usage.json");
+                        if usage_path.is_file() {
+                            stats.files_scanned += 1;
+                            let (n, toks) = tail_grok_usage_json(
+                                conn,
+                                peer_id,
+                                target_acc_id,
+                                &sid,
+                                &usage_path,
+                                is_sub,
+                            )?;
+                            stats.deltas_recorded += n;
+                            stats.total_new_tokens += toks;
+                        }
                     }
                 }
             }
@@ -6715,6 +7148,387 @@ pub fn sync_agy_pane_subagents(conn: &Connection, peer_id: &str, plain_pane: &st
     Ok(())
 }
 
+/// Discover Grok 2.x `[unified]` coordinator & child sessions under `<grok_home>/agent-host/sessions/<uuid>/`.
+/// Strictly scoped to `ws.peers_dir.join(peer_id)` (worktrees) or an explicitly pinned `session_id`
+/// so unrelated personal Grok sessions never leak into PeerSwarm token/session telemetry.
+/// Returns `(session_id, session_dir, is_subagent)` sorted newest-first.
+pub(crate) fn discover_grok_coordinator_sessions_in(
+    grok_home: &Path,
+    ws: &Workspace,
+    peer_id: &str,
+    pinned_sid: Option<&str>,
+) -> Vec<(String, PathBuf, bool)> {
+    let sessions_root = grok_home.join("agent-host").join("sessions");
+    let Ok(entries) = std::fs::read_dir(&sessions_root) else {
+        return Vec::new();
+    };
+    let peer_root = ws.peers_dir.join(peer_id);
+    let mut allowed_prefixes: Vec<String> = vec![peer_root.display().to_string()];
+    if let Ok(canon) = std::fs::canonicalize(&peer_root) {
+        let s = canon.display().to_string();
+        if !allowed_prefixes.contains(&s) {
+            allowed_prefixes.push(s);
+        }
+    }
+    let matches_peer_workspace = |wp: &str| -> bool {
+        let wp_norm = wp.trim_end_matches('/');
+        allowed_prefixes.iter().any(|pref| {
+            let p = pref.trim_end_matches('/');
+            wp_norm == p || wp_norm.starts_with(&format!("{p}/"))
+        })
+    };
+
+    let mut found: Vec<(i64, String, PathBuf, bool)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let meta_path = path.join("meta.json");
+        let Ok(raw) = std::fs::read_to_string(&meta_path) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let sid = v
+            .get("sessionId")
+            .and_then(|x| x.as_str())
+            .map(str::to_string)
+            .or_else(|| path.file_name().and_then(|n| n.to_str()).map(str::to_string))
+            .unwrap_or_default();
+        if sid.is_empty() {
+            continue;
+        }
+        let is_pinned = pinned_sid.is_some_and(|p| p == sid);
+        let ws_match = v
+            .get("workspacePaths")
+            .and_then(|x| x.as_array())
+            .is_some_and(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str())
+                    .any(&matches_peer_workspace)
+            });
+        if !is_pinned && !ws_match {
+            continue;
+        }
+        // Root coordinator sessions have `grok-session-model` / `grok-last-active-at`;
+        // child Task subagents only have `meta.json` + `session.sqlite`.
+        let is_subagent = !is_pinned
+            && !path.join("grok-session-model").exists()
+            && !path.join("grok-last-active-at").exists();
+        let updated_ms = v
+            .get("updatedAtMs")
+            .and_then(|x| x.as_i64())
+            .or_else(|| v.get("createdAtMs").and_then(|x| x.as_i64()))
+            .unwrap_or(0);
+        found.push((updated_ms, sid, path, is_subagent));
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found
+        .into_iter()
+        .map(|(_, sid, path, is_sub)| (sid, path, is_sub))
+        .collect()
+}
+
+pub(crate) fn discover_all_grok_coordinator_sessions(
+    home: &Path,
+    ws: &Workspace,
+    peer_id: &str,
+    peer_cfg: &crate::config::PeerConfig,
+    pinned_sid: Option<&str>,
+) -> Vec<(String, PathBuf, bool)> {
+    let mut seen_homes = std::collections::HashSet::new();
+    let mut seen_dirs = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for acc in peer_cfg.effective_accounts() {
+        let gdir = grok_profile_dir_for_account(home, peer_cfg, Some(&acc));
+        let canon = std::fs::canonicalize(&gdir).unwrap_or_else(|_| gdir.clone());
+        if !seen_homes.insert(canon) {
+            continue;
+        }
+        for (sid, sdir, is_sub) in
+            discover_grok_coordinator_sessions_in(&gdir, ws, peer_id, pinned_sid)
+        {
+            let sc = std::fs::canonicalize(&sdir).unwrap_or_else(|_| sdir.clone());
+            if seen_dirs.insert(sc) {
+                out.push((sid, sdir, is_sub));
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn resolve_grok_live_root_session_id_in(
+    grok_home: &Path,
+    ws: &Workspace,
+    peer_id: &str,
+) -> Option<String> {
+    let sessions = discover_grok_coordinator_sessions_in(grok_home, ws, peer_id, None);
+    sessions
+        .iter()
+        .find(|(_, _, is_sub)| !*is_sub)
+        .or_else(|| sessions.first())
+        .map(|(sid, _, _)| sid.clone())
+}
+
+/// Incrementally ingest per-turn token usage from a Grok `usage.json` file into `token_deltas`.
+/// Uses `token_cursors.byte_offset` to track the highest ingested `turnNumber` (monotonic per session).
+pub fn tail_grok_usage_json(
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+    session_id: &str,
+    path: &Path,
+    is_subagent: bool,
+) -> Result<(usize, i64)> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Ok((0, 0));
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok((0, 0));
+    };
+    let (last_turn_u64, last_total) = load_cursor(conn, path)?;
+    let last_turn = last_turn_u64 as i64;
+    let file_ts = v
+        .get("updatedAt")
+        .and_then(|x| x.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc).to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_else(now_iso);
+
+    let mut deltas = 0usize;
+    let mut total_new = 0i64;
+    let mut max_turn = last_turn;
+    let session_total = v
+        .get("session")
+        .and_then(|s| s.get("totalTokens"))
+        .and_then(|x| x.as_i64())
+        .unwrap_or(last_total);
+
+    if let Some(turns) = v.get("turns").and_then(|t| t.as_array()) {
+        for turn in turns {
+            let turn_num = turn
+                .get("turnNumber")
+                .and_then(|x| x.as_i64())
+                .unwrap_or(0);
+            if turn_num <= last_turn {
+                continue;
+            }
+            if turn_num > max_turn {
+                max_turn = turn_num;
+            }
+            let ts = turn
+                .get("endedAt")
+                .and_then(|x| x.as_str())
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc).to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                .unwrap_or_else(|| file_ts.clone());
+
+            if let Some(model_map) = turn.get("modelUsage").and_then(|m| m.as_object()) {
+                for (model_id, mu) in model_map {
+                    let raw_in = mu.get("inputTokens").and_then(|x| x.as_i64()).unwrap_or(0);
+                    let cr = mu.get("cachedReadTokens").and_then(|x| x.as_i64()).unwrap_or(0);
+                    let cw = mu
+                        .get("cacheCreationTokens")
+                        .and_then(|x| x.as_i64())
+                        .unwrap_or(0);
+                    let out = mu.get("outputTokens").and_then(|x| x.as_i64()).unwrap_or(0);
+                    let think = mu
+                        .get("reasoningTokens")
+                        .and_then(|x| x.as_i64())
+                        .unwrap_or(0);
+                    // In Grok usage.json, inputTokens includes cachedReadTokens and outputTokens
+                    // includes reasoningTokens (totalTokens == inputTokens + outputTokens).
+                    let inp = raw_in.saturating_sub(cr);
+                    let sum = inp + cr + cw + out;
+                    if sum <= 0 {
+                        continue;
+                    }
+                    conn.execute(
+                        "INSERT INTO token_deltas
+                            (peer_id, account_id, model, session_id, is_subagent,
+                             input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        params![
+                            peer_id,
+                            account_id,
+                            model_id,
+                            session_id,
+                            if is_subagent { 1 } else { 0 },
+                            inp,
+                            cr,
+                            cw,
+                            out,
+                            think,
+                            ts,
+                        ],
+                    )?;
+                    deltas += 1;
+                    total_new += sum;
+                }
+            } else {
+                let raw_in = turn.get("inputTokens").and_then(|x| x.as_i64()).unwrap_or(0);
+                let cr = turn.get("cachedReadTokens").and_then(|x| x.as_i64()).unwrap_or(0);
+                let cw = turn
+                    .get("cacheCreationTokens")
+                    .and_then(|x| x.as_i64())
+                    .unwrap_or(0);
+                let out = turn.get("outputTokens").and_then(|x| x.as_i64()).unwrap_or(0);
+                let think = turn
+                    .get("reasoningTokens")
+                    .and_then(|x| x.as_i64())
+                    .unwrap_or(0);
+                let inp = raw_in.saturating_sub(cr);
+                let sum = inp + cr + cw + out;
+                if sum > 0 {
+                    let model_id = turn
+                        .get("primaryModelId")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("grok");
+                    conn.execute(
+                        "INSERT INTO token_deltas
+                            (peer_id, account_id, model, session_id, is_subagent,
+                             input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        params![
+                            peer_id,
+                            account_id,
+                            model_id,
+                            session_id,
+                            if is_subagent { 1 } else { 0 },
+                            inp,
+                            cr,
+                            cw,
+                            out,
+                            think,
+                            ts,
+                        ],
+                    )?;
+                    deltas += 1;
+                    total_new += sum;
+                }
+            }
+        }
+    }
+
+    if max_turn > last_turn || session_total > last_total {
+        save_cursor(
+            conn,
+            path,
+            peer_id,
+            account_id,
+            "grok",
+            max_turn.max(0) as u64,
+            session_total.max(last_total),
+        )?;
+    }
+    Ok((deltas, total_new))
+}
+
+/// Sync live running Grok subagents from the captured tmux pane (`▾ Subagents N`,
+/// `<glyph> Subagent <title>   <Model> <Ns>`, and `◆ Subagent running: “<title>” (<Model>)`).
+pub fn sync_grok_pane_subagents(conn: &Connection, peer_id: &str, plain_pane: &str) -> Result<()> {
+    let lines: Vec<&str> = plain_pane.trim_end().lines().collect();
+    let tail_start = lines.len().saturating_sub(35);
+    let tail = &lines[tail_start..];
+    let has_grok_ui = tail.iter().any(|l| {
+        l.contains("Shift+Tab:mode")
+            || l.contains("Ctrl+x:shortcuts")
+            || l.contains("Grok Build")
+            || l.contains("[unified]")
+    });
+    if !has_grok_ui {
+        return Ok(());
+    }
+
+    static SUB_HEADER_RE: OnceLock<Regex> = OnceLock::new();
+    let header_re = SUB_HEADER_RE.get_or_init(|| Regex::new(r"[▾▸]\s*Subagents\s+(\d+)\b").unwrap());
+    static SUB_ROW_RE: OnceLock<Regex> = OnceLock::new();
+    let row_re = SUB_ROW_RE.get_or_init(|| {
+        Regex::new(r"^\s*\S+\s+Subagent\s+(.+?)\s{2,}(.+?)\s+(?:\d+h)?(?:\d+m)?\d+s\s*$").unwrap()
+    });
+    static SUB_RUNNING_RE: OnceLock<Regex> = OnceLock::new();
+    let running_re = SUB_RUNNING_RE.get_or_init(|| {
+        Regex::new(r#"◆\s*Subagent running:\s*[“"]([^”"]+)[”"](?:\s*·[^(\r\n]*)?\s*\(([^)]+)\)"#).unwrap()
+    });
+
+    let mut header_count: Option<usize> = None;
+    let mut active_rows: Vec<(String, String)> = Vec::new();
+    for l in tail {
+        if let Some(c) = header_re.captures(l) {
+            header_count = c[1].parse::<usize>().ok();
+        }
+        if let Some(c) = row_re.captures(l) {
+            let title = c[1].trim().to_string();
+            let model = c[2].trim().to_string();
+            if !title.is_empty() && !active_rows.iter().any(|(t, _)| t.eq_ignore_ascii_case(&title)) {
+                active_rows.push((title, model));
+            }
+        }
+    }
+    if active_rows.is_empty() {
+        for l in tail {
+            if let Some(c) = running_re.captures(l) {
+                let title = c[1].trim().to_string();
+                let model = c[2].trim().to_string();
+                if !title.is_empty() && !active_rows.iter().any(|(t, _)| t.eq_ignore_ascii_case(&title)) {
+                    active_rows.push((title, model));
+                }
+            }
+        }
+    }
+
+    let now = now_iso();
+    let mut matched_ids: Vec<String> = Vec::new();
+    for (title, model) in &active_rows {
+        let slug: String = title
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let id = format!("grok:pane:{}", slug.trim_matches('-'));
+        let _ = upsert_subagent(
+            conn,
+            &id,
+            peer_id,
+            "live-pane",
+            title,
+            "subagent",
+            if model.is_empty() { "unknown" } else { model.as_str() },
+            None,
+            None,
+            "running",
+            &now,
+            0,
+            None,
+        );
+        matched_ids.push(id);
+    }
+
+    let collapsed = active_rows.is_empty() && header_count.unwrap_or(0) > 0;
+    if !collapsed {
+        let grace_cutoff = (Utc::now() - ChronoDuration::seconds(30))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let mut stmt = conn.prepare(
+            "SELECT id, started_at FROM subagents WHERE peer_id = ?1 AND status = 'running'",
+        )?;
+        let running_rows: Vec<(String, String)> = stmt
+            .query_map(params![peer_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(|r| r.ok())
+            .collect();
+        for (id, started_at) in running_rows {
+            if !matched_ids.contains(&id) && started_at.as_str() < grace_cutoff.as_str() {
+                let _ = conn.execute(
+                    "UPDATE subagents SET status = 'completed', ended_at = COALESCE(ended_at, ?1) WHERE id = ?2",
+                    params![now, id],
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Sample local GPUs via `nvidia-smi` and record snapshots in SQLite.
 #[derive(Debug, Clone, Serialize)]
 pub struct ExternalHostDisk {
@@ -8148,7 +8962,7 @@ pub fn refresh_standby_account_budget(
     let Some(peer) = ws.config.peers.get(peer_id) else {
         return Ok(UnknownPeer);
     };
-    if !matches!(peer.cli.as_str(), "claude" | "agy" | "codex") {
+    if !matches!(peer.cli.as_str(), "claude" | "agy" | "codex" | "grok") {
         return Ok(Unsupported);
     }
     let active_id = crate::accounts::active_account_id(conn, peer_id)?;
@@ -11901,6 +12715,53 @@ pub(crate) fn inspect_active_coordinator_session_in(
                         .cloned()
                 })
                 .or_else(|| pick_newest_mtime_path(roots))
+        }
+        "grok" => {
+            let acc_cfg = active_acc_id
+                .as_deref()
+                .and_then(|id| peer_cfg.find_account(id));
+            let grok_home = grok_profile_dir_for_account(home, peer_cfg, acc_cfg.as_ref());
+            let sessions = discover_grok_coordinator_sessions_in(
+                &grok_home,
+                ws,
+                peer_id,
+                session_id.as_deref(),
+            );
+            let chosen_dir = session_id
+                .as_deref()
+                .and_then(|sid| sessions.iter().find(|(id, _, _)| id == sid))
+                .or_else(|| sessions.iter().find(|(_, _, is_sub)| !*is_sub))
+                .or_else(|| sessions.first())
+                .map(|(_, dir, _)| dir.clone());
+            if let Some(dir) = chosen_dir {
+                let db_path = dir.join("session.sqlite");
+                if db_path.is_file() {
+                    let db_len = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+                    let wal_len = std::fs::metadata(dir.join("session.sqlite-wal"))
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    let size_bytes = db_len.saturating_add(wal_len);
+                    let started_at = std::fs::read_to_string(dir.join("meta.json"))
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                        .and_then(|v| v.get("createdAtMs").and_then(|x| x.as_i64()))
+                        .and_then(DateTime::<Utc>::from_timestamp_millis);
+                    let age_secs = started_at.map(|s| (now - s).num_seconds().max(0));
+                    let session_key = std::fs::canonicalize(&db_path)
+                        .unwrap_or_else(|_| db_path.clone())
+                        .to_string_lossy()
+                        .into_owned();
+                    return Some(ActiveSessionMetrics {
+                        peer_id: peer_id.to_string(),
+                        session_key,
+                        path: db_path,
+                        size_bytes,
+                        started_at,
+                        age_secs,
+                    });
+                }
+            }
+            None
         }
         _ => None,
     };
@@ -17211,6 +18072,174 @@ plan_usd = 200
         assert_eq!(rep_later.openrouter_usage.total_24h_calls, 0);
         let claude_later = rep_later.peers.iter().find(|p| p.peer_id == "claude").unwrap();
         assert!(claude_later.usage_probe.is_none(), "pending refresh should expire by t0 + 48h");
+    }
+
+    #[test]
+    fn test_parse_grok_usage_json() {
+        let now = DateTime::parse_from_rfc3339("2027-01-01T03:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let raw = r#"{
+          "status": "ok",
+          "plan": "Ultra",
+          "period": "weekly",
+          "usedPercent": 12.345,
+          "resetsAt": "2027-01-07T22:54:42Z",
+          "payAsYouGo": { "mode": "unlimited", "usedCents": 0 },
+          "partialFailure": null
+        }"#;
+        let parsed = parse_grok_usage_json(raw, now).expect("should parse ok grok usage");
+        assert_eq!(parsed.source, "grok_usage_json");
+        assert_eq!(parsed.weekly_remaining_pct, Some(87.66));
+        assert_eq!(parsed.weekly_resets_at.as_deref(), Some("2027-01-07T22:54:42Z"));
+        assert!(!parsed.exhausted);
+        assert!(parsed.paid.is_none());
+
+        let exhausted = r#"{"status":"ok","usedPercent":99.6,"resetsAt":"2027-01-07T22:54:42Z"}"#;
+        let p_ex = parse_grok_usage_json(exhausted, now).unwrap();
+        assert_eq!(p_ex.weekly_remaining_pct, Some(0.4));
+        assert!(p_ex.exhausted);
+
+        let err_json = r#"{"status":"error","usedPercent":0.0}"#;
+        assert!(parse_grok_usage_json(err_json, now).is_none());
+    }
+
+    #[test]
+    fn test_tail_grok_usage_json_and_active_session_metrics() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let grok_home = tmp.path().join("grok-home");
+        let sid = "11111111-2222-3333-4444-555555555555";
+        let peer_main = repo.join("peerswarm.state/peers/grok/main");
+        std::fs::create_dir_all(&peer_main).unwrap();
+
+        let toml = format!(
+            r#"
+[project]
+name = "testproj"
+master = "grok"
+
+[peers.grok]
+cli = "grok"
+vendor = "xai"
+model = "gemini-helium"
+effort = "xhigh"
+plan_usd = 200
+env = {{ GROK_HOME = "{}" }}
+"#,
+            grok_home.display()
+        );
+        std::fs::write(repo.join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(repo.clone()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+        conn.execute(
+            "UPDATE peers SET session_id = ?1 WHERE id = 'grok'",
+            params![sid],
+        )
+        .unwrap();
+
+        let sdir = grok_home.join("agent-host/sessions").join(sid);
+        std::fs::create_dir_all(&sdir).unwrap();
+        let created_ms = 1798772658582i64;
+        std::fs::write(
+            sdir.join("meta.json"),
+            serde_json::json!({
+                "schemaVersion": 1,
+                "sessionId": sid,
+                "createdAtMs": created_ms,
+                "updatedAtMs": created_ms + 5000,
+                "workspacePaths": [peer_main.display().to_string()],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(sdir.join("grok-session-model"), "gemini-helium\n").unwrap();
+        std::fs::write(sdir.join("session.sqlite"), vec![0u8; 4096]).unwrap();
+        std::fs::write(sdir.join("session.sqlite-wal"), vec![0u8; 1024]).unwrap();
+        std::fs::write(
+            sdir.join("usage.json"),
+            serde_json::json!({
+                "sessionId": sid,
+                "updatedAt": "2027-01-01T03:04:23Z",
+                "session": { "totalTokens": 107382 },
+                "turns": [{
+                    "turnNumber": 1,
+                    "endedAt": "2027-01-01T03:04:23Z",
+                    "modelUsage": {
+                        "gemini-helium": {
+                            "inputTokens": 105828,
+                            "outputTokens": 1554,
+                            "cachedReadTokens": 75136,
+                            "cacheCreationTokens": 0,
+                            "reasoningTokens": 538,
+                            "totalTokens": 107382
+                        }
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (n1, toks1) =
+            tail_grok_usage_json(&conn, "grok", "default", sid, &sdir.join("usage.json"), false)
+                .unwrap();
+        assert_eq!(n1, 1);
+        assert_eq!(toks1, 107382);
+        let (inp, cr, out, think): (i64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT input_tokens, cache_read_tokens, output_tokens, thinking_tokens FROM token_deltas WHERE peer_id = 'grok'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!((inp, cr, out, think), (30692, 75136, 1554, 538));
+
+        // Idempotent re-tail of same turnNumber produces 0 new deltas
+        let (n2, toks2) =
+            tail_grok_usage_json(&conn, "grok", "default", sid, &sdir.join("usage.json"), false)
+                .unwrap();
+        assert_eq!((n2, toks2), (0, 0));
+
+        // Active coordinator session metrics sum session.sqlite + WAL and read createdAtMs
+        let now = DateTime::parse_from_rfc3339("2027-01-01T04:04:23Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let metrics =
+            inspect_active_coordinator_session_in(tmp.path(), &ws, &conn, "grok", now).unwrap();
+        assert_eq!(metrics.size_bytes, 5120);
+        assert!(metrics.started_at.is_some());
+        assert!(metrics.age_secs.unwrap_or(0) >= 3500);
+    }
+
+    #[test]
+    fn test_sync_grok_pane_subagents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("test.db")).unwrap();
+        let pane = "\
+  dev ~/Developer/cuteafd                             35k / 300k │ [Dashboard]
+     ◆ Subagent running: “Run sleep …” · Sleep 5 seconds… (Gemini Helium High)
+   ⠧ Waiting for subagent… 4.9s                              15s ⇣35.4k [stop]
+   ▾ Subagents 1
+   ⁙ Subagent Run sleep 5 and reply                      Gemini Helium High 4s
+  ╭──────────────────────────────────────────────────────────────────────────╮
+  │ ❯                                                                        │
+  ╰────────────────────────────────── Gemini Helium (high) · always-approve ─╯
+  Shift+Tab:mode  │  Ctrl+c:cancel  │  Ctrl+x:shortcuts              [unified]
+";
+        sync_grok_pane_subagents(&conn, "grok", pane).unwrap();
+        let (name, model, status): (String, String, String) = conn
+            .query_row(
+                "SELECT name, model, status FROM subagents WHERE peer_id = 'grok'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(name, "Run sleep 5 and reply");
+        assert_eq!(model, "Gemini Helium High");
+        assert_eq!(status, "running");
     }
 }
 

@@ -2639,6 +2639,69 @@ pub(crate) fn dated_session_name(
     }
 }
 
+pub(crate) fn grok_home_for_peer_account(
+    peer: &PeerConfig,
+    account: Option<&AccountConfig>,
+) -> PathBuf {
+    let home = std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/root"));
+    if let Some(acc) = account {
+        if let Some(v) = acc.env.get("GROK_HOME").filter(|s| !s.trim().is_empty()) {
+            return PathBuf::from(expand_env_value(v));
+        }
+        if let Some(ref pdir) = acc.profile_dir {
+            if !pdir.trim().is_empty() {
+                return PathBuf::from(expand_env_value(pdir));
+            }
+        }
+    }
+    if let Some(v) = peer.env.get("GROK_HOME").filter(|s| !s.trim().is_empty()) {
+        return PathBuf::from(expand_env_value(v));
+    }
+    home.join(".grok")
+}
+
+fn load_grok_trusted_folders(grok_home: &Path) -> std::collections::HashSet<PathBuf> {
+    let mut out = std::collections::HashSet::new();
+    let path = grok_home.join("trusted_folders.toml");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return out;
+    };
+    let Ok(val) = toml::from_str::<toml::Value>(&raw) else {
+        return out;
+    };
+    let Some(folders) = val.get("folders").and_then(|v| v.as_table()) else {
+        return out;
+    };
+    for (dir, entry) in folders {
+        let trusted = entry
+            .get("trusted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if trusted {
+            let p = PathBuf::from(dir);
+            if let Ok(canon) = std::fs::canonicalize(&p) {
+                out.insert(canon);
+            }
+            out.insert(p);
+        }
+    }
+    out
+}
+
+fn grok_all_share_parent(wt_path: &Path, add_dirs: &[String]) -> bool {
+    let wt_canon = std::fs::canonicalize(wt_path).unwrap_or_else(|_| wt_path.to_path_buf());
+    let Some(wt_parent) = wt_canon.parent() else {
+        return false;
+    };
+    add_dirs.iter().all(|d| {
+        let p = PathBuf::from(d);
+        let canon = std::fs::canonicalize(&p).unwrap_or(p);
+        canon.parent() == Some(wt_parent)
+    })
+}
+
 pub fn build_launch_plan(
     ws: &Workspace,
     peer_id: &str,
@@ -2785,6 +2848,52 @@ pub fn build_launch_plan(
             if !peer.yolo && !resumed {
                 for d in &add_dirs {
                     argv.extend(["--add-dir".to_string(), d.clone()]);
+                }
+            }
+            argv.extend(peer.extra_args.clone());
+        }
+        "grok" => {
+            if resumed {
+                argv.extend(["--resume".to_string(), session_id.clone()]);
+            } else {
+                argv.extend(["--session-id".to_string(), session_id.clone()]);
+            }
+            if !peer.model.is_empty() {
+                argv.extend(["-m".to_string(), peer.model.clone()]);
+            }
+            if let Some(eff) = &peer.effort {
+                if !eff.trim().is_empty() {
+                    argv.extend(["--reasoning-effort".to_string(), eff.clone()]);
+                }
+            }
+            if peer.yolo {
+                argv.push("--always-approve".to_string());
+            }
+            argv.extend(["--cwd".to_string(), wt_path.display().to_string()]);
+            // Grok refuses `--add-dir` if any folder isn't trusted in trusted_folders.toml,
+            // if all folders share one parent directory, or on `--resume` (resumed sessions
+            // retain their original folder set). Filter conservatively on fresh launches so
+            // launch never fails; when `yolo = true` (unsandboxed), sibling repos remain accessible.
+            if !resumed {
+                let grok_home = grok_home_for_peer_account(peer, account);
+                let trusted = load_grok_trusted_folders(&grok_home);
+                let wt_canon = std::fs::canonicalize(&wt_path).unwrap_or_else(|_| wt_path.clone());
+                let candidate_dirs: Vec<String> = add_dirs
+                    .iter()
+                    .filter(|d| {
+                        let p = Path::new(d);
+                        if !p.exists() {
+                            return false;
+                        }
+                        let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                        canon != wt_canon && (trusted.contains(&canon) || trusted.contains(p))
+                    })
+                    .cloned()
+                    .collect();
+                if !candidate_dirs.is_empty() && !grok_all_share_parent(&wt_path, &candidate_dirs) {
+                    for d in &candidate_dirs {
+                        argv.extend(["--add-dir".to_string(), d.clone()]);
+                    }
                 }
             }
             argv.extend(peer.extra_args.clone());
@@ -3213,18 +3322,18 @@ pub fn build_kickoff_prompt(conn: &Connection, peer_id: &str, kind: KickoffKind)
 }
 
 fn is_known_cli(cli: &str) -> bool {
-    matches!(cli, "claude" | "codex" | "agy")
+    matches!(cli, "claude" | "codex" | "agy" | "grok")
 }
 
 /// Visible-screen readiness check before sending startup/recovery prompts.
 /// Requires `idle` on the visible screen, plus an empty/placeholder prompt for CLIs with
-/// deterministic empty prompts (`codex`, `agy`) so stale drafts or read-only views never match.
+/// deterministic empty prompts (`codex`, `agy`, `grok`) so stale drafts or read-only views never match.
 fn screen_is_ready_for_startup(cli: &str, screen: &str) -> bool {
     if classify_screen(cli, screen).0 != "idle" {
         return false;
     }
     match cli {
-        "codex" | "agy" => screen_has_empty_prompt(cli, screen),
+        "codex" | "agy" | "grok" => screen_has_empty_prompt(cli, screen),
         _ => true,
     }
 }
@@ -6767,14 +6876,29 @@ fn classify_screen_inner(cli: &str, raw_screen: &str, detect_limits: bool) -> (&
                 || l.contains("● Agent(")
         })
     };
+    let has_grok_footer_below = |idx: usize| {
+        lines[idx + 1..].iter().any(|l| {
+            let t = l.trim();
+            (t.starts_with('╰') && t.ends_with('╯'))
+                || t.contains("Shift+Tab:mode")
+                || t.contains("Ctrl+x:shortcuts")
+                || t.contains("Grok Build")
+        })
+    };
     let prompt_scan_start = lines.len().saturating_sub(12);
     let deep_scan_start = lines.len().saturating_sub(24);
-    let mut prompt_at = (prompt_scan_start..lines.len())
-        .rev()
-        .find(|&i| prompt_re.is_match(lines[i]));
+    let mut prompt_at = if cli == "grok" {
+        (deep_scan_start..lines.len())
+            .rev()
+            .find(|&i| cli_prompt_line("grok", lines[i]) && has_grok_footer_below(i))
+    } else {
+        (prompt_scan_start..lines.len())
+            .rev()
+            .find(|&i| prompt_re.is_match(lines[i]))
+    };
     // When Claude or Agy displays many helper/subagent rows below its prompt, the prompt line
     // can sit 13-24 non-empty lines above the bottom of the pane.
-    if prompt_at.is_none() && deep_scan_start < prompt_scan_start {
+    if prompt_at.is_none() && cli != "grok" && deep_scan_start < prompt_scan_start {
         prompt_at = (deep_scan_start..prompt_scan_start).rev().find(|&i| {
             prompt_re.is_match(lines[i])
                 && match cli {
@@ -6808,7 +6932,7 @@ fn classify_screen_inner(cli: &str, raw_screen: &str, detect_limits: bool) -> (&
     static BUSY_RE: OnceLock<Regex> = OnceLock::new();
     let busy_re = BUSY_RE.get_or_init(|| {
         Regex::new(&format!(
-            r"(?i)esc to (?:cancel|interrupt)|escape to interrupt|ctrl\+c to interrupt|{QUEUED_WORK_RE}|edit queued messages|\b[1-9][0-9]* commands? still running\b|^\s*[⠀-⣿]*(?:Waiting for response|Thinking|Working|Responding|Running command|Loading|Churning|Brewing|Reasoning)"
+            r"(?i)esc to (?:cancel|interrupt)|escape to interrupt|ctrl\+c to interrupt|ctrl\+c:cancel|{QUEUED_WORK_RE}|edit queued messages|\b[1-9][0-9]* commands? still running\b|^\s*[⠀-⣿]*(?:Waiting for (?:response|subagent)|Thinking|Working|Responding|Running command|Loading|Churning|Brewing|Reasoning)"
         ))
         .unwrap()
     });
@@ -6846,8 +6970,12 @@ fn classify_screen_inner(cli: &str, raw_screen: &str, detect_limits: bool) -> (&
         && lines[lines.len().saturating_sub(14)..]
             .iter()
             .any(|l| codex_status_row_working(l));
+    let has_grok_status_busy = cli == "grok"
+        && lines[lines.len().saturating_sub(14)..]
+            .iter()
+            .any(|l| grok_row_shows_work(l));
 
-    if has_spinner || has_agy_bg || has_footer_busy || has_bottom_busy || has_codex_status_busy {
+    if has_spinner || has_agy_bg || has_footer_busy || has_bottom_busy || has_codex_status_busy || has_grok_status_busy {
         return ("busy", None, None);
     }
 
@@ -7486,7 +7614,7 @@ pub(crate) fn peer_has_background_work(conn: &Connection, peer_id: &str, screen:
         params![peer_id], |r| r.get(0),
     )?;
     static BACKGROUND_RE: OnceLock<Regex> = OnceLock::new();
-    let marker = BACKGROUND_RE.get_or_init(|| Regex::new(r"(?i)\b[1-9]\d*[ \t]+(?:background[ \t]+(?:tasks?|agents?)|subagents?(?:\(s\))?|(?:local[ \t]+)?agents?|shells?|monitors?)\b").unwrap());
+    let marker = BACKGROUND_RE.get_or_init(|| Regex::new(r"(?i)(?:\b[1-9]\d*[ \t]+(?:background[ \t]+(?:tasks?|agents?)|subagents?(?:\(s\))?|(?:local[ \t]+)?agents?|shells?|monitors?)\b|\bsubagents[ \t]+[1-9]\d*\b|subagent running:)").unwrap());
     // Blank rows do not count: a tall window can have many below the footer.
     Ok(active > 0 || screen.lines().rev().filter(|l| !l.trim().is_empty()).take(12).any(|l| {
         // Claude's `· ← 1 agent` footer pill is its cross-session FleetNudgeStore switcher
@@ -7498,6 +7626,28 @@ pub(crate) fn peer_has_background_work(conn: &Connection, peer_id: &str, screen:
             marker.is_match(l)
         }
     }))
+}
+
+pub(crate) fn grok_prompt_box_inner(line: &str) -> Option<&str> {
+    let t = line.trim();
+    let inner = t.strip_prefix('│')?.strip_suffix('│')?;
+    Some(inner.trim())
+}
+
+fn grok_row_shows_work(line: &str) -> bool {
+    let t = line.trim();
+    let lower = t.to_ascii_lowercase();
+    lower.contains("ctrl+c:cancel")
+        || lower.contains("waiting for response")
+        || lower.contains("waiting for subagent")
+        || lower.contains("subagent running:")
+        || t.ends_with("[stop]")
+        || (t.contains("Subagents ")
+            && t.split("Subagents ")
+                .nth(1)
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|n| n.parse::<u32>().ok())
+                .is_some_and(|n| n > 0))
 }
 
 pub(crate) fn screen_has_empty_prompt(cli: &str, screen: &str) -> bool {
@@ -7512,6 +7662,7 @@ pub(crate) fn screen_has_empty_prompt(cli: &str, screen: &str) -> bool {
                 }),
                 "codex" => line == "›" || line == "› Ask Codex to do anything",
                 "agy" => matches!(line, "❯" | ">"),
+                "grok" => grok_prompt_box_inner(line).is_some_and(|inner| inner == "❯"),
                 _ => false,
             }
         })
@@ -7523,6 +7674,7 @@ pub(crate) fn cli_prompt_line(cli: &str, line: &str) -> bool {
         "claude" => line.starts_with('❯'),
         "codex" => line.starts_with('›'),
         "agy" => line.starts_with(['❯', '>']),
+        "grok" => grok_prompt_box_inner(line).is_some_and(|inner| inner.starts_with('❯')),
         _ => false,
     }
 }
@@ -7612,6 +7764,18 @@ pub(crate) fn idle_footer_proven(cli: &str, screen: &str) -> bool {
             });
             safe && context
         }
+        "grok" => {
+            let below: Vec<&str> = lines[prompt + 1..].iter().map(|l| l.trim()).collect();
+            let has_box_bottom = below.iter().any(|l| l.starts_with('╰') && l.ends_with('╯'));
+            let has_idle_bar = below.iter().any(|l| {
+                (l.contains("Shift+Tab:mode") && l.contains("Ctrl+x:shortcuts"))
+                    || (l.contains("Grok Build") && l.contains("[unified]"))
+            });
+            let has_busy_bar = below.iter().any(|l| grok_row_shows_work(l));
+            let above_recent = &lines[prompt.saturating_sub(12)..prompt];
+            let has_above_work = above_recent.iter().any(|l| grok_row_shows_work(l));
+            has_box_bottom && has_idle_bar && !has_busy_bar && !has_above_work
+        }
         _ => false,
     }
 }
@@ -7687,9 +7851,9 @@ pub(crate) fn row_shows_work(row: &str) -> bool {
     let active = ACTIVE.get_or_init(|| {
         Regex::new(&format!(
             concat!(
-                r"(?i)esc(?:ape)? to (?:cancel|interrupt)|ctrl\+c to interrupt|",
+                r"(?i)esc(?:ape)? to (?:cancel|interrupt)|ctrl\+c to interrupt|ctrl\+c:cancel|",
                 r"{queued}",
-                r"|edit queued messages|↓ to manage|\b[1-9]\d* commands? still running\b",
+                r"|edit queued messages|↓ to manage|\b[1-9]\d* commands? still running\b|waiting for subagent|subagent running:|\[stop\]$",
                 // Non-prose spinner/helper glyphs always indicate active/helper rows:
                 r"|^\s*[⠁-⣿✶◯]+\s*(?:Working|Thinking|Considering|Running|Waiting|Generating|Agent\()",
                 // `•` and `●` also prefix ordinary assistant prose in Codex/Claude (e.g.
@@ -8159,7 +8323,8 @@ fn nudge_text_refused(cli: &str, screen: &str) -> bool {
     let prompt = screen.lines().rev().filter(|l| !l.trim().is_empty()).take(12).find(|l| cli_prompt_line(cli, l));
     let codex_draft = cli == "codex" && prompt.is_some_and(|l|
         !screen_has_empty_prompt(cli, l) && !l.trim_start().trim_start_matches('›').trim_start().starts_with("Ask Codex"));
-    nudge_danger(cli, screen) || codex_draft
+    let grok_draft = cli == "grok" && prompt.is_some_and(|l| !screen_has_empty_prompt(cli, l));
+    nudge_danger(cli, screen) || codex_draft || grok_draft
         || classify_screen(cli, screen).0 != "idle" && !agy_idle_except_bg(cli, screen)
 }
 
@@ -8567,6 +8732,19 @@ fn render_shell_command(
     if let Some(acc) = account {
         if !acc.unset_env.is_empty() {
             parts.push(format!("unset {}", acc.unset_env.join(" ")));
+        }
+        if peer.cli == "grok"
+            && !peer.env.contains_key("GROK_HOME")
+            && !acc.env.contains_key("GROK_HOME")
+        {
+            if let Some(ref pdir) = acc.profile_dir {
+                if !pdir.trim().is_empty() {
+                    parts.push(format!(
+                        "export GROK_HOME={}",
+                        shell_quote(&expand_env_value(pdir))
+                    ));
+                }
+            }
         }
         for (k, v) in &acc.env {
             parts.push(format!(
@@ -11512,5 +11690,144 @@ model = "gemini-4-neon-xhigh"
         assert_eq!(classify_screen("codex", idle).0, "idle");
         assert!(!nudge_danger("codex", idle));
         assert!(usage_read_screen("codex", idle).is_some());
+    }
+
+    #[test]
+    fn test_grok_screen_classification_idle_busy_subagents_and_draft() {
+        let idle = "\
+  dev ~/Developer/cuteafd                             33k / 300k │ [Dashboard]
+
+     ❯ Reply with just the single word OK.                          11:04 AM
+
+     OK                                                             11:04 AM
+
+     Worked for 4.3s
+
+  ╭──────────────────────────────────────────────────────────────────────────╮
+  │ ❯                                                                        │
+  ╰────────────────────────────────── Gemini Helium (high) · always-approve ─╯
+
+  Shift+Tab:mode  │  Ctrl+x:shortcuts                                [unified]
+";
+        assert_eq!(classify_screen("grok", idle).0, "idle");
+        assert!(screen_has_empty_prompt("grok", idle));
+        assert!(idle_footer_proven("grok", idle));
+        assert!(!nudge_text_refused("grok", idle));
+
+        let welcome_idle = "\
+  ╭──────────────────────────────────────────────────────────────────────────╮
+  │ ❯                                                                        │
+  ╰────────────────────────────────── Gemini Helium (high) · always-approve ─╯
+
+  grok-probe-dir ▾  Local ▾                       Grok Build  2.0.31 [unified]
+";
+        assert_eq!(classify_screen("grok", welcome_idle).0, "idle");
+        assert!(idle_footer_proven("grok", welcome_idle));
+
+        let busy = "\
+  dev ~/Developer/cuteafd                               0 / 300k │ [Dashboard]
+
+     ❯ Reply with just the single word OK.                          11:04 AM
+
+   ⠦ Waiting for response… 1.9s                                    1.9s [stop]
+
+  ╭──────────────────────────────────────────────────────────────────────────╮
+  │ ❯                                                                        │
+  ╰────────────────────────────────── Gemini Helium (high) · always-approve ─╯
+
+  Shift+Tab:mode  │  Ctrl+c:cancel  │  Ctrl+x:shortcuts              [unified]
+";
+        assert_eq!(classify_screen("grok", busy).0, "busy");
+        assert!(!idle_footer_proven("grok", busy));
+        assert!(nudge_text_refused("grok", busy));
+
+        let subagent_busy = "\
+  dev ~/Developer/cuteafd                             35k / 300k │ [Dashboard]
+     ◆ Subagent running: “Run sleep 5 and reply” (Gemini Helium High)
+   ⠧ Waiting for subagent… 4.9s                              15s ⇣35.4k [stop]
+   ▾ Subagents 1
+   ⁙ Subagent Run sleep 5 and reply                      Gemini Helium High 4s
+  ╭──────────────────────────────────────────────────────────────────────────╮
+  │ ❯                                                                        │
+  ╰────────────────────────────────── Gemini Helium (high) · always-approve ─╯
+  Shift+Tab:mode  │  Ctrl+c:cancel  │  Ctrl+x:shortcuts              [unified]
+";
+        assert_eq!(classify_screen("grok", subagent_busy).0, "busy");
+        assert!(!idle_footer_proven("grok", subagent_busy));
+
+        let draft = idle.replace(
+            "│ ❯                                                                        │",
+            "│ ❯ partial draft text                                                     │",
+        );
+        assert_eq!(classify_screen("grok", &draft).0, "idle");
+        assert!(!screen_has_empty_prompt("grok", &draft));
+        assert!(!idle_footer_proven("grok", &draft));
+        assert!(nudge_text_refused("grok", &draft));
+    }
+
+    #[test]
+    fn test_grok_launch_plan_flags_and_resume() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let grok_home = tmp.path().join("grok-home");
+        std::fs::create_dir_all(&grok_home).unwrap();
+        let trusted_dir = tmp.path().join("trusted-extra");
+        std::fs::create_dir_all(&trusted_dir).unwrap();
+        let untrusted_dir = tmp.path().join("untrusted-extra");
+        std::fs::create_dir_all(&untrusted_dir).unwrap();
+        std::fs::write(
+            grok_home.join("trusted_folders.toml"),
+            format!("[folders.\"{}\"]\ntrusted = true\n", trusted_dir.display()),
+        )
+        .unwrap();
+        let wt = repo.join("peerswarm.state/peers/grok/main");
+        std::fs::create_dir_all(&wt).unwrap();
+
+        let toml = format!(
+            r#"
+[project]
+name = "testproj"
+state_dir = "peerswarm.state"
+master = "grok"
+
+[peers.grok]
+cli = "grok"
+vendor = "xai"
+model = "gemini-helium"
+effort = "xhigh"
+plan_usd = 200
+yolo = true
+add_dirs = ["{}", "{}"]
+env = {{ GROK_HOME = "{}" }}
+"#,
+            trusted_dir.display(),
+            untrusted_dir.display(),
+            grok_home.display(),
+        );
+        std::fs::write(repo.join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(repo.clone()).unwrap();
+        let peer = ws.config.peers.get("grok").unwrap();
+        let mut sessions = SessionsStore::default();
+
+        let fresh_plan = build_launch_plan(&ws, "grok", peer, None, &mut sessions, true);
+        assert!(fresh_plan.argv.windows(2).any(|w| w == ["--session-id", &fresh_plan.session_id]));
+        assert!(fresh_plan.argv.windows(2).any(|w| w == ["-m", "gemini-helium"]));
+        assert!(fresh_plan.argv.windows(2).any(|w| w == ["--reasoning-effort", "xhigh"]));
+        assert!(fresh_plan.argv.iter().any(|a| a == "--always-approve"));
+        assert!(
+            fresh_plan.argv.windows(2).any(|w| w == ["--add-dir", &trusted_dir.display().to_string()]),
+            "argv={:?} trusted_dir={} wt={}",
+            fresh_plan.argv,
+            trusted_dir.display(),
+            fresh_plan.worktree
+        );
+        assert!(!fresh_plan.argv.iter().any(|a| a == &untrusted_dir.display().to_string()));
+
+        sessions.peers.insert("grok".into(), fresh_plan.session_id.clone());
+        let resumed_plan = build_launch_plan(&ws, "grok", peer, None, &mut sessions, false);
+        assert!(resumed_plan.resumed);
+        assert!(resumed_plan.argv.windows(2).any(|w| w == ["--resume", &fresh_plan.session_id]));
+        assert!(!resumed_plan.argv.iter().any(|a| a == "--add-dir"));
     }
 }

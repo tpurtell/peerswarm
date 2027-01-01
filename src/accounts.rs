@@ -299,6 +299,11 @@ fn switch_account_impl(
                 .ok()
                 .flatten()
                 .is_some();
+        } else if peer_cfg.cli == "grok" {
+            probed = usage::probe_grok_cli_usage_for_account(ws, conn, peer_id, &chosen_id)
+                .ok()
+                .flatten()
+                .is_some();
         }
         if !probed {
             std::thread::sleep(std::time::Duration::from_secs(7));
@@ -813,6 +818,19 @@ fn resolve_outgoing_transcript_fallback(
             }
             None
         }
+        "grok" => {
+            let from_acc = peer_cfg.find_account(from_account);
+            let grok_home = usage::grok_profile_dir_for_account(&home, peer_cfg, from_acc.as_ref());
+            let sid = outgoing_sid
+                .map(str::to_string)
+                .or_else(|| usage::resolve_grok_live_root_session_id_in(&grok_home, ws, peer_id))?;
+            let path = grok_home
+                .join("agent-host")
+                .join("sessions")
+                .join(&sid)
+                .join("session.sqlite");
+            path.is_file().then(|| path.display().to_string())
+        }
         _ => None,
     }
 }
@@ -852,6 +870,15 @@ pub(crate) fn capture_switch_handoff(
             let from_acc = peer_cfg.find_account(from_account);
             let prof_dir = usage::agy_profile_dir_for_account(&home, from_acc.as_ref());
             outgoing_session_id = usage::resolve_agy_live_root_session_id_in(&prof_dir, ws, peer_id);
+        }
+    } else if outgoing_session_id.is_none() && cli == "grok" {
+        if let Some(peer_cfg) = ws.config.peers.get(peer_id) {
+            let home = std::env::var("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from("/root"));
+            let from_acc = peer_cfg.find_account(from_account);
+            let grok_home = usage::grok_profile_dir_for_account(&home, peer_cfg, from_acc.as_ref());
+            outgoing_session_id = usage::resolve_grok_live_root_session_id_in(&grok_home, ws, peer_id);
         }
     }
 

@@ -1488,9 +1488,9 @@ pub struct GcConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerConfig {
-    /// Adapter type: "agy", "claude", "codex", or "custom"
+    /// Adapter type: "agy", "claude", "codex", "grok", or "custom"
     pub cli: String,
-    /// Vendor label: "google", "anthropic", "openai", etc.
+    /// Vendor label: "google", "anthropic", "openai", "xai", etc.
     pub vendor: String,
     /// Executable path or command name (defaults to `cli`)
     pub executable: Option<String>,
@@ -2615,9 +2615,9 @@ fn validate_config(cfg: &Config) -> Result<()> {
         );
     }
     for (id, peer) in &cfg.peers {
-        if !matches!(peer.cli.as_str(), "agy" | "claude" | "codex" | "custom") {
+        if !matches!(peer.cli.as_str(), "agy" | "claude" | "codex" | "grok" | "custom") {
             bail!(
-                "peer '{}' has unsupported cli '{}' (expected agy, claude, codex, or custom)",
+                "peer '{}' has unsupported cli '{}' (expected agy, claude, codex, grok, or custom)",
                 id,
                 peer.cli
             );

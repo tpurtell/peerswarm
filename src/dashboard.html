@@ -25,7 +25,7 @@
     --crit: #fda4af; --crit-bg: rgba(244,63,94,0.18); --crit-solid: #e11d48;
     --viol: #c4b5fd; --viol-bg: rgba(167,139,250,0.16);
     --mute-bg: rgba(148,163,184,0.14);
-    --p-google: #38bdf8; --p-anthropic: #f59e0b; --p-openai: #10b981; --p-other: #a78bfa;
+    --p-google: #38bdf8; --p-anthropic: #f59e0b; --p-openai: #10b981; --p-xai: #a78bfa; --p-other: #a78bfa;
     --bar: #060a14; --bar-tx: #f1f5f9; --bar-tx2: #b6c2d4; --bar-line: rgba(148,163,184,0.20);
     --shadow: 0 10px 30px rgba(0,0,0,0.35);
     --mono: ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace;
@@ -46,7 +46,7 @@
       --crit: #9f1239; --crit-bg: rgba(225,29,72,0.10); --crit-solid: #be123c;
       --viol: #5b21b6; --viol-bg: rgba(124,58,237,0.10);
       --mute-bg: rgba(15,23,42,0.07);
-      --p-google: #0284c7; --p-anthropic: #d97706; --p-openai: #059669; --p-other: #7c3aed;
+      --p-google: #0284c7; --p-anthropic: #d97706; --p-openai: #059669; --p-xai: #7c3aed; --p-other: #7c3aed;
       --shadow: 0 8px 24px rgba(15,23,42,0.10);
     }
   }
@@ -61,7 +61,7 @@
     --crit: #9f1239; --crit-bg: rgba(225,29,72,0.10); --crit-solid: #be123c;
     --viol: #5b21b6; --viol-bg: rgba(124,58,237,0.10);
     --mute-bg: rgba(15,23,42,0.07);
-    --p-google: #0284c7; --p-anthropic: #d97706; --p-openai: #059669; --p-other: #7c3aed;
+    --p-google: #0284c7; --p-anthropic: #d97706; --p-openai: #059669; --p-xai: #7c3aed; --p-other: #7c3aed;
     --shadow: 0 8px 24px rgba(15,23,42,0.10);
   }
 
@@ -1717,12 +1717,12 @@ function aiSource(sm) {
   const n = smNorm(sm);
   return n ? `<div class="t3">${aiMark(n)} ${esc(n.model)}${n.source ? ' · from ' + esc(n.source) : ''}</div>` : '';
 }
-const PEER_HEX = { google: '#38bdf8', agy: '#38bdf8', anthropic: '#f59e0b', claude: '#f59e0b', openai: '#10b981', codex: '#10b981', default: '#a78bfa' };
+const PEER_HEX = { google: '#38bdf8', agy: '#38bdf8', anthropic: '#f59e0b', claude: '#f59e0b', openai: '#10b981', codex: '#10b981', xai: '#a78bfa', grok: '#a78bfa', default: '#a78bfa' };
 function peerOf(id) { return (SNAP?.peers || []).find(p => p.id === id) || null; }
 function peerHex(id, vendor) { vendor = vendor || peerOf(id)?.vendor; return PEER_HEX[vendor] || PEER_HEX[id] || PEER_HEX.default; }
 function pvar(id) {
-  const v = peerOf(id)?.vendor || ({ agy: 'google', claude: 'anthropic', codex: 'openai' })[id];
-  return v === 'google' ? 'var(--p-google)' : v === 'anthropic' ? 'var(--p-anthropic)' : v === 'openai' ? 'var(--p-openai)' : 'var(--p-other)';
+  const v = peerOf(id)?.vendor || ({ agy: 'google', claude: 'anthropic', codex: 'openai', grok: 'xai' })[id];
+  return v === 'google' ? 'var(--p-google)' : v === 'anthropic' ? 'var(--p-anthropic)' : v === 'openai' ? 'var(--p-openai)' : v === 'xai' ? 'var(--p-xai)' : 'var(--p-other)';
 }
 // A coordinator's name is a tap target everywhere: it opens the coordinator view.
 function pn(id) {
@@ -5801,7 +5801,7 @@ function budgetAdvice() {
   }
   return out;
 }
-const READ_FROM = { usage_cmd: 'from /usage', claude_cache: 'from Claude cache', standby_probe: 'from standby probe', status_bar: 'from the status bar', jsonl: 'from the session log', manual: 'entered by hand' };
+const READ_FROM = { usage_cmd: 'from /usage', grok_usage_json: 'from grok usage', agy_usage_json: 'from agy usage', claude_cache: 'from Claude cache', standby_probe: 'from standby probe', status_bar: 'from the status bar', jsonl: 'from the session log', manual: 'entered by hand' };
 function readFrom(a) { return Object.hasOwn(READ_FROM, a.source || '') ? READ_FROM[a.source] : 'from the server'; }
 function wasText(w) { // what a window's last reading said, for a value that is old or from before a reset
   if (w.was == null) return '';
