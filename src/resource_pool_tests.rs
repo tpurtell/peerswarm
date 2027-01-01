@@ -10700,5 +10700,54 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             msg.contains("corrupt pool_allow_json on ticket #50"),
             "expected explicit corrupt pool_allow_json error, got: {msg}"
         );
+
+        // 6. Review #6211 nit fixes (`fix_probe.diff`):
+        // 6a. `kept_unrestricted` non-empty must keep allowlisted waiter (#10) alive so
+        //     unbounded `cassowary` (#12) cannot slip past `gpu1+sparks:7` (#11).
+        let mut al6a = HashMap::new();
+        insert_alloc(&mut al6a, 1, "gpu0", vec![0]);
+        insert_alloc(&mut al6a, 2, "gpu1", vec![0]);
+        let held6a = vec![held_t(1, &["gpu0"], Some(1800.0)), held_t(2, &["gpu1"], Some(2400.0))];
+        let k6a = q(12, &["cassowary"], None);
+        let q6a = vec![
+            with_allow(q(10, &["gpu0", "sparks:1"], None), "sparks", &["kakapo"]),
+            q(11, &["gpu1", "sparks:7"], None),
+            k6a.clone(),
+        ];
+        assert!(
+            eval(&k6a, &held6a, &q6a, &al6a).is_none(),
+            "review #6211 nit: allowlisted waiter must stay active when kept_unrestricted is non-empty"
+        );
+
+        // 6b. When fewer unnamed hosts are free than `count` and no allowlist applies,
+        //     take candidates in order (unnamed hosts first, named ones last).
+        let mut al6b = HashMap::new();
+        insert_alloc(&mut al6b, 1, "dodo", vec![0]);
+        insert_alloc(&mut al6b, 1, "gpu0", vec![0]);
+        insert_alloc(&mut al6b, 1, "export-mem", vec![0]);
+        let held6b = vec![held_t(1, &["dodo", "gpu0", "export-mem"], Some(h))];
+        let k6b = q(14, &["sparks:4"], Some(600));
+        let q6b = vec![
+            q(10, &["gpu0", "cassowary", "rhea"], None),
+            q(11, &["export-mem", "kakapo"], None),
+            q(12, &["export-mem", "moa"], None),
+            q(13, &["gpu0", "sparks:3"], None),
+            k6b.clone(),
+        ];
+        let g6b = eval(&k6b, &held6b, &q6b, &al6b)
+            .expect("sparks:4 --max-run 600 must backfill in review #6211 nit 6b");
+        for unnamed in ["emu", "kiwi", "ostrich"] {
+            assert!(
+                g6b.0.contains(&unnamed.to_string()),
+                "expected unnamed host {unnamed} before named hosts, got: {:?}",
+                g6b.0
+            );
+        }
+        assert_eq!(g6b.0.len(), 4);
+        assert!(
+            !g6b.0.contains(&"cassowary".to_string()) && !g6b.0.contains(&"kakapo".to_string()),
+            "must not prefer dual-use named hosts ahead of unnamed/dedicated hosts: {:?}",
+            g6b.0
+        );
     }
 }

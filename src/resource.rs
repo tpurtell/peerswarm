@@ -6348,7 +6348,7 @@ fn active_older_pool_waiters_for<'a>(
                 .collect();
             let before = max_older_pool_demand_served(&cap1_plus_touched, &demands);
             let after = max_older_pool_demand_served(&cap1_avail, &demands);
-            if after >= before {
+            if after >= before && kept_unrestricted.is_empty() {
                 allowlisted.clear();
             } else {
                 allowlisted_kept = true;
@@ -6672,12 +6672,20 @@ fn evaluate_grant_eligibility_core(
         } else {
             &cand_names
         };
-        let picked_members = pick_pool_members_preserving_matching(
-            search_cands,
-            count,
-            &avail_before_pick,
-            &pick_demands,
-        );
+        // Not enough unnamed hosts: take all of them first (`candidates` lists them first), named ones last.
+        let picked_members = if unpinned_cand_names.len() < count
+            && k_pool_allow.is_empty()
+            && pick_demands.iter().all(|d| d.allow.is_none())
+        {
+            cand_names.iter().copied().take(count).collect()
+        } else {
+            pick_pool_members_preserving_matching(
+                search_cands,
+                count,
+                &avail_before_pick,
+                &pick_demands,
+            )
+        };
         for member in picked_members {
             let cap = ws.resource_capacity(member);
             let used = used_slots_by_res.get(member);
