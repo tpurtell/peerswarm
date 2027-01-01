@@ -7627,7 +7627,7 @@ fn release_ticket_once_inner(
     seq: i64,
     clear_teardown_fence_for_pid: Option<i64>,
     guard_durable_cancel_for_pid: Option<i64>,
-    ws_for_partial_policy: Option<&Workspace>,
+    _ws_for_partial_policy: Option<&Workspace>,
 ) -> Result<OrdinaryReleaseOutcome> {
     struct TicketReleaseRow {
         state: String,
@@ -7704,33 +7704,23 @@ fn release_ticket_once_inner(
         }
         if is_provisional_teardown || fence_reason.as_deref().is_none_or(|r| r.trim().is_empty()) {
             if has_partial_release {
-                let must_preserve = match ws_for_partial_policy {
-                    None => true,
-                    Some(ws) => partial_release_touches_fail_closed_in_tx(ws, &tx, seq),
-                };
-                if must_preserve {
-                    // Never delete an unresolved fail-closed partial-release reservation or its
-                    // allocations during final release (Review #6148 [BLOCKER 3]); preserve
-                    // everything and fence until the pending drop settles or operator recovery
-                    // clears it.
-                    tx.execute(
-                        "UPDATE resource_tickets
-                            SET release_by_epoch = NULL,
-                                fence_reason = ?1
-                          WHERE seq = ?2 AND state = 'held' AND pid = ?3",
-                        params![
-                            "unresolved partial release reservation remained active during teardown",
-                            seq,
-                            expected_pid,
-                        ],
-                    )?;
-                    tx.commit()?;
-                    return Ok(OrdinaryReleaseOutcome::PreservedActivePartialRelease);
-                }
+                // Never delete an unresolved partial-release reservation or its allocations during
+                // final release, regardless of lock fail-closed policy (Review #6148/#6153
+                // [BLOCKER 3]): explicit `--container` creates a reservation even on ordinary
+                // remote build locks such as `maxq-build`.
                 tx.execute(
-                    "DELETE FROM resource_partial_releases WHERE ticket_seq = ?1",
-                    params![seq],
+                    "UPDATE resource_tickets
+                        SET release_by_epoch = NULL,
+                            fence_reason = ?1
+                      WHERE seq = ?2 AND state = 'held' AND pid = ?3",
+                    params![
+                        "unresolved partial release reservation remained active during teardown",
+                        seq,
+                        expected_pid,
+                    ],
                 )?;
+                tx.commit()?;
+                return Ok(OrdinaryReleaseOutcome::PreservedActivePartialRelease);
             }
             reparent_nested_children_raw(&tx, seq)?;
             tx.execute(
@@ -7828,43 +7818,6 @@ fn release_ticket_once_inner(
     )?;
     tx.commit()?;
     Ok(OrdinaryReleaseOutcome::ReleasedOrPreserved)
-}
-
-/// Return `true` when `seq` has a `resource_partial_releases` row whose JSON is corrupt or whose
-/// dropping/allocated resources include any fail-closed resource.
-fn partial_release_touches_fail_closed_in_tx(
-    ws: &Workspace,
-    tx: &rusqlite::Transaction<'_>,
-    seq: i64,
-) -> bool {
-    let raw: Option<String> = tx
-        .query_row(
-            "SELECT dropping_resources_json FROM resource_partial_releases WHERE ticket_seq = ?1",
-            params![seq],
-            |r| r.get(0),
-        )
-        .optional()
-        .ok()
-        .flatten();
-    let Some(raw) = raw else {
-        return false;
-    };
-    let Ok(dropping) = serde_json::from_str::<Vec<String>>(&raw) else {
-        return true;
-    };
-    let db_fail_closed = load_db_fail_closed_policy(tx);
-    if dropping
-        .iter()
-        .any(|r| resource_requires_fail_closed_teardown_with_policy(ws, &db_fail_closed, r))
-    {
-        return true;
-    }
-    let Ok(allocs) = load_ticket_allocations_map_in_tx(tx, seq) else {
-        return true;
-    };
-    allocs
-        .keys()
-        .any(|r| resource_requires_fail_closed_teardown_with_policy(ws, &db_fail_closed, r))
 }
 
 fn release_ticket_with_budget_inner(
@@ -9898,7 +9851,12 @@ fn verify_and_stop_workload_teardown_with_tools(
             .retired_containers
             .iter()
             .any(|rc| rc.name == trimmed_ctr && rc.ssh_host.as_deref() == ssh_host);
-        let bound_res_dropped = bound_res.is_some_and(|r| !ctx.allocated_slots.contains_key(r));
+        // Check against `ctx.resources` (not `ctx.allocated_slots`): owning tickets populate
+        // `ctx.resources` from remaining allocations after partial drops, while undropped nested
+        // pass-through holds carry their granted resources in `ctx.resources` with empty own
+        // `allocated_slots` (Review #6153 [BLOCKER 1]).
+        let bound_res_dropped =
+            bound_res.is_some_and(|r| !ctx.resources.iter().any(|live| live == r));
         if !retired && !bound_res_dropped {
             if let Err(err) = stop_and_confirm_container(
                 container,
@@ -9968,7 +9926,21 @@ fn verify_and_stop_workload_teardown_with_tools(
         }
     }
 
-    if ctx.escalated_sigkill || ctx.has_pending_partial_release {
+    let is_remote_resource = |r: &str| {
+        r == "sparks"
+            || resource_owner_host(ws, r).is_some()
+            || ws
+                .config
+                .resources
+                .definitions
+                .get(r)
+                .is_some_and(|d| !d.hosts.is_empty())
+            || (db_fail_closed.matches(r)
+                && !ws.config.resources.definitions.contains_key(r)
+                && !r.starts_with("gpu")
+                && r != "export-mem")
+    };
+    if ctx.escalated_sigkill {
         let mut seen_res: HashSet<&str> = HashSet::new();
         let remote_fail_closed: Vec<&str> = ctx
             .allocated_slots
@@ -9977,33 +9949,38 @@ fn verify_and_stop_workload_teardown_with_tools(
             .map(String::as_str)
             .filter(|r| seen_res.insert(*r))
             .filter(|r| {
-                if !resource_requires_fail_closed_teardown_with_policy(ws, &db_fail_closed, r) {
-                    return false;
-                }
-                let known_remote = *r == "sparks"
-                    || resource_owner_host(ws, r).is_some()
-                    || ws
-                        .config
-                        .resources
-                        .definitions
-                        .get(*r)
-                        .is_some_and(|d| !d.hosts.is_empty());
-                let unknown_db_fail_closed_nonlocal = db_fail_closed.matches(*r)
-                    && !ws.config.resources.definitions.contains_key(*r)
-                    && !r.starts_with("gpu")
-                    && *r != "export-mem";
-                known_remote || unknown_db_fail_closed_nonlocal
+                resource_requires_fail_closed_teardown_with_policy(ws, &db_fail_closed, r)
+                    && is_remote_resource(r)
             })
             .collect();
         if !remote_fail_closed.is_empty() {
+            errors.push(format!(
+                "lease holding remote fail-closed resource(s) [{}] required SIGKILL escalation; remote worker teardown cannot be confirmed",
+                remote_fail_closed.join(", ")
+            ));
+        }
+    }
+    if ctx.has_pending_partial_release {
+        // Pending partial release on ANY remote resource (including non-fail-closed remote build
+        // locks such as `maxq-build` with explicit `--container`, Review #6148/#6153 [BLOCKER 3]):
+        // never skip remote verification just because `escalated_sigkill == false` or
+        // `fail_closed_teardown == false`.
+        let mut seen_res: HashSet<&str> = HashSet::new();
+        let remote_pending: Vec<&str> = ctx
+            .resources
+            .iter()
+            .chain(ctx.pending_partial_drop_resources.iter())
+            .map(String::as_str)
+            .filter(|r| seen_res.insert(*r))
+            .filter(|r| is_remote_resource(r))
+            .collect();
+        if !remote_pending.is_empty() {
             if ctx.escalated_sigkill {
                 errors.push(format!(
-                    "lease holding remote fail-closed resource(s) [{}] required SIGKILL escalation; remote worker teardown cannot be confirmed",
-                    remote_fail_closed.join(", ")
+                    "lease has active pending partial release on remote resource(s) [{}] and required SIGKILL escalation; remote worker teardown cannot be confirmed",
+                    remote_pending.join(", ")
                 ));
             } else {
-                // Pending partial release on remote fail-closed resources (Review #6148 [BLOCKER 3]):
-                // never skip remote verification just because `escalated_sigkill == false`.
                 let bound_ident = resolve_ticket_bound_job_container_identity(conn, ctx.ticket_seq);
                 let bound_probe = bound_ident.as_ref().and_then(|ident| {
                     let jid = ident.job_id.filter(|&id| id > 0).unwrap_or(0);
@@ -10016,7 +9993,7 @@ fn verify_and_stop_workload_teardown_with_tools(
                 });
                 let mut probed_hosts: BTreeSet<String> = BTreeSet::new();
                 let mut unverified_no_host: Vec<&str> = Vec::new();
-                for r in &remote_fail_closed {
+                for r in &remote_pending {
                     if let Some(host) = resource_owner_host(ws, r) {
                         probed_hosts.insert(host);
                     } else {
@@ -10025,7 +10002,7 @@ fn verify_and_stop_workload_teardown_with_tools(
                 }
                 if !unverified_no_host.is_empty() {
                     errors.push(format!(
-                        "lease has active pending partial release on remote fail-closed resource(s) [{}]; remote teardown cannot be confirmed",
+                        "lease has active pending partial release on remote resource(s) [{}]; remote teardown cannot be confirmed",
                         unverified_no_host.join(", ")
                     ));
                 }
@@ -10056,8 +10033,8 @@ fn verify_and_stop_workload_teardown_with_tools(
                         }
                     } else {
                         errors.push(format!(
-                            "{host}: lease has active pending partial release on remote fail-closed resource(s) [{}]; remote teardown cannot be confirmed without ticket-bound job identity",
-                            remote_fail_closed.join(", ")
+                            "{host}: lease has active pending partial release on remote resource(s) [{}]; remote teardown cannot be confirmed without ticket-bound job identity",
+                            remote_pending.join(", ")
                         ));
                     }
                 }
@@ -10449,35 +10426,28 @@ fn finalize_teardown_or_fence<F>(
             "corrupt resource_partial_releases reservation observed during teardown".to_string(),
         );
     } else if let Some(ref pending) = snap.pending_partial_release {
-        // Re-check whether a pending drop on any fail-closed resource settled while teardown
-        // verification ran. If it is still active (e.g. remote SSH stop blocked/in-flight), never
-        // clear the reservation or allocations (Review #6148 [BLOCKER 3]).
-        let db_fail_closed = load_db_fail_closed_policy(conn);
-        let touches_fail_closed = pending
-            .dropping_resources
-            .iter()
-            .chain(snap.resources.iter())
-            .any(|r| resource_requires_fail_closed_teardown_with_policy(ws, &db_fail_closed, r));
-        if touches_fail_closed {
-            let still_active: std::result::Result<bool, rusqlite::Error> = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM resource_partial_releases WHERE ticket_seq = ?1)",
-                params![seq],
-                |r| r.get(0),
-            );
-            match still_active {
-                Ok(true) => {
-                    fence_reasons.push(format!(
-                        "unresolved partial release reservation (token {}) remained active during teardown",
-                        pending.token
-                    ));
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    fence_reasons.push(format!(
-                        "failed re-checking partial release reservation (token {}) during teardown: {err}",
-                        pending.token
-                    ));
-                }
+        // Re-check whether a pending drop settled while teardown verification ran. If it is
+        // still active (e.g. remote SSH stop blocked/in-flight, including on non-fail-closed
+        // locks with explicit `--container` such as `maxq-build`), never clear the reservation
+        // or allocations regardless of lock policy (Review #6148/#6153 [BLOCKER 3]).
+        let still_active: std::result::Result<bool, rusqlite::Error> = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM resource_partial_releases WHERE ticket_seq = ?1)",
+            params![seq],
+            |r| r.get(0),
+        );
+        match still_active {
+            Ok(true) => {
+                fence_reasons.push(format!(
+                    "unresolved partial release reservation (token {}) remained active during teardown",
+                    pending.token
+                ));
+            }
+            Ok(false) => {}
+            Err(err) => {
+                fence_reasons.push(format!(
+                    "failed re-checking partial release reservation (token {}) during teardown: {err}",
+                    pending.token
+                ));
             }
         }
     }

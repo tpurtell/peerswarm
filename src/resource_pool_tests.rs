@@ -6180,6 +6180,15 @@ exit 0"#,
                             ctx.resources.to_vec(),
                             ctx.allocated_slots.clone(),
                         ));
+                        if send_sigterm {
+                            // Simulate the local `build` partial-release drop settling during
+                            // teardown so final release proceeds cleanly (unresolved partial
+                            // releases now stay preserved regardless of lock policy).
+                            let _ = c.execute(
+                                "DELETE FROM resource_partial_releases WHERE ticket_seq = ?1 AND token = 'tok-hold-sig'",
+                                params![ctx.ticket_seq],
+                            );
+                        }
                         verify_and_stop_workload_teardown_with_tools(w, c, ctx, &tools_w)
                     },
                 )
@@ -8119,13 +8128,15 @@ exit 0"#,
         assert!(allocs_map(&conn, seq_b).contains_key("ostrich"));
         assert!(allocs_map(&conn, seq_b).contains_key("build"));
 
-        // Part C: direct race in `release_ticket_after_confirmed_teardown` also preserves reservation + allocs.
+        // Part C: direct race in production `Some(&ws)` release path also preserves reservation + allocs.
         conn.execute(
             "UPDATE resource_tickets SET fenced_job_id = NULL, fence_reason = ?1 WHERE seq = ?2",
             params![TEARDOWN_IN_PROGRESS_FENCE, seq_b],
         )
         .unwrap();
-        let outcome = release_ticket_after_confirmed_teardown(&mut conn, seq_b, my_pid).unwrap();
+        let outcome =
+            release_ticket_after_confirmed_teardown_with_ws(Some(&ws), &mut conn, seq_b, my_pid)
+                .unwrap();
         assert_eq!(outcome, OrdinaryReleaseOutcome::PreservedActivePartialRelease);
         assert_eq!(
             partial_release_token(&conn, seq_b).as_deref(),
@@ -8133,6 +8144,187 @@ exit 0"#,
         );
         assert!(allocs_map(&conn, seq_b).contains_key("ostrich"));
         manual_release(&mut conn, seq_b, true).unwrap();
+
+        // Part D (Review #6153 [BLOCKER 3]): non-fail-closed remote build lock `maxq-build,build`
+        // with explicit `--container worker` and an active pending drop reservation MUST verify
+        // remote teardown, fence on unresolved reservation, and preserve reservation + allocations
+        // on the production `Some(&ws)` release path even when mock `ssh` reports `CLEAR`.
+        let maxq_toml = ROCE_8SPARK_RELEASE_BUILD_TOML
+            .replace(
+                "\"build\", \"export-mem\"",
+                "\"maxq-build\", \"build\", \"export-mem\"",
+            )
+            .replace(
+                "[resources.definitions.build]",
+                "[resources.definitions.maxq-build]\ncapacity = 1\nssh_host = \"maxq\"\nfail_closed_teardown = false\n\n[resources.definitions.build]",
+            );
+        assert!(maxq_toml.contains("[resources.definitions.maxq-build]"));
+        let (_tmp_m, ws_m, mut conn_m) = setup_ws(&maxq_toml, true);
+        assert!(!workspace_resource_requires_fail_closed_teardown(&ws_m, "maxq-build"));
+        let _ = std::fs::remove_file(&ssh_log);
+        conn_m
+            .execute(
+                "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at)
+                 VALUES (556, 'stalled-maxq-drop', 'ps-j556.service', 'local', 'grok', '/tmp', '[\"maxq-build\",\"build\"]', 'sleep 60', '/tmp/556.log', '/tmp/556.exit', 'running', '2027-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        let rf_m = mock_tmp.path().join("hold-maxq.json");
+        let sig_m = Arc::new(AtomicI32::new(0));
+        let sig_m_w = Arc::clone(&sig_m);
+        let ws_m_w = ws_m.clone();
+        let rf_m_w = rf_m.clone();
+        let tools_m = tools.clone();
+        let handle_m = thread::spawn(move || {
+            let mut c = open_workspace_db(&ws_m_w).unwrap();
+            hold_locks_with_teardown(
+                &ws_m_w,
+                &mut c,
+                HoldOptions {
+                    locks: lock_vec(&["maxq-build", "build"]),
+                    pool: None,
+                    prefer: None,
+                    fallback: Vec::new(),
+                    probe_ssh: false,
+                    exclusive: false,
+                    wait_secs: 5,
+                    wait_deadline: None,
+                    max_run_secs: None,
+                    stop_grace_secs: 2,
+                    is_gate: false,
+                    ready_file: Some(&rf_m_w),
+                    container: Some("worker"),
+                    owner: "grok",
+                    task: None,
+                    branch: None,
+                    sha: None,
+                    wait_fenced: false,
+                    allow_drained: false,
+                },
+                &sig_m_w,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                |w, cc, ctx| verify_and_stop_workload_teardown_with_tools(w, cc, ctx, &tools_m),
+            )
+            .unwrap()
+        });
+        let dl_m = Instant::now() + Duration::from_secs(5);
+        while !rf_m.exists() {
+            assert!(Instant::now() < dl_m, "timed out waiting for hold-maxq ready file");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let grant_m: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&rf_m).unwrap()).unwrap();
+        let seq_m = grant_m["ticket_seq"].as_i64().unwrap();
+        conn_m
+            .execute(
+                "UPDATE resource_tickets SET job_id = 556 WHERE seq = ?1",
+                params![seq_m],
+            )
+            .unwrap();
+        conn_m
+            .execute(
+                "INSERT INTO resource_partial_releases
+                    (ticket_seq, token, dropping_resources_json, caller_pid, caller_pid_start_ticks, started_at)
+                 VALUES (?1, 'tok-stalled-maxq', '[\"maxq-build\"]', ?2, ?3, '2027-01-01T00:00:00Z')",
+                params![seq_m, my_pid, my_ticks],
+            )
+            .unwrap();
+        sig_m.store(libc::SIGTERM, Ordering::SeqCst);
+        let _ = handle_m.join().unwrap();
+        let slog_m = std::fs::read_to_string(&ssh_log).unwrap_or_default();
+        assert!(
+            slog_m.contains("maxq") && slog_m.contains("PEERSWARM_DOCKER_TEARDOWN"),
+            "remote verification MUST NOT be skipped on non-fail-closed maxq-build with pending drop: {slog_m}"
+        );
+        let (st_m, _, fence_m) = ticket_state(&conn_m, seq_m);
+        assert_eq!(st_m, "held", "maxq-build ticket must remain held while drop is unresolved");
+        assert!(
+            fence_m
+                .as_deref()
+                .unwrap_or("")
+                .contains("unresolved partial release reservation"),
+            "unexpected fence_reason on maxq-build: {fence_m:?}"
+        );
+        assert_eq!(
+            partial_release_token(&conn_m, seq_m).as_deref(),
+            Some("tok-stalled-maxq")
+        );
+        assert!(allocs_map(&conn_m, seq_m).contains_key("maxq-build"));
+        assert!(allocs_map(&conn_m, seq_m).contains_key("build"));
+
+        // Direct production `Some(&ws_m)` release call must also preserve reservation + allocs.
+        conn_m
+            .execute(
+                "UPDATE resource_tickets SET fenced_job_id = NULL, fence_reason = ?1 WHERE seq = ?2",
+                params![TEARDOWN_IN_PROGRESS_FENCE, seq_m],
+            )
+            .unwrap();
+        let outcome_m =
+            release_ticket_after_confirmed_teardown_with_ws(Some(&ws_m), &mut conn_m, seq_m, my_pid)
+                .unwrap();
+        assert_eq!(
+            outcome_m,
+            OrdinaryReleaseOutcome::PreservedActivePartialRelease
+        );
+        assert_eq!(
+            partial_release_token(&conn_m, seq_m).as_deref(),
+            Some("tok-stalled-maxq")
+        );
+        assert!(allocs_map(&conn_m, seq_m).contains_key("maxq-build"));
+        assert!(allocs_map(&conn_m, seq_m).contains_key("build"));
+
+        // Jobless `maxq-build,build` with active pending drop via `finalize_teardown_or_fence`
+        // refuses without skipping remote verification and preserves reservation + allocs.
+        let _ = std::fs::remove_file(&ssh_log);
+        conn_m
+            .execute(
+                "UPDATE resource_tickets SET job_id = NULL, fenced_job_id = NULL, fence_reason = NULL WHERE seq = ?1",
+                params![seq_m],
+            )
+            .unwrap();
+        finalize_teardown_or_fence(
+            &ws_m,
+            &mut conn_m,
+            TeardownSpec {
+                ticket_seq: seq_m,
+                owner_pid: my_pid,
+                owner: "grok",
+                container: Some("worker"),
+                container_binding: Some(ContainerBinding {
+                    resource: Some("maxq-build"),
+                    ssh_host: Some("maxq"),
+                }),
+                escalated_sigkill: false,
+                overran: false,
+                signaled: true,
+                verify_budget: Duration::from_secs(2),
+                extra_fence_reason: None,
+            },
+            |w, cc, ctx| verify_and_stop_workload_teardown_with_tools(w, cc, ctx, &tools),
+        );
+        let slog_jobless = std::fs::read_to_string(&ssh_log).unwrap_or_default();
+        assert!(
+            !slog_jobless.contains("PEERSWARM_DOCKER_TEARDOWN"),
+            "jobless maxq-build pending drop must not probe with empty/unrelated job identity: {slog_jobless}"
+        );
+        let (st_mj, _, fence_mj) = ticket_state(&conn_m, seq_m);
+        assert_eq!(st_mj, "held");
+        assert!(
+            fence_mj
+                .as_deref()
+                .unwrap_or("")
+                .contains("unresolved partial release reservation")
+                && fence_mj.as_deref().unwrap_or("").contains("maxq-build"),
+            "unexpected jobless maxq-build fence_reason: {fence_mj:?}"
+        );
+        assert_eq!(
+            partial_release_token(&conn_m, seq_m).as_deref(),
+            Some("tok-stalled-maxq")
+        );
+        assert!(allocs_map(&conn_m, seq_m).contains_key("maxq-build"));
+        assert!(allocs_map(&conn_m, seq_m).contains_key("build"));
+        manual_release(&mut conn_m, seq_m, true).unwrap();
     }
 
     #[test]
@@ -8560,6 +8752,79 @@ esac"#,
         assert!(stops.contains(&cid_b), "expected stop by immutable ID, got: {stops}");
         assert!(!stops.contains("worker"), "must not stop by bare name, got: {stops}");
         manual_release(&mut conn, g_own.ticket_seq, true).unwrap();
+
+        // Part E (Review #6153 [BLOCKER 1]): Undropped nested pass-through hold (zero own
+        // `resource_allocations` rows) MUST still stop `--container worker` on TERM and timeout.
+        let (my_pid, my_ticks) = current_pid_and_ticks();
+        let g_parent = acquire_now(&ws, &mut conn, &["gpu0", "ostrich", "build"], false, "grok", "parent-gate");
+        conn.execute(
+            "UPDATE resource_tickets SET is_gate = 1 WHERE seq = ?1",
+            params![g_parent.ticket_seq],
+        )
+        .unwrap();
+        for (signaled, overran, use_remote) in [
+            (true, false, false),
+            (false, true, false),
+            (true, false, true),
+        ] {
+            let _ = std::fs::remove_file(&docker_stop_log);
+            let _ = std::fs::remove_file(&ssh_stop_log);
+            let nested_res = if use_remote { "ostrich" } else { "gpu0" };
+            let nested_host = if use_remote { Some("ostrich") } else { None };
+            let nested_json = serde_json::to_string(&vec![nested_res]).unwrap();
+            let nested_seq: i64 = conn
+                .query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM resource_tickets", [], |r| r.get(0))
+                .unwrap();
+            conn.execute(
+                "INSERT INTO resource_tickets
+                    (seq, resources_json, granted_resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, enclosing_gate_seq, created_at, granted_at)
+                 VALUES (?1, ?2, ?2, 0, 0, 'held', ?3, ?4, 'grok', 'nested-hold', ?5, '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
+                params![nested_seq, nested_json, my_pid, my_ticks, g_parent.ticket_seq],
+            )
+            .unwrap();
+            assert!(
+                allocs_map(&conn, nested_seq).is_empty(),
+                "nested pass-through ticket must have zero own resource_allocations"
+            );
+            std::fs::write(&b_worker_marker, "1").unwrap();
+            std::fs::write(&state_ticket, nested_seq.to_string()).unwrap();
+            std::fs::write(&state_ws, &ws_id).unwrap();
+            finalize_teardown_or_fence(
+                &ws,
+                &mut conn,
+                TeardownSpec {
+                    ticket_seq: nested_seq,
+                    owner_pid: my_pid,
+                    owner: "grok",
+                    container: Some("worker"),
+                    container_binding: Some(ContainerBinding {
+                        resource: Some(nested_res),
+                        ssh_host: nested_host,
+                    }),
+                    escalated_sigkill: false,
+                    overran,
+                    signaled,
+                    verify_budget: Duration::from_millis(250),
+                    extra_fence_reason: None,
+                },
+                |w, cc, ctx| verify_and_stop_workload_teardown_with_tools(w, cc, ctx, &tools),
+            );
+            if use_remote {
+                let rstops = std::fs::read_to_string(&ssh_stop_log).unwrap_or_default();
+                assert!(
+                    rstops.contains("ostrich") && rstops.contains(&cid_b),
+                    "undropped remote nested pass-through hold must stop container on TERM/timeout: {rstops}"
+                );
+            } else {
+                let lstops = std::fs::read_to_string(&docker_stop_log).unwrap_or_default();
+                assert!(
+                    lstops.contains(&cid_b) && !lstops.contains("worker"),
+                    "undropped local nested pass-through hold must stop container by immutable ID (signaled={signaled}, overran={overran}): {lstops}"
+                );
+            }
+            manual_release(&mut conn, nested_seq, true).unwrap();
+        }
+        manual_release(&mut conn, g_parent.ticket_seq, true).unwrap();
     }
 
     #[test]
