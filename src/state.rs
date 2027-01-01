@@ -553,6 +553,7 @@ fn verify_disposable_bytecode_dir_recursive(
     dir_path: &Path,
     remaining_depth: usize,
     entries_seen: &mut usize,
+    max_entries: usize,
 ) -> bool {
     if remaining_depth == 0 {
         return false;
@@ -565,7 +566,7 @@ fn verify_disposable_bytecode_dir_recursive(
             return false;
         };
         *entries_seen += 1;
-        if *entries_seen > MAX_DISPOSABLE_CACHE_SCAN_ENTRIES {
+        if *entries_seen > max_entries {
             return false;
         }
         let fname = entry.file_name();
@@ -584,7 +585,12 @@ fn verify_disposable_bytecode_dir_recursive(
             return false;
         }
         if ft.is_dir() {
-            if !verify_disposable_bytecode_dir_recursive(&path, remaining_depth - 1, entries_seen) {
+            if !verify_disposable_bytecode_dir_recursive(
+                &path,
+                remaining_depth - 1,
+                entries_seen,
+                max_entries,
+            ) {
                 return false;
             }
         } else if ft.is_file() {
@@ -608,6 +614,7 @@ fn is_disposable_submodule_cache_entry(
     repo_dir: &Path,
     raw_rel: &str,
     entries_seen: &mut usize,
+    max_entries: usize,
 ) -> bool {
     if raw_rel.is_empty() || raw_rel.starts_with('/') {
         return false;
@@ -622,6 +629,11 @@ fn is_disposable_submodule_cache_entry(
         .iter()
         .any(|p| p.is_empty() || *p == "." || *p == ".." || *p == ".git")
     {
+        return false;
+    }
+
+    *entries_seen += 1;
+    if *entries_seen > max_entries {
         return false;
     }
 
@@ -646,15 +658,12 @@ fn is_disposable_submodule_cache_entry(
                         &cur,
                         MAX_DISPOSABLE_CACHE_SCAN_DEPTH,
                         entries_seen,
+                        max_entries,
                     );
                 }
                 return false;
             }
             if ft.is_file() && !has_trailing_slash {
-                *entries_seen += 1;
-                if *entries_seen > MAX_DISPOSABLE_CACHE_SCAN_ENTRIES {
-                    return false;
-                }
                 return is_python_bytecode_filename(part);
             }
             return false;
@@ -668,6 +677,18 @@ fn is_disposable_submodule_cache_entry(
 /// staged, untracked (`??`), renamed/copied, malformed, or non-bytecode ignored entry is
 /// preserved verbatim so removal fails closed.
 fn filter_non_disposable_submodule_porcelain(repo_dir: &Path, stdout: &[u8]) -> Vec<u8> {
+    filter_non_disposable_submodule_porcelain_with_cap(
+        repo_dir,
+        stdout,
+        MAX_DISPOSABLE_CACHE_SCAN_ENTRIES,
+    )
+}
+
+fn filter_non_disposable_submodule_porcelain_with_cap(
+    repo_dir: &Path,
+    stdout: &[u8],
+    max_entries: usize,
+) -> Vec<u8> {
     let mut blocking = Vec::new();
     let mut entries_seen = 0usize;
     let mut iter = stdout.split(|&b| b == 0);
@@ -691,9 +712,14 @@ fn filter_non_disposable_submodule_porcelain(repo_dir: &Path, stdout: &[u8]) -> 
             }
             continue;
         }
-        if &entry[..3] == b"!! " {
+        if &entry[..3] == b"!! " && entries_seen < max_entries {
             if let Ok(rel_str) = std::str::from_utf8(&entry[3..]) {
-                if is_disposable_submodule_cache_entry(repo_dir, rel_str, &mut entries_seen) {
+                if is_disposable_submodule_cache_entry(
+                    repo_dir,
+                    rel_str,
+                    &mut entries_seen,
+                    max_entries,
+                ) {
                     continue;
                 }
             }
@@ -2014,6 +2040,33 @@ mod tests {
             b"R  pkg/new.py\0pkg/mod.py\0",
             "rename porcelain pair must be preserved intact while filtering trailing disposable cache"
         );
+        // 11. Global scan cap charges each root AND stops probing once exhausted.
+        for d in ["r1/__pycache__", "r2/__pycache__", "r3/__pycache__", "r4/__pycache__"] {
+            std::fs::create_dir_all(sub_dir.join(d)).unwrap();
+        }
+        let four_empty_roots =
+            b"!! r1/__pycache__/\0!! r2/__pycache__/\0!! r3/__pycache__/\0!! r4/__pycache__/\0";
+        assert_eq!(
+            filter_non_disposable_submodule_porcelain_with_cap(&sub_dir, four_empty_roots, 3),
+            b"!! r4/__pycache__/\0",
+            "empty __pycache__ roots must each charge the global cap and fail closed once exhausted"
+        );
+        std::fs::write(sub_dir.join("r1/__pycache__/a.pyc"), b"pyc").unwrap();
+        std::fs::write(sub_dir.join("r1/__pycache__/b.pyc"), b"pyc").unwrap();
+        // r1 root (1) + a.pyc (2) + b.pyc (3) exhausts cap=3; r2 and r3 must stay blocking without probing.
+        assert_eq!(
+            filter_non_disposable_submodule_porcelain_with_cap(
+                &sub_dir,
+                b"!! r1/__pycache__/\0!! r2/__pycache__/\0!! r3/__pycache__/\0",
+                3,
+            ),
+            b"!! r2/__pycache__/\0!! r3/__pycache__/\0",
+            "entries after cap exhaustion must be preserved verbatim"
+        );
+        for d in ["r1", "r2", "r3", "r4"] {
+            std::fs::remove_dir_all(sub_dir.join(d)).unwrap();
+        }
+
         // Back to clean with only disposable caches -> passes again!
         verify_submodules(&wt, &owner).expect("should pass again once only disposable caches remain");
     }
