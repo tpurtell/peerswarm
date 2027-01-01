@@ -542,11 +542,6 @@ fn discover_direct_submodules(dir: &Path) -> Result<Vec<(String, Option<String>)
     Ok(subs.into_iter().collect())
 }
 
-const DISPOSABLE_SUBMODULE_TOOL_CACHE_DIRS: &[&str] = &[
-    ".pytest_cache",
-    ".ruff_cache",
-    ".mypy_cache",
-];
 const MAX_DISPOSABLE_CACHE_SCAN_DEPTH: usize = 16;
 const MAX_DISPOSABLE_CACHE_SCAN_ENTRIES: usize = 10_000;
 
@@ -554,9 +549,8 @@ fn is_python_bytecode_filename(name: &str) -> bool {
     name.ends_with(".pyc") || name.ends_with(".pyo")
 }
 
-fn verify_disposable_cache_dir_recursive(
+fn verify_disposable_bytecode_dir_recursive(
     dir_path: &Path,
-    bytecode_only: bool,
     remaining_depth: usize,
     entries_seen: &mut usize,
 ) -> bool {
@@ -590,16 +584,11 @@ fn verify_disposable_cache_dir_recursive(
             return false;
         }
         if ft.is_dir() {
-            if !verify_disposable_cache_dir_recursive(
-                &path,
-                bytecode_only,
-                remaining_depth - 1,
-                entries_seen,
-            ) {
+            if !verify_disposable_bytecode_dir_recursive(&path, remaining_depth - 1, entries_seen) {
                 return false;
             }
         } else if ft.is_file() {
-            if bytecode_only && !is_python_bytecode_filename(name_str) {
+            if !is_python_bytecode_filename(name_str) {
                 return false;
             }
         } else {
@@ -609,12 +598,17 @@ fn verify_disposable_cache_dir_recursive(
     true
 }
 
-/// Return true ONLY when an ignored (`!! `) porcelain entry in a submodule is a strictly
-/// disposable Python bytecode or lint/test/type tool cache (`__pycache__/` containing only
-/// `*.pyc`/`*.pyo`, standalone `*.pyc`/`*.pyo`, or `.pytest_cache/` / `.ruff_cache/` /
-/// `.mypy_cache/` with no symlinks or nested `.git`). Any real file, symlink, or scan error
-/// returns false (fail closed).
-fn is_disposable_submodule_cache_entry(repo_dir: &Path, raw_rel: &str) -> bool {
+/// Return true ONLY when an ignored (`!! `) porcelain entry in a submodule is strictly
+/// disposable Python bytecode: either a `__pycache__/` directory containing exclusively regular
+/// non-symlink `*.pyc`/`*.pyo` files (and subdirectories containing only such files) or a
+/// standalone regular non-symlink `*.pyc`/`*.pyo` file. Any regular-file namesake (`__pycache__`),
+/// other ignored directory/file (including `.pytest_cache`/`.ruff_cache`/`.mypy_cache`), symlink,
+/// nested `.git`, or scan error/cap overflow returns false (fail closed).
+fn is_disposable_submodule_cache_entry(
+    repo_dir: &Path,
+    raw_rel: &str,
+    entries_seen: &mut usize,
+) -> bool {
     if raw_rel.is_empty() || raw_rel.starts_with('/') {
         return false;
     }
@@ -646,31 +640,22 @@ fn is_disposable_submodule_cache_entry(repo_dir: &Path, raw_rel: &str) -> bool {
             return false;
         }
         if is_leaf {
-            let in_tool_cache_dir = parts
-                .iter()
-                .any(|p| DISPOSABLE_SUBMODULE_TOOL_CACHE_DIRS.contains(p));
             if ft.is_dir() {
-                let mut seen = 0usize;
-                if in_tool_cache_dir {
-                    return verify_disposable_cache_dir_recursive(
-                        &cur,
-                        false,
-                        MAX_DISPOSABLE_CACHE_SCAN_DEPTH,
-                        &mut seen,
-                    );
-                }
                 if *part == "__pycache__" {
-                    return verify_disposable_cache_dir_recursive(
+                    return verify_disposable_bytecode_dir_recursive(
                         &cur,
-                        true,
                         MAX_DISPOSABLE_CACHE_SCAN_DEPTH,
-                        &mut seen,
+                        entries_seen,
                     );
                 }
                 return false;
             }
             if ft.is_file() && !has_trailing_slash {
-                return in_tool_cache_dir || is_python_bytecode_filename(part);
+                *entries_seen += 1;
+                if *entries_seen > MAX_DISPOSABLE_CACHE_SCAN_ENTRIES {
+                    return false;
+                }
+                return is_python_bytecode_filename(part);
             }
             return false;
         }
@@ -678,11 +663,13 @@ fn is_disposable_submodule_cache_entry(repo_dir: &Path, raw_rel: &str) -> bool {
     false
 }
 
-/// Filter strictly disposable ignored tool/bytecode cache entries out of `git status --porcelain=v1 -z`
-/// output for a submodule. Every modified, staged, untracked (`??`), renamed/copied, malformed, or
-/// non-cache ignored entry is preserved verbatim so removal fails closed.
+/// Filter strictly disposable ignored Python bytecode (`__pycache__/*.pyc|.pyo` and standalone
+/// `*.pyc|.pyo`) out of `git status --porcelain=v1 -z` output for a submodule. Every modified,
+/// staged, untracked (`??`), renamed/copied, malformed, or non-bytecode ignored entry is
+/// preserved verbatim so removal fails closed.
 fn filter_non_disposable_submodule_porcelain(repo_dir: &Path, stdout: &[u8]) -> Vec<u8> {
     let mut blocking = Vec::new();
+    let mut entries_seen = 0usize;
     let mut iter = stdout.split(|&b| b == 0);
     while let Some(entry) = iter.next() {
         if entry.is_empty() {
@@ -706,7 +693,7 @@ fn filter_non_disposable_submodule_porcelain(repo_dir: &Path, stdout: &[u8]) -> 
         }
         if &entry[..3] == b"!! " {
             if let Ok(rel_str) = std::str::from_utf8(&entry[3..]) {
-                if is_disposable_submodule_cache_entry(repo_dir, rel_str) {
+                if is_disposable_submodule_cache_entry(repo_dir, rel_str, &mut entries_seen) {
                     continue;
                 }
             }
@@ -1096,9 +1083,9 @@ fn verify_checkout_tree_recursive(
     // 2. Check modified, staged, untracked, AND ignored untracked files (fail-closed; NEVER
     //    ignores submodules, and includes `--ignored=matching` per Review #175 I1 because
     //    `git worktree remove --force` deletes ignored untracked files too!).
-    //    Strictly disposable ignored tool/Python bytecode caches (`__pycache__/`, `*.pyc`, `*.pyo`,
-    //    `.pytest_cache/`, `.ruff_cache/`, `.mypy_cache/`) are filtered out (#1777) while every
-    //    modified, staged, untracked, or non-cache ignored file still fails closed.
+    //    Strictly disposable ignored Python bytecode (`__pycache__/*.pyc|.pyo` and standalone
+    //    `*.pyc`/`*.pyo`) is filtered out (#1777) while every modified, staged, untracked, or
+    //    non-bytecode ignored file/directory still fails closed.
     let status_out = run_git_readonly(
         dir,
         &[
@@ -1869,7 +1856,7 @@ mod tests {
         git(&sub_seed, &["init", "-b", "main"]);
         std::fs::write(
             sub_seed.join(".gitignore"),
-            "__pycache__/\n*.pyc\n*.pyo\n.pytest_cache/\n.ruff_cache/\n.mypy_cache/\n.env\n*.bin\nnotes.txt\n",
+            "__pycache__\n*.pyc\n*.pyo\n.pytest_cache\n.ruff_cache\n.mypy_cache\n.env\n*.bin\nnotes.txt\n",
         )
         .unwrap();
         std::fs::create_dir_all(sub_seed.join("pkg")).unwrap();
@@ -1917,18 +1904,43 @@ mod tests {
         // 1. Clean submodule passes.
         verify_submodules(&wt, &owner).expect("clean submodule should pass");
 
-        // 2. Ignored __pycache__/foo.cpython-312.pyc + *.pyo + .pytest_cache + .ruff_cache + .mypy_cache -> CLEAN!
+        // 2. Ignored __pycache__/foo.cpython-312.pyc + standalone *.pyo -> CLEAN!
         std::fs::create_dir_all(sub_dir.join("pkg/__pycache__")).unwrap();
         std::fs::write(sub_dir.join("pkg/__pycache__/foo.cpython-312.pyc"), b"pyc").unwrap();
         std::fs::write(sub_dir.join("pkg/bar.pyo"), b"pyo").unwrap();
-        std::fs::create_dir_all(sub_dir.join(".pytest_cache/v/cache")).unwrap();
-        std::fs::write(sub_dir.join(".pytest_cache/v/cache/nodeids"), b"[]").unwrap();
-        std::fs::create_dir_all(sub_dir.join(".ruff_cache/0.8.0")).unwrap();
-        std::fs::write(sub_dir.join(".ruff_cache/0.8.0/cache"), b"ruff").unwrap();
-        std::fs::create_dir_all(sub_dir.join(".mypy_cache/3.12")).unwrap();
-        std::fs::write(sub_dir.join(".mypy_cache/3.12/mod.meta.json"), b"{}").unwrap();
         verify_submodules(&wt, &owner)
-            .expect("disposable ignored bytecode and pytest/ruff/mypy caches should be treated as clean");
+            .expect("disposable ignored Python bytecode should be treated as clean");
+
+        // 2b. Ignored regular-file namesakes (__pycache__, .pytest_cache, .ruff_cache, .mypy_cache)
+        //     and ignored tool-cache dirs containing arbitrary payloads MUST ALL fail closed!
+        for namesake in ["__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"] {
+            let p = sub_dir.join(namesake);
+            std::fs::write(&p, b"real regular file payload").unwrap();
+            let err = verify_submodules(&wt, &owner)
+                .expect_err(&format!("ignored regular file named {namesake} must fail closed"));
+            assert!(
+                format!("{err:#}").contains(namesake),
+                "error for {namesake} file should report it: {err:#}"
+            );
+            std::fs::remove_file(&p).unwrap();
+        }
+        for (dir_name, payload_file) in [
+            (".pytest_cache", "weights.bin"),
+            (".ruff_cache", "notes.txt"),
+            (".mypy_cache", "notes.txt"),
+        ] {
+            let d = sub_dir.join(dir_name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join(payload_file), b"unexpected payload").unwrap();
+            let err = verify_submodules(&wt, &owner).expect_err(&format!(
+                "ignored {dir_name}/{payload_file} must fail closed"
+            ));
+            assert!(
+                format!("{err:#}").contains(dir_name),
+                "error for {dir_name}/{payload_file} should report {dir_name}: {err:#}"
+            );
+            std::fs::remove_dir_all(&d).unwrap();
+        }
 
         // 3. Real non-cache ignored files (.env, weights.bin, notes.txt) MUST fail closed!
         for real_ignored in [".env", "weights.bin", "notes.txt"] {
@@ -1984,11 +1996,11 @@ mod tests {
             untracked_pyc,
             "untracked (non-ignored) bytecode must never be filtered out"
         );
-        // 9. Nested `.git` hidden inside `.pytest_cache/` MUST fail closed!
-        std::fs::create_dir_all(sub_dir.join(".pytest_cache/.git")).unwrap();
+        // 9. Nested `.git` hidden inside `__pycache__/` MUST fail closed!
+        std::fs::create_dir_all(sub_dir.join("pkg/__pycache__/.git")).unwrap();
         verify_submodules(&wt, &owner)
-            .expect_err("nested .git inside .pytest_cache must fail closed");
-        std::fs::remove_dir(sub_dir.join(".pytest_cache/.git")).unwrap();
+            .expect_err("nested .git inside __pycache__ must fail closed");
+        std::fs::remove_dir(sub_dir.join("pkg/__pycache__/.git")).unwrap();
         // 10. File-level ignored `!! pkg/__pycache__/foo.cpython-312.pyc` and rename preservation!
         let file_level_pyc = b"!! pkg/__pycache__/foo.cpython-312.pyc\0!! .env\0";
         assert_eq!(
