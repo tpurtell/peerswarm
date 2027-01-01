@@ -2528,8 +2528,8 @@ fn candidate_eligible_for_peer(
 }
 
 /// Per-peer eligibility for a stalled `in_progress` item:
-/// - items must match the peer's `effective_supported_tiers()`;
-/// - own items appear if `own_stalled`;
+/// - own items appear if `own_stalled` (even if config later changed tiers so owned work isn't lost);
+/// - unowned / other-peer items must match `effective_supported_tiers()`;
 /// - unowned / other-peer cross-claimable items must not be pinned away.
 fn stalled_eligible_for_peer(
     ws: &Workspace,
@@ -2537,11 +2537,11 @@ fn stalled_eligible_for_peer(
     target_peer: &str,
     target_vendor: &str,
 ) -> bool {
-    if !peer_supports_item_tier(ws, target_peer, &s.tier) {
-        return false;
-    }
     if s.owner_peer.as_deref() == Some(target_peer) {
         return s.own_stalled;
+    }
+    if !peer_supports_item_tier(ws, target_peer, &s.tier) {
+        return false;
     }
     if s.owner_peer.is_none() {
         return s.own_stalled;
@@ -3929,7 +3929,9 @@ fn build_scheduling_poke_plan_inner(
                 .then_with(|| b.idle_mins.cmp(&a.idle_mins))
                 .then_with(|| a.id.cmp(&b.id))
         });
-        orphaned_review_items.truncate(8);
+        // Keep the full sorted pool. Per-peer tier/ownership filtering happens in
+        // `render_compact_work_shortlist` before the 8-item cap, so a restricted
+        // peer still sees a matching later item.
     }
 
     // Fetch up to 24 blocked items across open milestones (prioritizing selector's own
@@ -4164,8 +4166,9 @@ fn render_compact_work_shortlist(
         }
     }
 
-    // 2. Orphaned review items (compact 1-line pointers, capped at 3)
-    let orphaned_reviews: Vec<&PokeOrphanedReviewItem> = plan
+    // 2. Orphaned review items (compact 1-line pointers, capped at 3).
+    // Filter by the target peer's supported tiers and ownership BEFORE the 8-item cap.
+    let mut orphaned_reviews: Vec<&PokeOrphanedReviewItem> = plan
         .orphaned_review_items
         .iter()
         .filter(|o| match target_peer {
@@ -4179,6 +4182,7 @@ fn render_compact_work_shortlist(
             None => true,
         })
         .collect();
+    orphaned_reviews.truncate(8);
     if !orphaned_reviews.is_empty() {
         out.push_str("\n### Orphaned Review Items (status=review with 0 open reviews/merges)\n");
         let show = 3usize;
@@ -6163,6 +6167,91 @@ fn maybe_dispatch_wip_hygiene_poke_at(
     }
 }
 
+fn unsupported_stalled_notice_key(peer_id: &str) -> String {
+    format!("schedule.unsupported_stalled_notice_at.{peer_id}")
+}
+
+/// Tell a tier-restricted owner about stalled `in_progress` items outside
+/// `effective_supported_tiers()`. Owner visibility on a poke covers the case
+/// where the peer is selected; this notice covers the case where they are not
+/// surplus (0 claimable matching-tier items) so owned work is not lost.
+fn maybe_notify_restricted_peer_owned_unsupported_stalled(
+    ws: &Workspace,
+    conn: &Connection,
+    plan: &SchedulingPokePlan,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    const COOLDOWN_MINS: i64 = 60;
+    let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let master = ws.config.project.master.as_str();
+    for p in &plan.peers {
+        let Some(cfg) = ws.config.peers.get(&p.peer_id) else {
+            continue;
+        };
+        if !cfg.is_tier_restricted()
+            || p.schedule_state != "active"
+            || p.role == "ineligible"
+            || matches!(p.status.as_str(), "dead" | "quota_exhausted")
+        {
+            continue;
+        }
+        let owned: Vec<&PokeStalledItem> = plan
+            .stalled_in_progress
+            .iter()
+            .filter(|s| {
+                s.owner_peer.as_deref() == Some(p.peer_id.as_str())
+                    && s.own_stalled
+                    && !peer_supports_item_tier(ws, &p.peer_id, &s.tier)
+            })
+            .collect();
+        if owned.is_empty() {
+            continue;
+        }
+        if has_unread_scheduling_poke_for_peer(conn, &p.peer_id) {
+            continue;
+        }
+        let key = unsupported_stalled_notice_key(&p.peer_id);
+        if let Some(last) = get_meta(conn, &key)
+            .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+        {
+            if (now - last).num_minutes() < COOLDOWN_MINS {
+                continue;
+            }
+        }
+        let ids: Vec<String> = owned.iter().map(|s| format!("#{}", s.id)).collect();
+        let subject = format!(
+            "Owned stalled work outside supported tiers: {}",
+            ids.join(", ")
+        );
+        let body = format!(
+            "You still own stalled `in_progress` item(s) outside your supported tiers ([{}]): {}.\n\
+             Finish, park, or hand them back to `{master}` so the work is not lost. Do not claim new unmatched-tier tickets.\n",
+            cfg.effective_supported_tiers().join(", "),
+            ids.join(", ")
+        );
+        let _ = mail::send_mail(
+            ws,
+            conn,
+            SendMailInput {
+                from_peer: crate::mail::SYSTEM_SENDER,
+                to_target: &p.peer_id,
+                kind: "alert",
+                priority: "normal",
+                subject: &subject,
+                body: &body,
+                item_id: owned.first().map(|s| s.id),
+                tier_hint: None,
+                thread_id: None,
+                artifact_path: None,
+                allow_nudge: true,
+            },
+        )?;
+        set_meta(conn, &key, &now_s)?;
+    }
+    Ok(())
+}
+
 pub fn evaluate_pacing_poke_at(
     ws: &Workspace,
     conn: &Connection,
@@ -6190,6 +6279,7 @@ fn evaluate_pacing_poke_inner(
         None,
         use_budget_cache,
     )?;
+    maybe_notify_restricted_peer_owned_unsupported_stalled(ws, conn, &plan, now)?;
     let has_work = !plan.candidates.is_empty()
         || !plan.blocked_items.is_empty()
         || !plan.stalled_in_progress.is_empty()
@@ -6218,9 +6308,9 @@ fn evaluate_pacing_poke_inner(
     let has_per_peer_history = any_per_peer_pacing_poke_recorded(ws, conn);
     let mut eligible_surplus: Vec<(&PeerPacingSnapshot, Option<DateTime<Utc>>)> = Vec::new();
     for p in plan.peers.iter().filter(|p| p.role == "surplus") {
-        if restricted_peer_lacks_claimable_tier_work(ws, conn, &p.peer_id, now)? {
-            continue;
-        }
+        // Surplus already requires claimable matching-tier work for restricted peers
+        // (`tier_backlog_empty` in `build_scheduling_poke_plan_inner`); do not recompute
+        // the full claimable/budget report here.
         if has_unread_scheduling_poke_for_peer(conn, &p.peer_id) {
             continue;
         }
@@ -10842,6 +10932,261 @@ fast = "grok-4.7 (xhigh)"
                 fired.suggested_items
             );
         }
+    }
+
+    fn fast_only_tier_workspace(name: &str) -> (tempfile::TempDir, Workspace, Connection) {
+        crate::tmux::enable_process_test_tmux_isolation();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        std::fs::write(
+            repo.join("peerswarm.toml"),
+            format!(
+                r#"
+[project]
+name = "{name}"
+master = "agy"
+
+[budget]
+pacing_poke_cooldown_mins = 30
+pacing_poke_min_surplus_pct = 5.0
+pacing_poke_idle_mins = 10
+pacing_poke_max_candidates = 12
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+
+[peers.grok]
+cli = "grok"
+vendor = "xai"
+model = "grok-4.7"
+effort = "xhigh"
+supported_tiers = ["fast"]
+
+[peers.grok.tiers]
+fast = "grok-4.7 (xhigh)"
+"#
+            ),
+        )
+        .unwrap();
+        let ws = Workspace::load_from_root(repo.to_path_buf()).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+        (dir, ws, conn)
+    }
+
+    fn seed_fast_only_peers(conn: &Connection, t0: DateTime<Utc>, grok_pct: f64, other_pct: f64) {
+        let now_s = t0.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_s = (t0 + chrono::Duration::hours(100))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute(
+            "UPDATE peers SET desired_state='running', schedule_state='active', status='idle', breaker_state='closed'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO accounts (peer_id, account_id, is_active, weekly_remaining_pct, weekly_resets_at, last_checked_at)
+             VALUES ('agy', 'default', 1, ?3, ?1, ?2),
+                    ('claude', 'default', 1, ?3, ?1, ?2),
+                    ('grok', 'default', 1, ?4, ?1, ?2)",
+            params![reset_s, now_s, other_pct, grok_pct],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_restricted_peer_with_zero_claimable_tier_work_is_not_surplus() {
+        let (_dir, ws, conn) = fast_only_tier_workspace("restricted-not-surplus");
+        let t0 = DateTime::parse_from_rfc3339("2026-12-22T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        seed_fast_only_peers(&conn, t0, 95.0, 4.0);
+        let stale_s = (t0 - chrono::Duration::hours(3))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (1, 'Standard leftover', 'task', 'open', 'p1', 'standard', NULL, '', ?1, ?1),
+                    (2, 'Premium leftover', 'task', 'open', 'p1', 'premium', NULL, '', ?1, ?1)",
+            params![stale_s],
+        )
+        .unwrap();
+
+        assert!(
+            list_claimable_items_for_peer(&ws, &conn, "grok", t0, None)
+                .unwrap()
+                .is_empty(),
+            "fast-only grok must have 0 claimable matching-tier items"
+        );
+        let plan =
+            build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, t0, None)
+                .unwrap();
+        let grok = plan.peers.iter().find(|p| p.peer_id == "grok").unwrap();
+        assert_ne!(
+            grok.role, "surplus",
+            "restricted peer with 0 claimable matching items must not be surplus: {:?}",
+            grok
+        );
+        assert!(
+            !plan.surplus_peers.iter().any(|p| p == "grok"),
+            "surplus_peers must exclude grok: {:?}",
+            plan.surplus_peers
+        );
+        // Unrestricted peers still treat the global open backlog as surplus-eligible work.
+        assert!(
+            plan.candidates.iter().any(|c| c.id == 1),
+            "standard open work must remain a candidate for unrestricted peers"
+        );
+    }
+
+    #[test]
+    fn test_fast_only_peer_sees_matching_orphaned_review_after_first_eight() {
+        let (_dir, ws, conn) = fast_only_tier_workspace("orphan-tier-filter");
+        let t0 = DateTime::parse_from_rfc3339("2026-12-22T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        seed_fast_only_peers(&conn, t0, 95.0, 4.0);
+        let old = (t0 - chrono::Duration::hours(2))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        for id in 1..=8 {
+            conn.execute(
+                "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+                 VALUES (?1, ?2, 'task', 'review', 'p0', 'standard', 'claude', '', ?3, ?3)",
+                params![id, format!("Standard orphaned review {id}"), old],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (9, 'Fast orphaned review', 'task', 'review', 'p3', 'fast', NULL, '', ?1, ?1)",
+            params![old],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (10, 'Fast claimable cleanup', 'task', 'open', 'p2', 'fast', NULL, '', ?1, ?1)",
+            params![old],
+        )
+        .unwrap();
+
+        let plan =
+            build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, t0, None)
+                .unwrap();
+        assert_eq!(
+            plan.orphaned_review_items.len(),
+            9,
+            "plan must keep the full orphaned-review pool until per-peer filtering: {:?}",
+            plan.orphaned_review_items
+        );
+        assert_eq!(plan.orphaned_review_items[8].id, 9);
+        assert_eq!(plan.selector_peer.as_deref(), Some("grok"));
+        assert!(
+            plan.body.contains("### Orphaned Review Items"),
+            "fast-only selector must still see the matching 9th orphaned review:\n{}",
+            plan.body
+        );
+        assert!(
+            plan.body.contains("#9 [p3|owner=-|"),
+            "matching fast orphaned review #9 must appear after filtering:\n{}",
+            plan.body
+        );
+        assert!(
+            !plan.body.contains("Standard orphaned review"),
+            "standard orphaned reviews must stay hidden from a fast-only peer:\n{}",
+            plan.body
+        );
+    }
+
+    #[test]
+    fn test_fast_only_owner_sees_or_is_notified_about_own_stalled_standard_item() {
+        let (_dir, ws, conn) = fast_only_tier_workspace("owned-stalled-tier");
+        let t0 = DateTime::parse_from_rfc3339("2026-12-22T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        seed_fast_only_peers(&conn, t0, 95.0, 4.0);
+        let stalled_s = (t0 - chrono::Duration::minutes(20))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let old = (t0 - chrono::Duration::hours(2))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (50, 'Grok owned stalled standard lane', 'task', 'in_progress', 'p1', 'standard', 'grok', '', ?1, ?1),
+                    (51, 'Claude stalled standard lane', 'task', 'in_progress', 'p1', 'standard', 'claude', '', ?2, ?2)",
+            params![stalled_s, old],
+        )
+        .unwrap();
+
+        // No matching-tier claimable work: grok is not surplus, but must still be notified.
+        assert!(
+            evaluate_pacing_poke_at(&ws, &conn, t0).unwrap().is_none(),
+            "restricted owner with only unmatched stalled work must not get a surplus poke"
+        );
+        let notice: String = conn
+            .query_row(
+                "SELECT body FROM messages
+                 WHERE to_peer = 'grok' AND subject LIKE 'Owned stalled work outside supported tiers:%'
+                 ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .expect("fast-only owner must be notified about its own stalled standard item");
+        assert!(
+            notice.contains("#50"),
+            "owner notice must name the stalled standard item:\n{notice}"
+        );
+        let grok_plan =
+            build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, t0, None)
+                .unwrap();
+        assert!(
+            !grok_plan.surplus_peers.iter().any(|p| p == "grok"),
+            "owned unmatched stalled work must not make the restricted peer surplus"
+        );
+        // Mail nudge can open the breaker in tests; restore a selectable idle peer.
+        seed_fast_only_peers(&conn, t0, 95.0, 4.0);
+
+        // With a claimable fast item, grok is selected and must still see its own stalled standard item.
+        conn.execute(
+            "INSERT INTO items (id, title, kind, status, priority, tier, owner_peer, labels, created_at, updated_at)
+             VALUES (52, 'Fast claimable cleanup', 'task', 'open', 'p2', 'fast', NULL, '', ?1, ?1)",
+            params![old],
+        )
+        .unwrap();
+        let plan =
+            build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, t0, None)
+                .unwrap();
+        assert_eq!(plan.selector_peer.as_deref(), Some("grok"));
+        assert!(
+            plan.body.contains("#50"),
+            "fast-only owner must still see its own stalled standard item:\n{}",
+            plan.body
+        );
+        assert!(
+            plan.body.contains("Grok owned stalled standard lane"),
+            "owned stalled standard title must remain visible:\n{}",
+            plan.body
+        );
+        assert!(
+            !plan.body.contains("#51") && !plan.body.contains("Claude stalled standard lane"),
+            "other peers' unsupported-tier stalled items must stay hidden:\n{}",
+            plan.body
+        );
+        let hint = build_soft_pacing_hint_at(&ws, &conn, "grok", t0)
+            .unwrap()
+            .expect("fast-only grok with claimable fast work should get a hint");
+        assert!(
+            hint.stalled.iter().any(|s| s.id == 50),
+            "soft hint must keep owner visibility of stalled standard #50: {:?}",
+            hint.stalled
+        );
+        assert!(
+            hint.stalled.iter().all(|s| s.id != 51),
+            "soft hint must hide claude's unsupported-tier stalled item: {:?}",
+            hint.stalled
+        );
     }
 
     #[test]
