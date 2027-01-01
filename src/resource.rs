@@ -3290,26 +3290,146 @@ fn outer_ticket_concrete_resources(
     out
 }
 
-fn resolve_backing_allocations<'a>(
-    t: &ResourceTicket,
-    held_tickets: &[ResourceTicket],
+fn resolve_backing_ticket_and_allocations<'a>(
+    t: &'a ResourceTicket,
+    held_tickets: &'a [ResourceTicket],
     allocs: &'a HashMap<i64, HashMap<String, Vec<i64>>>,
-) -> Option<&'a HashMap<String, Vec<i64>>> {
-    let mut cur_seq = t.seq;
-    let mut cur_gate = t.enclosing_gate_seq;
+) -> Option<(&'a ResourceTicket, &'a HashMap<String, Vec<i64>>)> {
+    let mut cur = t;
     let mut visited = HashSet::new();
     loop {
-        if !visited.insert(cur_seq) {
+        if !visited.insert(cur.seq) {
             return None;
         }
-        if let Some(m) = allocs.get(&cur_seq).filter(|m| !m.is_empty()) {
-            return Some(m);
+        if let Some(m) = allocs.get(&cur.seq).filter(|m| !m.is_empty()) {
+            return Some((cur, m));
         }
-        let next_seq = cur_gate?;
-        let next_t = held_tickets.iter().find(|h| h.seq == next_seq)?;
-        cur_seq = next_t.seq;
-        cur_gate = next_t.enclosing_gate_seq;
+        let next_seq = cur.enclosing_gate_seq?;
+        cur = held_tickets.iter().find(|h| h.seq == next_seq)?;
     }
+}
+
+fn load_partial_release_dropping_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<HashMap<i64, std::result::Result<HashSet<String>, String>>> {
+    let mut stmt =
+        tx.prepare("SELECT ticket_seq, dropping_resources_json FROM resource_partial_releases")?;
+    let mut out = HashMap::new();
+    for row in stmt.query_map([], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (seq, raw) = row?;
+        let parsed = serde_json::from_str::<Vec<String>>(&raw)
+            .map(|v| v.into_iter().collect::<HashSet<String>>())
+            .map_err(|e| format!("corrupt dropping_resources_json on ticket #{seq}: {e}"));
+        out.insert(seq, parsed);
+    }
+    Ok(out)
+}
+
+fn expand_borrowed_tokens_for_overlap(
+    ws: &Workspace,
+    tokens: &[String],
+    legacy_spark_members: &[&str],
+) -> std::result::Result<HashSet<String>, String> {
+    let parsed = ws.parse_ticket_tokens(tokens);
+    if !parsed.1.is_empty() {
+        return Err(format!("unresolved counted pool token(s) {:?}", parsed.1));
+    }
+    let mut out = HashSet::new();
+    for r in parsed.0 {
+        if r == "sparks" {
+            for lm in legacy_spark_members {
+                out.insert((*lm).to_string());
+            }
+        }
+        out.insert(r);
+    }
+    Ok(out)
+}
+
+/// Transitively locate all held nested pass-through borrowers rooted at `backing_seq` whose
+/// borrowed resources overlap `drop_set` (cycle-safe over `enclosing_gate_seq`).
+/// Borrowers with their own non-empty `resource_allocations` are independent leases and are not
+/// treated as pass-through borrowers of `backing_seq`.
+fn find_overlapping_nested_borrowers_in_tx(
+    ws: &Workspace,
+    tx: &rusqlite::Transaction<'_>,
+    backing_seq: i64,
+    drop_set: &BTreeSet<String>,
+) -> Result<Vec<(i64, Vec<String>)>> {
+    let held_tickets = load_tickets_by_state_in_tx(tx, "held")?;
+    let allocs = load_allocations_in_tx(tx)?;
+    let legacy_spark_members: Vec<&str> = ws
+        .allocatable_pool("sparks")
+        .filter(|p| !p.legacy_bare_members.is_empty())
+        .map(|p| p.legacy_bare_members.iter().map(String::as_str).collect())
+        .unwrap_or_else(|| vec!["ostrich", "dodo", "emu", "kiwi"]);
+
+    let mut drop_expanded: HashSet<String> = drop_set.iter().cloned().collect();
+    if drop_expanded.contains("sparks") {
+        for lm in &legacy_spark_members {
+            drop_expanded.insert((*lm).to_string());
+        }
+    }
+
+    let mut children_by_gate: HashMap<i64, Vec<&ResourceTicket>> = HashMap::new();
+    for t in &held_tickets {
+        if let Some(gate_seq) = t.enclosing_gate_seq {
+            children_by_gate.entry(gate_seq).or_default().push(t);
+        }
+    }
+
+    let mut visited: HashSet<i64> = HashSet::new();
+    visited.insert(backing_seq);
+    let mut stack: Vec<i64> = vec![backing_seq];
+    let mut overlapping: Vec<(i64, Vec<String>)> = Vec::new();
+
+    while let Some(cur_seq) = stack.pop() {
+        let Some(children) = children_by_gate.get(&cur_seq) else {
+            continue;
+        };
+        for child in children {
+            if !visited.insert(child.seq) {
+                continue;
+            }
+            if allocs.get(&child.seq).is_some_and(|m| !m.is_empty()) {
+                // Child owns independent allocations; its subtree borrows from child, not backing_seq.
+                continue;
+            }
+            let raw_tokens = child
+                .granted_resources
+                .as_deref()
+                .filter(|g| !g.is_empty())
+                .unwrap_or(&child.resources);
+            if raw_tokens.is_empty() {
+                // Fail closed on a held pass-through ticket with empty borrowed metadata.
+                overlapping.push((child.seq, vec!["<unknown>".to_string()]));
+            } else {
+                match expand_borrowed_tokens_for_overlap(ws, raw_tokens, &legacy_spark_members) {
+                    Ok(borrowed) => {
+                        let mut hits: Vec<String> = borrowed
+                            .into_iter()
+                            .filter(|r| drop_expanded.contains(r))
+                            .collect();
+                        if !hits.is_empty() {
+                            ws.sort_concrete_resources(&mut hits);
+                            overlapping.push((child.seq, hits));
+                        }
+                    }
+                    Err(_) => {
+                        // Fail closed when a held pass-through borrower has unexpanded pool tokens.
+                        let mut raw_list = raw_tokens.to_vec();
+                        ws.sort_concrete_resources(&mut raw_list);
+                        overlapping.push((child.seq, raw_list));
+                    }
+                }
+            }
+            stack.push(child.seq);
+        }
+    }
+    overlapping.sort_by_key(|(s, _)| *s);
+    Ok(overlapping)
 }
 
 /// Narrow `release-build`-only distribution allowance (RFC #1719 §2.2, §6 Codex [IMPORTANT 1]):
@@ -3383,13 +3503,49 @@ fn check_nesting_in_tx(
 
     let held_tickets = load_tickets_by_state_in_tx(tx, "held")?;
     let allocs = load_allocations_in_tx(tx)?;
+    let pending_drops = load_partial_release_dropping_in_tx(tx)?;
     let mut enclosing: Option<(i64, Vec<String>, Vec<String>)> = None;
 
     for t in &held_tickets {
         if !ancestors.contains(&(t.pid, t.pid_start_ticks)) {
             continue;
         }
-        let backing_allocs = resolve_backing_allocations(t, &held_tickets, &allocs);
+        let backing = resolve_backing_ticket_and_allocations(t, &held_tickets, &allocs);
+        let backing_allocs = backing.map(|(_, m)| m);
+        let mut pending_set: HashSet<String> = HashSet::new();
+        let mut chain_cur = t;
+        let mut chain_visited = HashSet::new();
+        loop {
+            if !chain_visited.insert(chain_cur.seq) {
+                return Ok(NestCheck::Refused(format!(
+                    "refusing nested lock acquisition for {:?}: cycle detected in enclosing gate chain at ticket #{}",
+                    parsed.canonical_tokens, chain_cur.seq
+                )));
+            }
+            if let Some(entry) = pending_drops.get(&chain_cur.seq) {
+                match entry {
+                    Ok(set) => {
+                        pending_set.extend(set.iter().cloned());
+                    }
+                    Err(parse_err) => {
+                        return Ok(NestCheck::Refused(format!(
+                            "refusing nested lock acquisition for {:?}: {parse_err}",
+                            parsed.canonical_tokens
+                        )));
+                    }
+                }
+            }
+            if backing.is_some_and(|(bt, _)| bt.seq == chain_cur.seq) {
+                break;
+            }
+            let Some(next_seq) = chain_cur.enclosing_gate_seq else {
+                break;
+            };
+            let Some(next_t) = held_tickets.iter().find(|h| h.seq == next_seq) else {
+                break;
+            };
+            chain_cur = next_t;
+        }
         let mut outer_concrete = outer_ticket_concrete_resources(t, &allocs);
         // For nested pass-through tickets (no allocations of their own), intersect with the
         // backing owning ticket's live allocations so dropped locks can never be smuggled.
@@ -3402,6 +3558,11 @@ fn check_nesting_in_tx(
                 }
                 None => outer_concrete.clear(),
             }
+        }
+        // Exclude resources with an active pending partial release reservation on the backing
+        // (or enclosing) ticket so new nested borrowers cannot attach during unlocked teardown.
+        if !pending_set.is_empty() {
+            outer_concrete.retain(|r| !pending_set.contains(r.as_str()));
         }
         if is_release_build_single_spark_dist_request(
             ws,
@@ -3426,8 +3587,14 @@ fn check_nesting_in_tx(
         let mut extra_legacy_aliases: Vec<String> = Vec::new();
         let mut inherited: Vec<String> = Vec::new();
         for req in &parsed.concrete {
-            let covered_by_outer_legacy_sparks =
-                outer_has_legacy_sparks && legacy_spark_members.iter().any(|m| *m == req.as_str());
+            if pending_set.contains(req.as_str()) {
+                missing.push(req.clone());
+                continue;
+            }
+            let covered_by_outer_legacy_sparks = outer_has_legacy_sparks
+                && legacy_spark_members.iter().any(|m| *m == req.as_str())
+                && !pending_set.contains(req.as_str())
+                && !pending_set.contains("sparks");
             let old_sparks_covered_by_concrete =
                 req == "sparks" && !outer_has_legacy_sparks && outer_covers_legacy_sparks;
             if !outer_set.contains(req.as_str())
@@ -3484,10 +3651,12 @@ fn check_nesting_in_tx(
                 .members
                 .iter()
                 .filter(|m| {
-                    outer_set.contains(m.as_str())
-                        || (pool_name == "sparks"
-                            && outer_has_legacy_sparks
-                            && legacy_spark_members.iter().any(|lm| *lm == m.as_str()))
+                    !pending_set.contains(m.as_str())
+                        && (outer_set.contains(m.as_str())
+                            || (pool_name == "sparks"
+                                && outer_has_legacy_sparks
+                                && !pending_set.contains("sparks")
+                                && legacy_spark_members.iter().any(|lm| *lm == m.as_str())))
                 })
                 .cloned()
                 .collect();
@@ -5577,6 +5746,203 @@ fn try_grant_ticket(
     )
 }
 
+enum NestedBackingStatus {
+    Ready(Vec<String>),
+    PendingDrop,
+    Invalid(String),
+}
+
+fn revalidate_nested_backing_in_tx(
+    ws: &Workspace,
+    tx: &rusqlite::Transaction<'_>,
+    gate_seq: i64,
+    canonical: &[String],
+    exclusive: bool,
+    inherited_concrete: &[String],
+) -> Result<NestedBackingStatus> {
+    let parsed_canonical = ws.parse_ticket_tokens(canonical);
+    let mut required_locks = if !inherited_concrete.is_empty() {
+        inherited_concrete.to_vec()
+    } else if !parsed_canonical.1.is_empty() {
+        return Ok(NestedBackingStatus::Invalid(format!(
+            "nested pool request {:?} is missing resolved inherited locks",
+            canonical
+        )));
+    } else {
+        parsed_canonical.0.clone()
+    };
+    ws.sort_concrete_resources(&mut required_locks);
+    if required_locks.is_empty() {
+        return Ok(NestedBackingStatus::Invalid(format!(
+            "nested request {:?} has no concrete required locks",
+            canonical
+        )));
+    }
+
+    let held = load_tickets_by_state_in_tx(tx, "held")?;
+    let allocs = load_allocations_in_tx(tx)?;
+    let pending_drops = load_partial_release_dropping_in_tx(tx)?;
+
+    let Some(gate_ticket) = held.iter().find(|h| h.seq == gate_seq) else {
+        return Ok(NestedBackingStatus::Invalid(format!(
+            "nested lease parent ticket #{gate_seq} is no longer held"
+        )));
+    };
+    let Some((backing_ticket, backing_allocs)) =
+        resolve_backing_ticket_and_allocations(gate_ticket, &held, &allocs)
+    else {
+        return Ok(NestedBackingStatus::Invalid(format!(
+            "nested lease backing ticket for enclosing gate #{gate_seq} no longer holds live allocations"
+        )));
+    };
+
+    let mut pending_set: HashSet<String> = HashSet::new();
+    // Collect concrete resource sets and pending-drop reservations for the entire enclosing chain
+    // up to and including `backing_ticket` so intermediate wrappers/reservations cannot be bypassed.
+    let mut intermediate_sets: Vec<HashSet<String>> = Vec::new();
+    let mut cur = gate_ticket;
+    let mut visited = HashSet::new();
+    while cur.seq != backing_ticket.seq {
+        if !visited.insert(cur.seq) {
+            return Ok(NestedBackingStatus::Invalid(format!(
+                "cycle detected while walking enclosing gate chain from #{gate_seq}"
+            )));
+        }
+        if let Some(entry) = pending_drops.get(&cur.seq) {
+            match entry {
+                Ok(set) => pending_set.extend(set.iter().cloned()),
+                Err(parse_err) => return Ok(NestedBackingStatus::Invalid(parse_err.clone())),
+            }
+        }
+        let concrete: HashSet<String> = outer_ticket_concrete_resources(cur, &allocs)
+            .into_iter()
+            .collect();
+        intermediate_sets.push(concrete);
+        let Some(next_seq) = cur.enclosing_gate_seq else {
+            return Ok(NestedBackingStatus::Invalid(format!(
+                "broken enclosing gate chain from #{gate_seq}"
+            )));
+        };
+        let Some(next_t) = held.iter().find(|h| h.seq == next_seq) else {
+            return Ok(NestedBackingStatus::Invalid(format!(
+                "intermediate enclosing ticket #{next_seq} is no longer held"
+            )));
+        };
+        cur = next_t;
+    }
+    if let Some(entry) = pending_drops.get(&backing_ticket.seq) {
+        match entry {
+            Ok(set) => pending_set.extend(set.iter().cloned()),
+            Err(parse_err) => return Ok(NestedBackingStatus::Invalid(parse_err.clone())),
+        }
+    }
+
+    let legacy_spark_members: Vec<&str> = ws
+        .allocatable_pool("sparks")
+        .filter(|p| !p.legacy_bare_members.is_empty())
+        .map(|p| p.legacy_bare_members.iter().map(String::as_str).collect())
+        .unwrap_or_else(|| vec!["ostrich", "dodo", "emu", "kiwi"]);
+    let backing_has_legacy_sparks = backing_allocs.contains_key("sparks");
+    let required_set: HashSet<&str> = required_locks.iter().map(String::as_str).collect();
+    let has_pool_counts = !parsed_canonical.1.is_empty();
+
+    let mut missing: Vec<String> = Vec::new();
+    let mut pending_hit = false;
+
+    for req in &required_locks {
+        let covered_by_legacy_sparks = backing_has_legacy_sparks
+            && legacy_spark_members.iter().any(|lm| *lm == req.as_str())
+            && !backing_allocs.contains_key(req.as_str());
+        let old_sparks_covered_by_concrete = req == "sparks"
+            && !backing_has_legacy_sparks
+            && !legacy_spark_members.is_empty()
+            && legacy_spark_members
+                .iter()
+                .all(|lm| backing_allocs.contains_key(*lm));
+
+        if !backing_allocs.contains_key(req.as_str())
+            && !covered_by_legacy_sparks
+            && !old_sparks_covered_by_concrete
+        {
+            missing.push(req.clone());
+            continue;
+        }
+        if !intermediate_sets.iter().all(|iset| {
+            iset.contains(req.as_str())
+                || (iset.contains("sparks")
+                    && legacy_spark_members.iter().any(|lm| *lm == req.as_str()))
+                || (req == "sparks"
+                    && !legacy_spark_members.is_empty()
+                    && legacy_spark_members.iter().all(|lm| iset.contains(*lm)))
+        }) {
+            missing.push(req.clone());
+            continue;
+        }
+        if pending_set.contains(req.as_str())
+            || (covered_by_legacy_sparks && pending_set.contains("sparks"))
+        {
+            pending_hit = true;
+        }
+        if old_sparks_covered_by_concrete
+            && legacy_spark_members
+                .iter()
+                .any(|lm| pending_set.contains(*lm))
+        {
+            pending_hit = true;
+        }
+        if let Some((pool_name, pool)) = ws.pool_for_member(req) {
+            let need_full_member = !covered_by_legacy_sparks
+                && ((has_pool_counts
+                    && parsed_canonical.1.contains_key(pool_name)
+                    && pool.exclusive_members)
+                    || exclusive);
+            if need_full_member {
+                let cap = ws.resource_capacity(req);
+                let held_len = backing_allocs.get(req.as_str()).map(Vec::len).unwrap_or(0);
+                if held_len != cap {
+                    missing.push(format!("{req}({held_len}/{cap})"));
+                    continue;
+                }
+            }
+            if (has_pool_counts && parsed_canonical.1.contains_key(pool_name)) || exclusive {
+                if let Some(comps) = pool.member_companions.get(req) {
+                    for c in comps {
+                        if pending_set.contains(c.as_str()) {
+                            pending_hit = true;
+                        }
+                        if !covered_by_legacy_sparks {
+                            let c_cap = ws.resource_capacity(c);
+                            let c_held = backing_allocs.get(c.as_str()).map(Vec::len).unwrap_or(0);
+                            if c_held != c_cap && !missing.iter().any(|m| m == c) {
+                                missing.push(format!("{c}({c_held}/{c_cap})"));
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Some((_, _, owner_member)) = ws.pool_member_for_companion(req) {
+            if required_set.contains(owner_member) && (has_pool_counts || exclusive) {
+                let c_cap = ws.resource_capacity(req);
+                let c_held = backing_allocs.get(req.as_str()).map(Vec::len).unwrap_or(0);
+                if c_held != c_cap {
+                    missing.push(format!("{req}({c_held}/{c_cap})"));
+                }
+            }
+        }
+    }
+
+    if !missing.is_empty() {
+        return Ok(NestedBackingStatus::Invalid(format!(
+            "nested lease backing ticket #{} no longer covers required resource(s) {:?}",
+            backing_ticket.seq, missing
+        )));
+    }
+    if pending_hit {
+        return Ok(NestedBackingStatus::PendingDrop);
+    }
+    Ok(NestedBackingStatus::Ready(required_locks))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_grant_ticket_with_opts(
     ws: &Workspace,
@@ -5657,19 +6023,39 @@ fn try_grant_ticket_with_opts(
         return Ok((None, reap_out.orphaned_fences));
     }
 
-    // Inside an enclosing gate or an ancestor lease that already holds these resources, that
-    // lease already holds our turn: grant at once with no slots of our own.
-    if enclosing_gate_seq.is_some() {
+    // Inside an enclosing gate or an ancestor lease that already holds these resources, revalidate
+    // live backing allocations and pending partial-release reservations inside BEGIN IMMEDIATE
+    // before granting (never trust cached `inherited_concrete` blindly).
+    if let Some(gate_seq) = enclosing_gate_seq {
+        let mut granted_locks = match revalidate_nested_backing_in_tx(
+            ws,
+            &tx,
+            gate_seq,
+            canonical,
+            exclusive,
+            inherited_concrete,
+        )? {
+            NestedBackingStatus::Ready(locks) => locks,
+            NestedBackingStatus::PendingDrop => {
+                tx.commit()?;
+                return Ok((None, reap_out.orphaned_fences));
+            }
+            NestedBackingStatus::Invalid(reason) => {
+                tx.execute(
+                    "UPDATE resource_tickets
+                        SET state = 'released', released_at = ?1
+                      WHERE seq = ?2 AND state = 'queued'",
+                    params![now_iso(), seq],
+                )?;
+                tx.commit()?;
+                bail!("refusing nested grant for ticket #{seq}: {reason}");
+            }
+        };
         let granted_at = now_iso();
         let release_by = if no_backfill {
             None
         } else {
             max_run_secs.map(|m| now_epoch() + m as f64 + stop_grace_secs as f64 + 5.0)
-        };
-        let mut granted_locks = if !inherited_concrete.is_empty() {
-            inherited_concrete.to_vec()
-        } else {
-            ws.parse_ticket_tokens(canonical).0
         };
         ws.sort_concrete_resources(&mut granted_locks);
         let granted_json = serde_json::to_string(&granted_locks)?;
@@ -7042,6 +7428,115 @@ pub(crate) fn ticket_still_held_by_pid(
     )
 }
 
+#[derive(Debug, Clone)]
+struct TeardownFenceSnapshot {
+    resources: Vec<String>,
+    allocated_slots: BTreeMap<String, Vec<i64>>,
+    partial_dropping_corrupt: bool,
+}
+
+/// Atomically clear `release_by_epoch` and record the provisional `'teardown in progress'` fence
+/// for a held ticket owned by `expected_pid`, while snapshotting its CURRENT live allocations
+/// (never the original grant) inside the same `IMMEDIATE` transaction.
+/// Returns:
+/// - `Ok(Some(snapshot))` when fenced and snapshotted cleanly;
+/// - `Ok(None)` when the ticket is no longer held by `expected_pid`;
+/// - `Err(_)` on any DB/state/parse inconsistency (caller MUST fail closed and NEVER fall back to
+///   the original grant vector).
+fn mark_ticket_teardown_in_progress_and_snapshot(
+    ws: &Workspace,
+    conn: &mut Connection,
+    seq: i64,
+    expected_pid: i64,
+) -> Result<Option<TeardownFenceSnapshot>> {
+    let deadline = Instant::now() + RELEASE_BUSY_MAX_WAIT;
+    crate::db::retry_sqlite_busy_bounded_with_sleep(
+        RELEASE_BUSY_MAX_RETRIES,
+        RELEASE_BUSY_MAX_WAIT,
+        crate::db::SQLITE_BUSY_RETRY_BASE,
+        crate::db::SQLITE_BUSY_RETRY_MAX,
+        make_resource_retry_sleep(),
+        || {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let mut guard = crate::db::BusyTimeoutGuard::clamp(conn, remaining);
+            let tx = guard
+                .conn()
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let row: Option<(String, i64, Option<i64>, Option<String>)> = tx
+                .query_row(
+                    "SELECT state, pid, enclosing_gate_seq, granted_resources_json
+                       FROM resource_tickets
+                      WHERE seq = ?1",
+                    params![seq],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let Some((state, pid, enclosing_gate_seq, granted_resources_json)) = row else {
+                tx.commit()?;
+                return Ok(None);
+            };
+            if state != "held" || pid != expected_pid {
+                tx.commit()?;
+                return Ok(None);
+            }
+            let changed = tx.execute(
+                "UPDATE resource_tickets
+                    SET release_by_epoch = NULL,
+                        fence_reason = COALESCE(NULLIF(TRIM(fence_reason), ''), ?1)
+                  WHERE seq = ?2 AND state = 'held' AND pid = ?3",
+                params![TEARDOWN_IN_PROGRESS_FENCE, seq, expected_pid],
+            )?;
+            if changed != 1 {
+                tx.commit()?;
+                return Ok(None);
+            }
+            let allocated_slots = load_ticket_allocations_map_in_tx(&tx, seq)?;
+            let partial_dropping_raw: Option<String> = tx
+                .query_row(
+                    "SELECT dropping_resources_json FROM resource_partial_releases WHERE ticket_seq = ?1",
+                    params![seq],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let partial_dropping_corrupt = partial_dropping_raw
+                .as_deref()
+                .is_some_and(|raw| serde_json::from_str::<Vec<String>>(raw).is_err());
+
+            let mut resources: Vec<String> = if !allocated_slots.is_empty() {
+                allocated_slots.keys().cloned().collect()
+            } else if enclosing_gate_seq.is_some() {
+                let Some(granted_raw) = granted_resources_json.as_deref() else {
+                    bail!(
+                        "nested held ticket #{seq} is missing granted_resources_json for teardown snapshot"
+                    );
+                };
+                let parsed: Vec<String> = serde_json::from_str(granted_raw).with_context(|| {
+                    format!(
+                        "nested held ticket #{seq} has corrupt granted_resources_json during teardown snapshot"
+                    )
+                })?;
+                if parsed.is_empty() {
+                    bail!(
+                        "nested held ticket #{seq} has empty granted_resources_json during teardown snapshot"
+                    );
+                }
+                parsed
+            } else {
+                bail!(
+                    "held ticket #{seq} has no live resource_allocations rows to snapshot for teardown"
+                );
+            };
+            ws.sort_concrete_resources(&mut resources);
+            tx.commit()?;
+            Ok(Some(TeardownFenceSnapshot {
+                resources,
+                allocated_slots,
+                partial_dropping_corrupt,
+            }))
+        },
+    )
+}
+
 /// Atomically clear `release_by_epoch` and record the provisional `'teardown in progress'` fence
 /// for a held ticket owned by `expected_pid`. Returns `Ok(true)` if the ticket is still held by
 /// `expected_pid`, or `Ok(false)` if it is no longer ours (e.g. forcibly released by an operator).
@@ -7063,7 +7558,7 @@ fn mark_ticket_teardown_in_progress(
             let changed = guard.conn().execute(
                 "UPDATE resource_tickets
                     SET release_by_epoch = NULL,
-                        fence_reason = COALESCE(fence_reason, ?1)
+                        fence_reason = COALESCE(NULLIF(TRIM(fence_reason), ''), ?1)
                   WHERE seq = ?2 AND state = 'held' AND pid = ?3",
                 params![TEARDOWN_IN_PROGRESS_FENCE, seq, expected_pid],
             )?;
@@ -7818,7 +8313,7 @@ fn is_hex64(s: &str) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ResolvedJobIdentity {
+pub(crate) struct ResolvedJobIdentity {
     job_id: Option<i64>,
     unit_name: Option<String>,
     generation: Option<String>,
@@ -8935,8 +9430,6 @@ where
         TeardownSpec {
             ticket_seq: seq,
             owner_pid: grant.pid,
-            resources: &grant.resources,
-            allocated_slots: &grant.slots,
             owner: opts.owner,
             container: None,
             escalated_sigkill,
@@ -8953,8 +9446,6 @@ where
 struct TeardownSpec<'a> {
     ticket_seq: i64,
     owner_pid: i64,
-    resources: &'a [String],
-    allocated_slots: &'a BTreeMap<String, Vec<i64>>,
     owner: &'a str,
     container: Option<&'a str>,
     escalated_sigkill: bool,
@@ -8965,10 +9456,12 @@ struct TeardownSpec<'a> {
 }
 
 /// Shared overrun/stop teardown finalizer for both `resource exec` and `resource hold`:
-/// 1. Atomically clears `release_by_epoch` and writes `'teardown in progress'` fence (exiting
-///    immediately if ownership was already lost via `release --force`).
+/// 1. Atomically clears `release_by_epoch`, writes `'teardown in progress'` fence, and snapshots
+///    the ticket's CURRENT live allocations inside one `IMMEDIATE` transaction (exiting
+///    immediately if ownership was lost via `release --force`, and failing closed without ever
+///    falling back to the original grant on any DB/state/parse error).
 /// 2. Starts the verification deadline AFTER the DB write completes and runs teardown verification
-///    (re-checking ownership throughout).
+///    strictly against the snapshotted remaining allocations (re-checking ownership throughout).
 /// 3. Re-checks ownership; if lost during verification, exits without fencing or releasing.
 /// 4. If teardown failed, upgrades `fence_reason` to the concrete reason and emits a single
 ///    high-priority alert; if confirmed clean, clears the provisional fence and releases.
@@ -8982,36 +9475,28 @@ fn finalize_teardown_or_fence<F>(
 {
     let seq = spec.ticket_seq;
     let owner_pid = spec.owner_pid;
-    match mark_ticket_teardown_in_progress(conn, seq, owner_pid) {
-        Ok(false) => {
+    let snap = match mark_ticket_teardown_in_progress_and_snapshot(ws, conn, seq, owner_pid) {
+        Ok(None) => {
             // Ticket is no longer held by this supervisor (e.g. operator ran `release --force`).
             return;
         }
-        Ok(true) => {}
+        Ok(Some(snap)) => snap,
         Err(err) => {
+            // Fail closed: never fall back to the original grant vector after partial releases.
             eprintln!(
-                "peerswarm resource: warning: failed marking ticket #{seq} teardown in progress: {err:#}"
+                "peerswarm resource: ERROR: failed fencing and snapshotting live allocations for ticket #{seq}; refusing to stop containers/GPUs or release: {err:#}"
             );
-            match ticket_still_held_by_pid(conn, seq, owner_pid) {
-                Ok(false) => return,
-                Err(check_err) => {
-                    eprintln!(
-                        "peerswarm resource: ERROR: cannot confirm ownership of ticket #{seq}; refusing to stop containers or release: {check_err:#}"
-                    );
-                    return;
-                }
-                Ok(true) => {}
-            }
+            return;
         }
-    }
+    };
 
     // Start the verification deadline AFTER the provisional fence write finishes so a slow/busy
     // SQLite DB never consumes the verification window and causes a false fence (R2-N3).
     let ctx = TeardownContext {
         ticket_seq: seq,
         owner_pid,
-        resources: spec.resources,
-        allocated_slots: spec.allocated_slots,
+        resources: &snap.resources,
+        allocated_slots: &snap.allocated_slots,
         container: spec.container,
         escalated_sigkill: spec.escalated_sigkill,
         overran: spec.overran,
@@ -9035,6 +9520,11 @@ fn finalize_teardown_or_fence<F>(
     }
 
     let mut fence_reasons = Vec::new();
+    if snap.partial_dropping_corrupt {
+        fence_reasons.push(
+            "corrupt resource_partial_releases reservation observed during teardown".to_string(),
+        );
+    }
     if let Some(reason) = spec.extra_fence_reason {
         fence_reasons.push(reason);
     }
@@ -9048,7 +9538,7 @@ fn finalize_teardown_or_fence<F>(
             conn,
             seq,
             owner_pid,
-            spec.resources,
+            &snap.resources,
             spec.owner,
             &combined,
         ) {
@@ -9462,8 +9952,6 @@ where
             TeardownSpec {
                 ticket_seq: grant.ticket_seq,
                 owner_pid: grant.pid,
-                resources: &grant.resources,
-                allocated_slots: &grant.slots,
                 owner: opts.owner,
                 container: opts.container,
                 escalated_sigkill: overran && !caller_released,
@@ -9486,8 +9974,6 @@ where
                 TeardownSpec {
                     ticket_seq: grant.ticket_seq,
                     owner_pid: grant.pid,
-                    resources: &grant.resources,
-                    allocated_slots: &grant.slots,
                     owner: opts.owner,
                     container: opts.container,
                     escalated_sigkill: false,
@@ -10323,8 +10809,11 @@ pub struct DropResult {
 pub(crate) struct DropTeardownContext<'a> {
     pub ticket_seq: i64,
     pub owner_pid: i64,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub dropped_resources: &'a [String],
+    #[cfg_attr(not(test), allow(dead_code))]
     pub dropped_slots: &'a BTreeMap<String, Vec<i64>>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub remaining_resources: &'a [String],
     pub container: Option<&'a str>,
     pub remote_container_hosts: &'a [String],
@@ -10929,6 +11418,19 @@ where
                 );
             }
 
+            let borrowers = find_overlapping_nested_borrowers_in_tx(ws, &tx, seq, &drop_set)?;
+            if !borrowers.is_empty() {
+                let desc: Vec<String> = borrowers
+                    .iter()
+                    .map(|(bseq, hits)| format!("#{bseq} ({})", hits.join(", ")))
+                    .collect();
+                bail!(
+                    "refusing partial release of [{}] from ticket #{seq}: held nested borrower(s) still borrow overlapping resource(s): {}",
+                    dropped_locks.join(", "),
+                    desc.join("; ")
+                );
+            }
+
             let db_fail_closed = load_db_fail_closed_policy(&tx);
             let mut remote_container_hosts_set: BTreeSet<String> = BTreeSet::new();
             let mut remote_fail_closed_hosts_set: BTreeSet<String> = BTreeSet::new();
@@ -11140,6 +11642,20 @@ where
                 return abort(
                     tx,
                     format!("partial release aborted: allocations on ticket #{seq} changed during teardown verification"),
+                );
+            }
+            let borrowers = find_overlapping_nested_borrowers_in_tx(ws, &tx, seq, &drop_set)?;
+            if !borrowers.is_empty() {
+                let desc: Vec<String> = borrowers
+                    .iter()
+                    .map(|(bseq, hits)| format!("#{bseq} ({})", hits.join(", ")))
+                    .collect();
+                return abort(
+                    tx,
+                    format!(
+                        "partial release aborted: held nested borrower(s) appeared during teardown verification: {}",
+                        desc.join("; ")
+                    ),
                 );
             }
             let mut remaining_locks: Vec<String> = now_allocs
@@ -17490,11 +18006,8 @@ esac
             .unwrap_or(1);
 
         let seq = insert_held_ticket_for_test(&conn, "gpu1", my_pid, my_ticks, Some(60), None);
-        let mut slots = BTreeMap::new();
-        slots.insert("gpu1".to_string(), vec![0]);
-        let resources = vec!["gpu1".to_string()];
 
-        // Hold BEGIN IMMEDIATE on a second connection for 550ms so `mark_ticket_teardown_in_progress`
+        // Hold BEGIN IMMEDIATE on a second connection for 550ms so `mark_ticket_teardown_in_progress_and_snapshot`
         // blocks longer than the 450ms verify_budget.
         let ws_lock = ws.clone();
         let (tx_locked, rx_locked) = std::sync::mpsc::channel();
@@ -17517,8 +18030,6 @@ esac
             TeardownSpec {
                 ticket_seq: seq,
                 owner_pid: my_pid,
-                resources: &resources,
-                allocated_slots: &slots,
                 owner: "agy",
                 container: None,
                 escalated_sigkill: false,
