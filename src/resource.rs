@@ -2559,6 +2559,7 @@ fn reap_dead_in_tx(ws: &Workspace, tx: &rusqlite::Transaction<'_>) -> Result<Rea
                     params![seq],
                 )?;
             }
+            reparent_nested_children_raw(tx, seq)?;
             tx.execute("DELETE FROM resource_allocations WHERE ticket_seq = ?1", params![seq])?;
             tx.execute(
                 "UPDATE resource_tickets
@@ -3510,13 +3511,28 @@ fn check_partial_drop_handoff_credit_in_tx(
         let cap = ws.resource_capacity(kept);
         let used = used_by_res.get(kept.as_str()).copied().unwrap_or(0);
         let free = cap.saturating_sub(used);
-        let r_before =
-            effective_reserved_slots_on_res(ws, kept, cap, &handoff_waiters, &before_refs);
-        let r_after =
-            effective_reserved_slots_on_res(ws, kept, cap, &handoff_waiters, &after_refs);
-        if r_after > r_before && r_after > free {
+        // Check every FIFO prefix up through the first exclusive waiter so a younger exclusive
+        // multi-resource waiter cannot saturate both totals at `cap` and hide an earlier prefix
+        // losing its #876 handoff credit (Review #6148 [IMPORTANT 1]).
+        let mut violated: Option<(usize, usize, usize, i64)> = None;
+        for end in 1..=handoff_waiters.len() {
+            let prefix = &handoff_waiters[..end];
+            let r_before =
+                effective_reserved_slots_on_res(ws, kept, cap, prefix, &before_refs);
+            let r_after =
+                effective_reserved_slots_on_res(ws, kept, cap, prefix, &after_refs);
+            if r_after > r_before && r_after > free {
+                violated = Some((r_before, r_after, end, prefix[end - 1].seq));
+                break;
+            }
+            if prefix[end - 1].exclusive {
+                // Every longer prefix contains this exclusive waiter and saturates at `cap`.
+                break;
+            }
+        }
+        if let Some((r_before, r_after, prefix_len, upto_seq)) = violated {
             bail!(
-                "refusing partial release of [{}] from ticket #{seq}: dropping [{}] while retaining [{}] would invalidate active #876 handoff credit on '{kept}' (reserved slots would rise from {r_before} to {r_after} with only {free} free); release together or wait for a free '{kept}' slot",
+                "refusing partial release of [{}] from ticket #{seq}: dropping [{}] while retaining [{}] would invalidate active #876 handoff credit on '{kept}' for FIFO prefix of length {prefix_len} through ticket #{upto_seq} (reserved slots would rise from {r_before} to {r_after} with only {free} free); release together or wait for a free '{kept}' slot",
                 dropped_locks.join(", "),
                 dropped_locks.join(", "),
                 remaining_locks.join(", "),
@@ -3547,8 +3563,84 @@ fn expand_borrowed_tokens_for_overlap(
     Ok(out)
 }
 
+/// Re-parent any non-released nested pass-through children pointing at `releasing_seq`
+/// to `releasing_seq`'s own `enclosing_gate_seq` before deleting `releasing_seq`'s allocations.
+/// Only applies when `releasing_seq` itself is a pass-through borrower (no own allocations),
+/// keeping `A -> P -> G` connected to live backing ticket `A` when intermediate `P` exits.
+fn reparent_nested_children_raw(conn: &Connection, releasing_seq: i64) -> Result<()> {
+    let parent_seq: Option<i64> = conn
+        .query_row(
+            "SELECT enclosing_gate_seq FROM resource_tickets WHERE seq = ?1",
+            params![releasing_seq],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(parent_seq) = parent_seq else {
+        return Ok(());
+    };
+    if parent_seq == releasing_seq {
+        return Ok(());
+    }
+    let owns_allocs: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM resource_allocations WHERE ticket_seq = ?1)",
+        params![releasing_seq],
+        |r| r.get(0),
+    )?;
+    if owns_allocs {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE resource_tickets
+            SET enclosing_gate_seq = ?1
+          WHERE enclosing_gate_seq = ?2
+            AND state IN ('queued', 'held')",
+        params![parent_seq, releasing_seq],
+    )?;
+    Ok(())
+}
+
+fn nested_borrower_overlap_hits(
+    ws: &Workspace,
+    child: &ResourceTicket,
+    drop_expanded: &HashSet<String>,
+    legacy_spark_members: &[&str],
+) -> Option<Vec<String>> {
+    let raw_tokens = child
+        .granted_resources
+        .as_deref()
+        .filter(|g| !g.is_empty())
+        .unwrap_or(&child.resources);
+    if raw_tokens.is_empty() {
+        // Fail closed on a held pass-through ticket with empty borrowed metadata.
+        return Some(vec!["<unknown>".to_string()]);
+    }
+    match expand_borrowed_tokens_for_overlap(ws, raw_tokens, legacy_spark_members) {
+        Ok(borrowed) => {
+            let mut hits: Vec<String> = borrowed
+                .into_iter()
+                .filter(|r| drop_expanded.contains(r))
+                .collect();
+            if hits.is_empty() {
+                None
+            } else {
+                ws.sort_concrete_resources(&mut hits);
+                Some(hits)
+            }
+        }
+        Err(_) => {
+            // Fail closed when a held pass-through borrower has unexpanded pool tokens.
+            let mut raw_list = raw_tokens.to_vec();
+            ws.sort_concrete_resources(&mut raw_list);
+            Some(raw_list)
+        }
+    }
+}
+
 /// Transitively locate all held nested pass-through borrowers rooted at `backing_seq` whose
 /// borrowed resources overlap `drop_set` (cycle-safe over `enclosing_gate_seq`).
+/// Traverses released intermediate pass-through rows as well as held rows, and fails closed if
+/// a held pass-through borrower has a pruned/missing enclosing parent row (Review #6148 [BLOCKER 2]).
 /// Borrowers with their own non-empty `resource_allocations` are independent leases and are not
 /// treated as pass-through borrowers of `backing_seq`.
 fn find_overlapping_nested_borrowers_in_tx(
@@ -3572,10 +3664,28 @@ fn find_overlapping_nested_borrowers_in_tx(
         }
     }
 
-    let mut children_by_gate: HashMap<i64, Vec<&ResourceTicket>> = HashMap::new();
+    let held_by_seq: HashMap<i64, &ResourceTicket> =
+        held_tickets.iter().map(|t| (t.seq, t)).collect();
+    let mut children_by_gate: HashMap<i64, Vec<i64>> = HashMap::new();
     for t in &held_tickets {
         if let Some(gate_seq) = t.enclosing_gate_seq {
-            children_by_gate.entry(gate_seq).or_default().push(t);
+            children_by_gate.entry(gate_seq).or_default().push(t.seq);
+        }
+    }
+
+    // Include non-held intermediate pass-through rows so an un-reparented released `P` in
+    // `A -> P -> G` never disconnects held descendant `G` from backing ticket `A`.
+    let mut non_held_seqs: HashSet<i64> = HashSet::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT seq, enclosing_gate_seq
+               FROM resource_tickets
+              WHERE enclosing_gate_seq IS NOT NULL AND state != 'held'",
+        )?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
+            let (child_seq, gate_seq) = row?;
+            non_held_seqs.insert(child_seq);
+            children_by_gate.entry(gate_seq).or_default().push(child_seq);
         }
     }
 
@@ -3583,50 +3693,70 @@ fn find_overlapping_nested_borrowers_in_tx(
     visited.insert(backing_seq);
     let mut stack: Vec<i64> = vec![backing_seq];
     let mut overlapping: Vec<(i64, Vec<String>)> = Vec::new();
+    let mut reported: HashSet<i64> = HashSet::new();
 
     while let Some(cur_seq) = stack.pop() {
         let Some(children) = children_by_gate.get(&cur_seq) else {
             continue;
         };
-        for child in children {
-            if !visited.insert(child.seq) {
+        for &child_seq in children {
+            if !visited.insert(child_seq) {
                 continue;
             }
-            if allocs.get(&child.seq).is_some_and(|m| !m.is_empty()) {
+            if allocs.get(&child_seq).is_some_and(|m| !m.is_empty()) {
                 // Child owns independent allocations; its subtree borrows from child, not backing_seq.
                 continue;
             }
-            let raw_tokens = child
-                .granted_resources
-                .as_deref()
-                .filter(|g| !g.is_empty())
-                .unwrap_or(&child.resources);
-            if raw_tokens.is_empty() {
-                // Fail closed on a held pass-through ticket with empty borrowed metadata.
-                overlapping.push((child.seq, vec!["<unknown>".to_string()]));
-            } else {
-                match expand_borrowed_tokens_for_overlap(ws, raw_tokens, &legacy_spark_members) {
-                    Ok(borrowed) => {
-                        let mut hits: Vec<String> = borrowed
-                            .into_iter()
-                            .filter(|r| drop_expanded.contains(r))
-                            .collect();
-                        if !hits.is_empty() {
-                            ws.sort_concrete_resources(&mut hits);
-                            overlapping.push((child.seq, hits));
-                        }
-                    }
-                    Err(_) => {
-                        // Fail closed when a held pass-through borrower has unexpanded pool tokens.
-                        let mut raw_list = raw_tokens.to_vec();
-                        ws.sort_concrete_resources(&mut raw_list);
-                        overlapping.push((child.seq, raw_list));
+            if let Some(child) = held_by_seq.get(&child_seq) {
+                if let Some(hits) =
+                    nested_borrower_overlap_hits(ws, child, &drop_expanded, &legacy_spark_members)
+                {
+                    if reported.insert(child.seq) {
+                        overlapping.push((child.seq, hits));
                     }
                 }
             }
-            stack.push(child.seq);
+            stack.push(child_seq);
         }
     }
+
+    // Fail closed if any held pass-through borrower points at a missing/pruned parent row.
+    let mut parent_exists_cache: HashMap<i64, bool> = HashMap::new();
+    for child in &held_tickets {
+        if child.seq == backing_seq || reported.contains(&child.seq) {
+            continue;
+        }
+        let Some(gate_seq) = child.enclosing_gate_seq else {
+            continue;
+        };
+        if allocs.get(&child.seq).is_some_and(|m| !m.is_empty()) {
+            continue;
+        }
+        if held_by_seq.contains_key(&gate_seq) || non_held_seqs.contains(&gate_seq) {
+            continue;
+        }
+        let exists = if let Some(&cached) = parent_exists_cache.get(&gate_seq) {
+            cached
+        } else {
+            let ex: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM resource_tickets WHERE seq = ?1)",
+                params![gate_seq],
+                |r| r.get(0),
+            )?;
+            parent_exists_cache.insert(gate_seq, ex);
+            ex
+        };
+        if !exists {
+            if let Some(hits) =
+                nested_borrower_overlap_hits(ws, child, &drop_expanded, &legacy_spark_members)
+            {
+                if reported.insert(child.seq) {
+                    overlapping.push((child.seq, hits));
+                }
+            }
+        }
+    }
+
     overlapping.sort_by_key(|(s, _)| *s);
     Ok(overlapping)
 }
@@ -7482,11 +7612,14 @@ enum OrdinaryReleaseOutcome {
     /// the owning non-`remote_supervised` job inside `BEGIN IMMEDIATE`; ticket was kept held with
     /// provisional teardown fence so caller MUST run full container/workload teardown.
     CancelledRequiresTeardown,
+    /// Final teardown release observed an active `resource_partial_releases` reservation inside
+    /// `BEGIN IMMEDIATE`; ticket, allocations, and reservation were preserved and fenced.
+    PreservedActivePartialRelease,
 }
 
 #[cfg(test)]
 fn release_ticket_once(conn: &mut Connection, seq: i64) -> Result<()> {
-    release_ticket_once_inner(conn, seq, None, None).map(|_| ())
+    release_ticket_once_inner(conn, seq, None, None, None).map(|_| ())
 }
 
 fn release_ticket_once_inner(
@@ -7494,6 +7627,7 @@ fn release_ticket_once_inner(
     seq: i64,
     clear_teardown_fence_for_pid: Option<i64>,
     guard_durable_cancel_for_pid: Option<i64>,
+    ws_for_partial_policy: Option<&Workspace>,
 ) -> Result<OrdinaryReleaseOutcome> {
     struct TicketReleaseRow {
         state: String,
@@ -7569,10 +7703,36 @@ fn release_ticket_once_inner(
             return Ok(OrdinaryReleaseOutcome::ReleasedOrPreserved);
         }
         if is_provisional_teardown || fence_reason.as_deref().is_none_or(|r| r.trim().is_empty()) {
-            tx.execute(
-                "DELETE FROM resource_partial_releases WHERE ticket_seq = ?1",
-                params![seq],
-            )?;
+            if has_partial_release {
+                let must_preserve = match ws_for_partial_policy {
+                    None => true,
+                    Some(ws) => partial_release_touches_fail_closed_in_tx(ws, &tx, seq),
+                };
+                if must_preserve {
+                    // Never delete an unresolved fail-closed partial-release reservation or its
+                    // allocations during final release (Review #6148 [BLOCKER 3]); preserve
+                    // everything and fence until the pending drop settles or operator recovery
+                    // clears it.
+                    tx.execute(
+                        "UPDATE resource_tickets
+                            SET release_by_epoch = NULL,
+                                fence_reason = ?1
+                          WHERE seq = ?2 AND state = 'held' AND pid = ?3",
+                        params![
+                            "unresolved partial release reservation remained active during teardown",
+                            seq,
+                            expected_pid,
+                        ],
+                    )?;
+                    tx.commit()?;
+                    return Ok(OrdinaryReleaseOutcome::PreservedActivePartialRelease);
+                }
+                tx.execute(
+                    "DELETE FROM resource_partial_releases WHERE ticket_seq = ?1",
+                    params![seq],
+                )?;
+            }
+            reparent_nested_children_raw(&tx, seq)?;
             tx.execute(
                 "DELETE FROM resource_allocations WHERE ticket_seq = ?1",
                 params![seq],
@@ -7660,6 +7820,7 @@ fn release_ticket_once_inner(
         tx.commit()?;
         return Ok(OrdinaryReleaseOutcome::ReleasedOrPreserved);
     }
+    reparent_nested_children_raw(&tx, seq)?;
     tx.execute("DELETE FROM resource_allocations WHERE ticket_seq = ?1", params![seq])?;
     tx.execute(
         "UPDATE resource_tickets SET state = 'released', released_at = ?1 WHERE seq = ?2 AND state != 'released'",
@@ -7669,6 +7830,43 @@ fn release_ticket_once_inner(
     Ok(OrdinaryReleaseOutcome::ReleasedOrPreserved)
 }
 
+/// Return `true` when `seq` has a `resource_partial_releases` row whose JSON is corrupt or whose
+/// dropping/allocated resources include any fail-closed resource.
+fn partial_release_touches_fail_closed_in_tx(
+    ws: &Workspace,
+    tx: &rusqlite::Transaction<'_>,
+    seq: i64,
+) -> bool {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT dropping_resources_json FROM resource_partial_releases WHERE ticket_seq = ?1",
+            params![seq],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some(raw) = raw else {
+        return false;
+    };
+    let Ok(dropping) = serde_json::from_str::<Vec<String>>(&raw) else {
+        return true;
+    };
+    let db_fail_closed = load_db_fail_closed_policy(tx);
+    if dropping
+        .iter()
+        .any(|r| resource_requires_fail_closed_teardown_with_policy(ws, &db_fail_closed, r))
+    {
+        return true;
+    }
+    let Ok(allocs) = load_ticket_allocations_map_in_tx(tx, seq) else {
+        return true;
+    };
+    allocs
+        .keys()
+        .any(|r| resource_requires_fail_closed_teardown_with_policy(ws, &db_fail_closed, r))
+}
+
 fn release_ticket_with_budget_inner(
     conn: &mut Connection,
     seq: i64,
@@ -7676,6 +7874,7 @@ fn release_ticket_with_budget_inner(
     max_total_wait: Duration,
     clear_teardown_fence_for_pid: Option<i64>,
     guard_durable_cancel_for_pid: Option<i64>,
+    ws_for_partial_policy: Option<&Workspace>,
 ) -> Result<OrdinaryReleaseOutcome> {
     let deadline = Instant::now() + max_total_wait;
     crate::db::retry_sqlite_busy_bounded_with_sleep(
@@ -7692,6 +7891,7 @@ fn release_ticket_with_budget_inner(
                 seq,
                 clear_teardown_fence_for_pid,
                 guard_durable_cancel_for_pid,
+                ws_for_partial_policy,
             )
         },
     )
@@ -7703,7 +7903,7 @@ fn release_ticket_with_budget(
     max_retries: u32,
     max_total_wait: Duration,
 ) -> Result<()> {
-    release_ticket_with_budget_inner(conn, seq, max_retries, max_total_wait, None, None).map(|_| ())
+    release_ticket_with_budget_inner(conn, seq, max_retries, max_total_wait, None, None, None).map(|_| ())
 }
 
 pub fn release_ticket(conn: &mut Connection, seq: i64) -> Result<()> {
@@ -7722,14 +7922,16 @@ fn release_ticket_guarding_cancellation(
         RELEASE_BUSY_MAX_WAIT,
         None,
         Some(expected_pid),
+        None,
     )
 }
 
-fn release_ticket_after_confirmed_teardown(
+fn release_ticket_after_confirmed_teardown_with_ws(
+    ws: Option<&Workspace>,
     conn: &mut Connection,
     seq: i64,
     expected_pid: i64,
-) -> Result<()> {
+) -> Result<OrdinaryReleaseOutcome> {
     release_ticket_with_budget_inner(
         conn,
         seq,
@@ -7737,8 +7939,17 @@ fn release_ticket_after_confirmed_teardown(
         RELEASE_BUSY_MAX_WAIT,
         Some(expected_pid),
         None,
+        ws,
     )
-    .map(|_| ())
+}
+
+#[cfg(test)]
+fn release_ticket_after_confirmed_teardown(
+    conn: &mut Connection,
+    seq: i64,
+    expected_pid: i64,
+) -> Result<OrdinaryReleaseOutcome> {
+    release_ticket_after_confirmed_teardown_with_ws(None, conn, seq, expected_pid)
 }
 
 /// Unfence and release a coordinator ticket inside an active SQLite write transaction.
@@ -7763,6 +7974,7 @@ pub fn unfence_and_release_ticket_raw(conn: &Connection, seq: i64, job_id: i64) 
         "DELETE FROM resource_partial_releases WHERE ticket_seq = ?1",
         params![seq],
     )?;
+    reparent_nested_children_raw(conn, seq)?;
     conn.execute(
         "DELETE FROM resource_allocations WHERE ticket_seq = ?1",
         params![seq],
@@ -7807,11 +8019,102 @@ pub(crate) fn ticket_still_held_by_pid(
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RetiredContainer {
+    pub name: String,
+    pub ssh_host: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ContainerBinding<'a> {
+    pub resource: Option<&'a str>,
+    pub ssh_host: Option<&'a str>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingPartialRelease {
+    token: String,
+    dropping_resources: Vec<String>,
+    corrupt: bool,
+}
+
 #[derive(Debug, Clone)]
 struct TeardownFenceSnapshot {
     resources: Vec<String>,
     allocated_slots: BTreeMap<String, Vec<i64>>,
     partial_dropping_corrupt: bool,
+    pending_partial_release: Option<PendingPartialRelease>,
+    retired_containers: Vec<RetiredContainer>,
+}
+
+fn load_retired_containers_in_tx(
+    ws: &Workspace,
+    tx: &rusqlite::Transaction<'_>,
+    seq: i64,
+) -> Result<Vec<RetiredContainer>> {
+    let mut stmt = tx.prepare(
+        "SELECT details_json
+           FROM events
+          WHERE kind = 'resource.partial_release'
+            AND json_extract(details_json, '$.ticket_seq') = ?1",
+    )?;
+    let mut out: Vec<RetiredContainer> = Vec::new();
+    for row in stmt.query_map(params![seq], |r| r.get::<_, Option<String>>(0))? {
+        let Some(raw) = row? else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(container) = val
+            .get("container")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let has_explicit_hosts = val.get("retired_container_hosts").is_some()
+            || val.get("retired_container_local").is_some();
+        if has_explicit_hosts {
+            if let Some(arr) = val
+                .get("retired_container_hosts")
+                .and_then(serde_json::Value::as_array)
+            {
+                for item in arr {
+                    if let Some(h) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        out.push(RetiredContainer {
+                            name: container.to_string(),
+                            ssh_host: Some(ws.canonicalize_host_name(h)),
+                        });
+                    }
+                }
+            }
+            if val
+                .get("retired_container_local")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+            {
+                out.push(RetiredContainer {
+                    name: container.to_string(),
+                    ssh_host: None,
+                });
+            }
+        } else if let Some(dropped) = val
+            .get("dropped_resources")
+            .and_then(serde_json::Value::as_array)
+        {
+            for item in dropped {
+                if let Some(r) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    out.push(RetiredContainer {
+                        name: container.to_string(),
+                        ssh_host: resource_owner_host(ws, r),
+                    });
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Atomically clear `release_by_epoch` and record the provisional `'teardown in progress'` fence
@@ -7870,16 +8173,31 @@ fn mark_ticket_teardown_in_progress_and_snapshot(
                 return Ok(None);
             }
             let allocated_slots = load_ticket_allocations_map_in_tx(&tx, seq)?;
-            let partial_dropping_raw: Option<String> = tx
+            let partial_row: Option<(String, String)> = tx
                 .query_row(
-                    "SELECT dropping_resources_json FROM resource_partial_releases WHERE ticket_seq = ?1",
+                    "SELECT token, dropping_resources_json FROM resource_partial_releases WHERE ticket_seq = ?1",
                     params![seq],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            let partial_dropping_corrupt = partial_dropping_raw
-                .as_deref()
-                .is_some_and(|raw| serde_json::from_str::<Vec<String>>(raw).is_err());
+            let pending_partial_release = partial_row.map(|(token, raw)| {
+                match serde_json::from_str::<Vec<String>>(&raw) {
+                    Ok(dropping_resources) => PendingPartialRelease {
+                        token,
+                        dropping_resources,
+                        corrupt: false,
+                    },
+                    Err(_) => PendingPartialRelease {
+                        token,
+                        dropping_resources: Vec::new(),
+                        corrupt: true,
+                    },
+                }
+            });
+            let partial_dropping_corrupt = pending_partial_release
+                .as_ref()
+                .is_some_and(|p| p.corrupt);
+            let retired_containers = load_retired_containers_in_tx(ws, &tx, seq)?;
 
             let mut resources: Vec<String> = if !allocated_slots.is_empty() {
                 allocated_slots.keys().cloned().collect()
@@ -7911,6 +8229,8 @@ fn mark_ticket_teardown_in_progress_and_snapshot(
                 resources,
                 allocated_slots,
                 partial_dropping_corrupt,
+                pending_partial_release,
+                retired_containers,
             }))
         },
     )
@@ -8207,6 +8527,10 @@ pub(crate) struct TeardownContext<'a> {
     pub resources: &'a [String],
     pub allocated_slots: &'a BTreeMap<String, Vec<i64>>,
     pub container: Option<&'a str>,
+    pub container_binding: Option<ContainerBinding<'a>>,
+    pub retired_containers: &'a [RetiredContainer],
+    pub has_pending_partial_release: bool,
+    pub pending_partial_drop_resources: &'a [String],
     pub escalated_sigkill: bool,
     pub overran: bool,
     pub signaled: bool,
@@ -8698,6 +9022,52 @@ pub(crate) struct ResolvedJobIdentity {
     job_id: Option<i64>,
     unit_name: Option<String>,
     generation: Option<String>,
+}
+
+/// Resolve job container identity strictly from the ticket's own DB record
+/// (`resource_tickets.job_id` -> `jobs.unit_name`), never from ambient caller env vars.
+/// Used by `peerswarm resource drop` and pending-drop remote teardown verification so an
+/// unrelated `--ready-file` helper's `PEERSWARM_JOB_ID`/`PEERSWARM_JOB_UNIT` can never supply
+/// holder evidence for a jobless ticket (Review #6148 [BLOCKER 4]).
+fn resolve_ticket_bound_job_container_identity(
+    conn: &Connection,
+    ticket_seq: i64,
+) -> Option<ResolvedJobIdentity> {
+    let job_id: Option<i64> = conn
+        .query_row(
+            "SELECT job_id FROM resource_tickets WHERE seq = ?1",
+            params![ticket_seq],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten()
+        .filter(|&id| id > 0);
+    let unit_name = job_id.and_then(|jid| {
+        conn.query_row(
+            "SELECT unit_name FROM jobs WHERE id = ?1",
+            params![jid],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty())
+    });
+    if job_id.is_none() && unit_name.is_none() {
+        return None;
+    }
+    let generation = unit_name
+        .as_deref()
+        .and_then(crate::ephemeral::generation)
+        .map(str::to_string);
+    Some(ResolvedJobIdentity {
+        job_id,
+        unit_name,
+        generation,
+    })
 }
 
 fn resolve_job_container_identity(
@@ -9432,6 +9802,66 @@ fn verify_and_stop_workload_teardown(
     verify_and_stop_workload_teardown_with_tools(ws, conn, ctx, &TeardownTools::system())
 }
 
+fn run_remote_job_teardown_check(
+    ws: &Workspace,
+    host: &str,
+    jid: i64,
+    unit: &str,
+    deadline: Instant,
+    tools: &TeardownTools,
+) -> crate::docker_teardown::DockerTeardownCheck {
+    if tools.skip_host_probe_isolation_guard {
+        match crate::docker_teardown::build_remote_job_teardown_command(ws, host, jid, unit, deadline)
+        {
+            Ok(remote_cmd) => match run_teardown_cmd_bounded(
+                &tools.ssh_bin,
+                &[
+                    "-n",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=5",
+                    "--",
+                    host,
+                    &remote_cmd,
+                ],
+                false,
+                tools.path_override.as_deref(),
+                deadline,
+            ) {
+                Ok(out) => crate::docker_teardown::parse_docker_teardown_output(&out),
+                Err(BoundedCmdError::NotFound) => {
+                    crate::docker_teardown::DockerTeardownCheck::Unknown {
+                        reason: format!(
+                            "ssh CLI '{}' not found during remote docker teardown on {host}",
+                            tools.ssh_bin
+                        ),
+                    }
+                }
+                Err(BoundedCmdError::TimedOut) => {
+                    crate::docker_teardown::DockerTeardownCheck::Unknown {
+                        reason: format!(
+                            "ssh timed out during remote docker teardown for job #{jid} on {host}"
+                        ),
+                    }
+                }
+                Err(BoundedCmdError::Failed(msg)) => {
+                    crate::docker_teardown::DockerTeardownCheck::Unknown {
+                        reason: format!(
+                            "ssh failed during remote docker teardown for job #{jid} on {host}: {msg}"
+                        ),
+                    }
+                }
+            },
+            Err(check) => check,
+        }
+    } else {
+        crate::docker_teardown::stop_and_verify_remote_job_containers(
+            ws, host, jid, unit, deadline,
+        )
+    }
+}
+
 fn verify_and_stop_workload_teardown_with_tools(
     ws: &Workspace,
     conn: &Connection,
@@ -9448,29 +9878,46 @@ fn verify_and_stop_workload_teardown_with_tools(
     }
 
     let mut errors: Vec<String> = Vec::new();
+    let ws_id = crate::ephemeral::workspace_id(ws);
 
     if let Some(container) = ctx.container {
-        let ssh_host = ctx
-            .resources
-            .first()
-            .and_then(|r| ws.config.resources.definitions.get(r))
-            .and_then(|d| d.ssh_host.as_deref());
-        if let Err(err) = stop_and_confirm_container(
-            container,
-            ssh_host,
-            ctx.verify_deadline,
-            Some(ownership),
-            tools,
-        ) {
-            errors.push(err);
-        }
-        if !ownership.is_still_held()? {
-            return Ok(());
+        let owned_fallback_host: Option<String> = if ctx.container_binding.is_none() {
+            ctx.resources.first().and_then(|r| resource_owner_host(ws, r))
+        } else {
+            None
+        };
+        let (bound_res, ssh_host) = match ctx.container_binding {
+            Some(binding) => (binding.resource, binding.ssh_host),
+            None => (
+                ctx.resources.first().map(String::as_str),
+                owned_fallback_host.as_deref(),
+            ),
+        };
+        let trimmed_ctr = container.trim();
+        let retired = ctx
+            .retired_containers
+            .iter()
+            .any(|rc| rc.name == trimmed_ctr && rc.ssh_host.as_deref() == ssh_host);
+        let bound_res_dropped = bound_res.is_some_and(|r| !ctx.allocated_slots.contains_key(r));
+        if !retired && !bound_res_dropped {
+            if let Err(err) = stop_and_confirm_container(
+                container,
+                ssh_host,
+                Some(&ws_id),
+                ctx.verify_deadline,
+                Some(ownership),
+                tools,
+            ) {
+                errors.push(err);
+            }
+            if !ownership.is_still_held()? {
+                return Ok(());
+            }
         }
     }
 
-    // Normal clean `resource hold` release without overrun/signal only needs explicit `--container` cleanup.
-    if !ctx.overran && !ctx.signaled {
+    // Normal clean `resource hold` release without overrun/signal/pending drop only needs explicit `--container` cleanup.
+    if !ctx.overran && !ctx.signaled && !ctx.has_pending_partial_release {
         return if errors.is_empty() {
             Ok(())
         } else {
@@ -9493,7 +9940,6 @@ fn verify_and_stop_workload_teardown_with_tools(
 
     let db_fail_closed = load_db_fail_closed_policy(conn);
     let fail_closed_docker = requires_fail_closed_docker_teardown(ws, &db_fail_closed, ctx);
-    let ws_id = crate::ephemeral::workspace_id(ws);
     let job_identity = resolve_job_container_identity(conn, ctx.ticket_seq);
     if let Err(err) = stop_and_confirm_labelled_job_containers(
         &ws_id,
@@ -9522,35 +9968,100 @@ fn verify_and_stop_workload_teardown_with_tools(
         }
     }
 
-    if ctx.escalated_sigkill {
+    if ctx.escalated_sigkill || ctx.has_pending_partial_release {
+        let mut seen_res: HashSet<&str> = HashSet::new();
         let remote_fail_closed: Vec<&str> = ctx
             .allocated_slots
             .keys()
+            .chain(ctx.pending_partial_drop_resources.iter())
+            .map(String::as_str)
+            .filter(|r| seen_res.insert(*r))
             .filter(|r| {
                 if !resource_requires_fail_closed_teardown_with_policy(ws, &db_fail_closed, r) {
                     return false;
                 }
-                let known_remote = r.as_str() == "sparks"
+                let known_remote = *r == "sparks"
                     || resource_owner_host(ws, r).is_some()
                     || ws
                         .config
                         .resources
                         .definitions
-                        .get(r.as_str())
+                        .get(*r)
                         .is_some_and(|d| !d.hosts.is_empty());
-                let unknown_db_fail_closed_nonlocal = db_fail_closed.matches(r.as_str())
-                    && !ws.config.resources.definitions.contains_key(r.as_str())
+                let unknown_db_fail_closed_nonlocal = db_fail_closed.matches(*r)
+                    && !ws.config.resources.definitions.contains_key(*r)
                     && !r.starts_with("gpu")
-                    && r.as_str() != "export-mem";
+                    && *r != "export-mem";
                 known_remote || unknown_db_fail_closed_nonlocal
             })
-            .map(String::as_str)
             .collect();
         if !remote_fail_closed.is_empty() {
-            errors.push(format!(
-                "lease holding remote fail-closed resource(s) [{}] required SIGKILL escalation; remote worker teardown cannot be confirmed",
-                remote_fail_closed.join(", ")
-            ));
+            if ctx.escalated_sigkill {
+                errors.push(format!(
+                    "lease holding remote fail-closed resource(s) [{}] required SIGKILL escalation; remote worker teardown cannot be confirmed",
+                    remote_fail_closed.join(", ")
+                ));
+            } else {
+                // Pending partial release on remote fail-closed resources (Review #6148 [BLOCKER 3]):
+                // never skip remote verification just because `escalated_sigkill == false`.
+                let bound_ident = resolve_ticket_bound_job_container_identity(conn, ctx.ticket_seq);
+                let bound_probe = bound_ident.as_ref().and_then(|ident| {
+                    let jid = ident.job_id.filter(|&id| id > 0).unwrap_or(0);
+                    let unit = ident.unit_name.as_deref().map(str::trim).unwrap_or("");
+                    if jid > 0 || !unit.is_empty() {
+                        Some((jid, unit))
+                    } else {
+                        None
+                    }
+                });
+                let mut probed_hosts: BTreeSet<String> = BTreeSet::new();
+                let mut unverified_no_host: Vec<&str> = Vec::new();
+                for r in &remote_fail_closed {
+                    if let Some(host) = resource_owner_host(ws, r) {
+                        probed_hosts.insert(host);
+                    } else {
+                        unverified_no_host.push(*r);
+                    }
+                }
+                if !unverified_no_host.is_empty() {
+                    errors.push(format!(
+                        "lease has active pending partial release on remote fail-closed resource(s) [{}]; remote teardown cannot be confirmed",
+                        unverified_no_host.join(", ")
+                    ));
+                }
+                for host in probed_hosts {
+                    if !ownership.is_still_held()? {
+                        return Ok(());
+                    }
+                    if let Some((jid, unit)) = bound_probe {
+                        match run_remote_job_teardown_check(
+                            ws,
+                            &host,
+                            jid,
+                            unit,
+                            ctx.verify_deadline,
+                            tools,
+                        ) {
+                            crate::docker_teardown::DockerTeardownCheck::ConfirmedClear {
+                                ..
+                            } => {}
+                            crate::docker_teardown::DockerTeardownCheck::StillRunning {
+                                reason,
+                            } => {
+                                errors.push(format!("{host}: {reason}"));
+                            }
+                            crate::docker_teardown::DockerTeardownCheck::Unknown { reason } => {
+                                errors.push(format!("{host}: {reason}"));
+                            }
+                        }
+                    } else {
+                        errors.push(format!(
+                            "{host}: lease has active pending partial release on remote fail-closed resource(s) [{}]; remote teardown cannot be confirmed without ticket-bound job identity",
+                            remote_fail_closed.join(", ")
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -9764,7 +10275,8 @@ where
             Ok(OrdinaryReleaseOutcome::ReleasedOrPreserved) => {
                 return Ok(final_exit_code);
             }
-            Ok(OrdinaryReleaseOutcome::CancelledRequiresTeardown) => {
+            Ok(OrdinaryReleaseOutcome::CancelledRequiresTeardown)
+            | Ok(OrdinaryReleaseOutcome::PreservedActivePartialRelease) => {
                 run_teardown = true;
             }
             Err(err) => {
@@ -9833,6 +10345,7 @@ where
             owner_pid: grant.pid,
             owner: opts.owner,
             container: None,
+            container_binding: None,
             escalated_sigkill,
             overran: outcome.overran,
             signaled: outcome.signaled || late_sig != 0 || !outcome.overran,
@@ -9849,6 +10362,7 @@ struct TeardownSpec<'a> {
     owner_pid: i64,
     owner: &'a str,
     container: Option<&'a str>,
+    container_binding: Option<ContainerBinding<'a>>,
     escalated_sigkill: bool,
     overran: bool,
     signaled: bool,
@@ -9893,12 +10407,21 @@ fn finalize_teardown_or_fence<F>(
 
     // Start the verification deadline AFTER the provisional fence write finishes so a slow/busy
     // SQLite DB never consumes the verification window and causes a false fence (R2-N3).
+    let pending_drop_resources: &[String] = snap
+        .pending_partial_release
+        .as_ref()
+        .map(|p| p.dropping_resources.as_slice())
+        .unwrap_or(&[]);
     let ctx = TeardownContext {
         ticket_seq: seq,
         owner_pid,
         resources: &snap.resources,
         allocated_slots: &snap.allocated_slots,
         container: spec.container,
+        container_binding: spec.container_binding,
+        retired_containers: &snap.retired_containers,
+        has_pending_partial_release: snap.pending_partial_release.is_some(),
+        pending_partial_drop_resources: pending_drop_resources,
         escalated_sigkill: spec.escalated_sigkill,
         overran: spec.overran,
         signaled: spec.signaled,
@@ -9925,6 +10448,38 @@ fn finalize_teardown_or_fence<F>(
         fence_reasons.push(
             "corrupt resource_partial_releases reservation observed during teardown".to_string(),
         );
+    } else if let Some(ref pending) = snap.pending_partial_release {
+        // Re-check whether a pending drop on any fail-closed resource settled while teardown
+        // verification ran. If it is still active (e.g. remote SSH stop blocked/in-flight), never
+        // clear the reservation or allocations (Review #6148 [BLOCKER 3]).
+        let db_fail_closed = load_db_fail_closed_policy(conn);
+        let touches_fail_closed = pending
+            .dropping_resources
+            .iter()
+            .chain(snap.resources.iter())
+            .any(|r| resource_requires_fail_closed_teardown_with_policy(ws, &db_fail_closed, r));
+        if touches_fail_closed {
+            let still_active: std::result::Result<bool, rusqlite::Error> = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM resource_partial_releases WHERE ticket_seq = ?1)",
+                params![seq],
+                |r| r.get(0),
+            );
+            match still_active {
+                Ok(true) => {
+                    fence_reasons.push(format!(
+                        "unresolved partial release reservation (token {}) remained active during teardown",
+                        pending.token
+                    ));
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    fence_reasons.push(format!(
+                        "failed re-checking partial release reservation (token {}) during teardown: {err}",
+                        pending.token
+                    ));
+                }
+            }
+        }
     }
     if let Some(reason) = spec.extra_fence_reason {
         fence_reasons.push(reason);
@@ -9950,8 +10505,28 @@ fn finalize_teardown_or_fence<F>(
         return;
     }
 
-    if let Err(err) = release_ticket_after_confirmed_teardown(conn, seq, owner_pid) {
-        eprintln!("peerswarm resource: warning: failed releasing ticket #{seq}: {err:#}");
+    match release_ticket_after_confirmed_teardown_with_ws(Some(ws), conn, seq, owner_pid) {
+        Ok(OrdinaryReleaseOutcome::PreservedActivePartialRelease) => {
+            let reason =
+                "unresolved partial release reservation appeared during final release";
+            if let Err(err) = fence_ticket_after_unconfirmed_teardown(
+                ws,
+                conn,
+                seq,
+                owner_pid,
+                &snap.resources,
+                spec.owner,
+                reason,
+            ) {
+                eprintln!(
+                    "peerswarm resource: ERROR: failed fencing ticket #{seq} after racing partial release: {err:#}"
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(err) => {
+            eprintln!("peerswarm resource: warning: failed releasing ticket #{seq}: {err:#}");
+        }
     }
 }
 
@@ -10270,6 +10845,14 @@ where
 
     let grant_instant = Instant::now();
     let initial_ppid = unsafe { libc::getppid() };
+    let container_bound_resource = grant.granted_locks.first().cloned();
+    let container_bound_ssh_host = container_bound_resource
+        .as_deref()
+        .and_then(|r| resource_owner_host(ws, r));
+    let container_binding = opts.container.map(|_| ContainerBinding {
+        resource: container_bound_resource.as_deref(),
+        ssh_host: container_bound_ssh_host.as_deref(),
+    });
     let mut exit_code = 0;
     let mut overran = false;
     let mut grace_started: Option<Instant> = None;
@@ -10355,6 +10938,7 @@ where
                 owner_pid: grant.pid,
                 owner: opts.owner,
                 container: opts.container,
+                container_binding,
                 escalated_sigkill: overran && !caller_released,
                 overran,
                 signaled: false,
@@ -10367,7 +10951,8 @@ where
     }
 
     match release_ticket_guarding_cancellation(conn, grant.ticket_seq, grant.pid) {
-        Ok(OrdinaryReleaseOutcome::ReleasedOrPreserved) => {}
+        Ok(OrdinaryReleaseOutcome::ReleasedOrPreserved)
+        | Ok(OrdinaryReleaseOutcome::PreservedActivePartialRelease) => {}
         Ok(OrdinaryReleaseOutcome::CancelledRequiresTeardown) => {
             finalize_teardown_or_fence(
                 ws,
@@ -10377,6 +10962,7 @@ where
                     owner_pid: grant.pid,
                     owner: opts.owner,
                     container: opts.container,
+                    container_binding,
                     escalated_sigkill: false,
                     overran: false,
                     signaled: true,
@@ -10924,7 +11510,7 @@ pub fn hold_locks_worker(ws: &Workspace, opts: HoldOptions<'_>) -> Result<i32> {
     if let Some(container) = opts.container {
         let dl = Instant::now() + HOLD_SIGNAL_VERIFY_MAX_WAIT;
         if let Err(err) =
-            stop_and_confirm_container(container, None, dl, None, &TeardownTools::system())
+            stop_and_confirm_container(container, None, None, dl, None, &TeardownTools::system())
         {
             eprintln!("peerswarm resource: warning: failed confirming worker container '{container}' stopped: {err}");
         }
@@ -10936,6 +11522,7 @@ pub fn hold_locks_worker(ws: &Workspace, opts: HoldOptions<'_>) -> Result<i32> {
 fn stop_and_confirm_container(
     container: &str,
     ssh_host: Option<&str>,
+    expected_ws_id: Option<&str>,
     deadline: Instant,
     ownership: Option<TicketOwnership<'_>>,
     tools: &TeardownTools,
@@ -10943,6 +11530,11 @@ fn stop_and_confirm_container(
     let trimmed = container.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return Err(format!("invalid container identifier {container:?}"));
+    }
+    if let Some(own) = ownership {
+        if !own.is_still_held()? {
+            return Ok(());
+        }
     }
 
     let run_docker = |docker_args: &[&str], dl: Instant| -> std::result::Result<Output, BoundedCmdError> {
@@ -10979,10 +11571,121 @@ fn stop_and_confirm_container(
         }
     };
 
-    // Issue bounded graceful stop first (re-checking ticket ownership immediately beforehand;
-    // ignore non-zero here because container may already be gone — authoritative confirmation
-    // happens in the inspect/ps loop below).
-    match run_bounded_docker_stop(trimmed, ssh_host, false, deadline, ownership, tools)? {
+    let target_name = trimmed.trim_start_matches('/');
+    let inspect_fmt = "{{.Id}}|{{.State.Running}}|{{index .Config.Labels \"io.peerswarm.workspace\"}}|{{index .Config.Labels \"io.peerswarm.ticket_seq\"}}";
+
+    let check_ps_present = |match_target: &str, match_by_name: bool, dl: Instant| -> std::result::Result<bool, String> {
+        match run_docker(&["ps", "--no-trunc", "--format", "{{.ID}}|{{.Names}}"], dl) {
+            Ok(ps_out) if ps_out.status.success() => {
+                let present = String::from_utf8_lossy(&ps_out.stdout)
+                    .lines()
+                    .any(|line| {
+                        let mut parts = line.trim().splitn(2, '|');
+                        let id = parts.next().unwrap_or("").trim();
+                        let name = parts.next().unwrap_or("").trim().trim_start_matches('/');
+                        (!id.is_empty() && (id == match_target || id.starts_with(match_target)))
+                            || (match_by_name && name == target_name)
+                    });
+                Ok(present)
+            }
+            Ok(ps_out) => Err(format!(
+                "cannot confirm container '{trimmed}' stopped: docker ps failed (exit {:?}): {}",
+                ps_out.status.code(),
+                String::from_utf8_lossy(&ps_out.stderr).trim()
+            )),
+            Err(err) => Err(format!(
+                "cannot confirm container '{trimmed}' stopped: docker ps error ({err:?})"
+            )),
+        }
+    };
+
+    // Inspect container identity and ownership labels BEFORE issuing `docker stop` so we never
+    // stop a same-name container owned by another ticket or workspace, and stop by immutable ID
+    // whenever Docker returns one (Review #6148 [BLOCKER 1]).
+    let (stop_target, pinned_id) = loop {
+        if let Some(own) = ownership {
+            if !own.is_still_held()? {
+                return Ok(());
+            }
+        }
+        let check_dl = deadline
+            .min(Instant::now() + Duration::from_secs(5))
+            .max(Instant::now() + Duration::from_secs(2));
+        match run_docker(
+            &["inspect", "--type", "container", "--format", inspect_fmt, trimmed],
+            check_dl,
+        ) {
+            Ok(out) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let line = stdout.trim();
+                if line.contains('|') {
+                    let mut parts = line.splitn(4, '|');
+                    let id = parts.next().unwrap_or("").trim();
+                    let running = parts.next().unwrap_or("").trim();
+                    let ws_label = parts.next().unwrap_or("").trim();
+                    let ticket_label = parts.next().unwrap_or("").trim();
+                    if let Some(own) = ownership {
+                        if !ticket_label.is_empty() && ticket_label != own.seq.to_string() {
+                            return Err(format!(
+                                "refusing to stop container '{trimmed}': labeled for ticket #{ticket_label}, not ticket #{}",
+                                own.seq
+                            ));
+                        }
+                    }
+                    if let Some(exp_ws) = expected_ws_id.filter(|s| !s.trim().is_empty()) {
+                        if !ws_label.is_empty() && ws_label != exp_ws.trim() {
+                            return Err(format!(
+                                "refusing to stop container '{trimmed}': labeled for workspace '{ws_label}', not '{}'",
+                                exp_ws.trim()
+                            ));
+                        }
+                    }
+                    if running == "false" {
+                        return Ok(());
+                    }
+                    if !id.is_empty() {
+                        break (id.to_string(), true);
+                    }
+                    break (trimmed.to_string(), false);
+                }
+                if line == "false" {
+                    return Ok(());
+                }
+                break (trimmed.to_string(), false);
+            }
+            Ok(_) => {
+                if !check_ps_present(target_name, true, check_dl)? {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "cannot inspect running container '{trimmed}' before teardown deadline; refusing unverified docker stop"
+                    ));
+                }
+                let sleep_dur = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(200));
+                thread::sleep(sleep_dur);
+            }
+            Err(BoundedCmdError::NotFound) => {
+                return Err(format!(
+                    "failed inspecting container '{trimmed}': docker/ssh CLI not found"
+                ));
+            }
+            Err(BoundedCmdError::TimedOut) => {
+                return Err(format!(
+                    "timed out inspecting container '{trimmed}' before teardown deadline"
+                ));
+            }
+            Err(BoundedCmdError::Failed(msg)) => {
+                return Err(format!("failed inspecting container '{trimmed}': {msg}"));
+            }
+        }
+    };
+
+    // Issue bounded graceful stop against the inspected target (re-checking ticket ownership
+    // immediately beforehand).
+    match run_bounded_docker_stop(&stop_target, ssh_host, false, deadline, ownership, tools)? {
         DockerStopOutcome::OwnershipLost => return Ok(()),
         DockerStopOutcome::Attempted(Ok(_)) => {}
         DockerStopOutcome::Attempted(Err(BoundedCmdError::NotFound)) => {
@@ -11000,7 +11703,6 @@ fn stop_and_confirm_container(
         }
     }
 
-    let target_name = trimmed.trim_start_matches('/');
     loop {
         if let Some(own) = ownership {
             if !own.is_still_held()? {
@@ -11017,7 +11719,7 @@ fn stop_and_confirm_container(
                 "container",
                 "--format",
                 "{{.State.Running}}",
-                trimmed,
+                &stop_target,
             ],
             check_dl,
         ) {
@@ -11030,36 +11732,20 @@ fn stop_and_confirm_container(
             Ok(_) => {
                 // Container may have been auto-removed (`--rm`), or Docker daemon may be unreachable.
                 // Confirm absence authoritatively via `docker ps` without parsing localized error text.
-                match run_docker(&["ps", "--no-trunc", "--format", "{{.ID}}|{{.Names}}"], check_dl)
-                {
-                    Ok(ps_out) if ps_out.status.success() => {
-                        let still_present = String::from_utf8_lossy(&ps_out.stdout)
-                            .lines()
-                            .any(|line| {
-                                let mut parts = line.trim().splitn(2, '|');
-                                let id = parts.next().unwrap_or("").trim();
-                                let name = parts.next().unwrap_or("").trim().trim_start_matches('/');
-                                name == target_name
-                                    || (!id.is_empty() && (id == target_name || id.starts_with(target_name)))
-                            });
-                        if !still_present {
-                            return Ok(());
-                        }
-                    }
-                    Ok(ps_out) => {
-                        if Instant::now() >= deadline {
-                            return Err(format!(
-                                "cannot confirm container '{trimmed}' stopped: docker ps failed (exit {:?}): {}",
-                                ps_out.status.code(),
-                                String::from_utf8_lossy(&ps_out.stderr).trim()
-                            ));
-                        }
-                    }
+                match check_ps_present(
+                    if pinned_id {
+                        &stop_target
+                    } else {
+                        target_name
+                    },
+                    !pinned_id,
+                    check_dl,
+                ) {
+                    Ok(false) => return Ok(()),
+                    Ok(true) => {}
                     Err(err) => {
                         if Instant::now() >= deadline {
-                            return Err(format!(
-                                "cannot confirm container '{trimmed}' stopped: docker ps error ({err:?})"
-                            ));
+                            return Err(err);
                         }
                     }
                 }
@@ -11158,6 +11844,7 @@ pub fn manual_release(conn: &mut Connection, seq: i64, force: bool) -> Result<()
                 "DELETE FROM resource_partial_releases WHERE ticket_seq = ?1",
                 params![seq],
             )?;
+            reparent_nested_children_raw(&tx, seq)?;
             tx.execute("DELETE FROM resource_allocations WHERE ticket_seq = ?1", params![seq])?;
             tx.execute(
                 "UPDATE resource_tickets SET fenced_job_id = NULL, fence_reason = NULL, state = 'released', released_at = ?1, release_by_epoch = NULL WHERE seq = ?2",
@@ -11266,6 +11953,7 @@ fn verify_drop_workload_teardown_with_tools(
             match stop_and_confirm_container(
                 container,
                 Some(host.as_str()),
+                Some(ctx.ws_id),
                 ctx.verify_deadline,
                 Some(ownership),
                 tools,
@@ -11285,6 +11973,7 @@ fn verify_drop_workload_teardown_with_tools(
             match stop_and_confirm_container(
                 container,
                 None,
+                Some(ctx.ws_id),
                 ctx.verify_deadline,
                 Some(ownership),
                 tools,
@@ -11329,65 +12018,8 @@ fn verify_drop_workload_teardown_with_tools(
             return Ok(());
         }
         if let Some((jid, unit)) = job_probe_identity {
-            let check = if tools.skip_host_probe_isolation_guard {
-                match crate::docker_teardown::build_remote_job_teardown_command(
-                    ws,
-                    host,
-                    jid,
-                    unit,
-                    ctx.verify_deadline,
-                ) {
-                    Ok(remote_cmd) => match run_teardown_cmd_bounded(
-                        &tools.ssh_bin,
-                        &[
-                            "-n",
-                            "-o",
-                            "BatchMode=yes",
-                            "-o",
-                            "ConnectTimeout=5",
-                            "--",
-                            host,
-                            &remote_cmd,
-                        ],
-                        false,
-                        tools.path_override.as_deref(),
-                        ctx.verify_deadline,
-                    ) {
-                        Ok(out) => crate::docker_teardown::parse_docker_teardown_output(&out),
-                        Err(BoundedCmdError::NotFound) => {
-                            crate::docker_teardown::DockerTeardownCheck::Unknown {
-                                reason: format!(
-                                    "ssh CLI '{}' not found during remote docker teardown on {host}",
-                                    tools.ssh_bin
-                                ),
-                            }
-                        }
-                        Err(BoundedCmdError::TimedOut) => {
-                            crate::docker_teardown::DockerTeardownCheck::Unknown {
-                                reason: format!(
-                                    "ssh timed out during remote docker teardown for job #{jid} on {host}"
-                                ),
-                            }
-                        }
-                        Err(BoundedCmdError::Failed(msg)) => {
-                            crate::docker_teardown::DockerTeardownCheck::Unknown {
-                                reason: format!(
-                                    "ssh failed during remote docker teardown for job #{jid} on {host}: {msg}"
-                                ),
-                            }
-                        }
-                    },
-                    Err(check) => check,
-                }
-            } else {
-                crate::docker_teardown::stop_and_verify_remote_job_containers(
-                    ws,
-                    host,
-                    jid,
-                    unit,
-                    ctx.verify_deadline,
-                )
-            };
+            let check =
+                run_remote_job_teardown_check(ws, host, jid, unit, ctx.verify_deadline, tools);
             match check {
                 crate::docker_teardown::DockerTeardownCheck::ConfirmedClear { .. } => {
                     remote_confirmed_hosts.insert(host.as_str());
@@ -11636,6 +12268,20 @@ fn commit_partial_release_tx(
             ""
         }
     );
+    let (retired_container_hosts, retired_container_local) = if container.is_some() {
+        let mut hosts: BTreeSet<String> = BTreeSet::new();
+        let mut has_local = false;
+        for r in dropped_locks {
+            if let Some(host) = resource_owner_host(ws, r) {
+                hosts.insert(host);
+            } else {
+                has_local = true;
+            }
+        }
+        (hosts.into_iter().collect::<Vec<String>>(), has_local)
+    } else {
+        (Vec::new(), false)
+    };
     log_event(
         tx,
         "resource.partial_release",
@@ -11649,10 +12295,11 @@ fn commit_partial_release_tx(
             "forced": force,
             "cooperative_surrender": surrendered,
             "container": container,
+            "retired_container_hosts": retired_container_hosts,
+            "retired_container_local": retired_container_local,
             "teardown_checked": teardown_checked,
         })),
     )?;
-    let _ = ws;
     Ok(())
 }
 
@@ -12039,7 +12686,7 @@ where
             };
 
             let job_identity = if needs_teardown_check {
-                resolve_job_container_identity(&tx, seq)
+                resolve_ticket_bound_job_container_identity(&tx, seq)
             } else {
                 None
             };
@@ -17824,6 +18471,10 @@ esac
             resources: &res_g1,
             allocated_slots: &slots_g1,
             container: Some("next-owner-serve"),
+            container_binding: None,
+            retired_containers: &[],
+            has_pending_partial_release: false,
+            pending_partial_drop_resources: &[],
             escalated_sigkill: false,
             overran: true,
             signaled: false,
@@ -17850,6 +18501,7 @@ esac
         stop_and_confirm_container(
             "next-owner-serve",
             None,
+            Some(&ws_id),
             Instant::now() + Duration::from_secs(5),
             Some(own_old),
             &tools,
@@ -18267,6 +18919,10 @@ esac
                 resources: &res,
                 allocated_slots: &slots,
                 container: None,
+                container_binding: None,
+                retired_containers: &[],
+                has_pending_partial_release: false,
+                pending_partial_drop_resources: &[],
                 escalated_sigkill: false,
                 overran: true,
                 signaled: false,
@@ -18293,6 +18949,10 @@ esac
             resources: &build_ctr_res,
             allocated_slots: &build_ctr_slots,
             container: Some("my-build-box"),
+            container_binding: None,
+            retired_containers: &[],
+            has_pending_partial_release: false,
+            pending_partial_drop_resources: &[],
             escalated_sigkill: false,
             overran: true,
             signaled: false,
@@ -18328,6 +18988,10 @@ esac
             resources: &build_res,
             allocated_slots: &build_slots,
             container: None,
+            container_binding: None,
+            retired_containers: &[],
+            has_pending_partial_release: false,
+            pending_partial_drop_resources: &[],
             escalated_sigkill: false,
             overran: true,
             signaled: false,
@@ -18348,6 +19012,10 @@ esac
             resources: &gpu_res,
             allocated_slots: &gpu_slots,
             container: None,
+            container_binding: None,
+            retired_containers: &[],
+            has_pending_partial_release: false,
+            pending_partial_drop_resources: &[],
             escalated_sigkill: false,
             overran: true,
             signaled: false,
@@ -18715,6 +19383,7 @@ esac
                 owner_pid: my_pid,
                 owner: "agy",
                 container: None,
+                container_binding: None,
                 escalated_sigkill: false,
                 overran: true,
                 signaled: false,

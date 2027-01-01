@@ -44656,3 +44656,132 @@ export_env = "PEERSWARM_SPARK_HOSTS"
     );
 }
 
+#[test]
+fn test_resource_drop_jobless_ignores_ambient_job_env() {
+    let (_tmp, root) = setup_temp_repo();
+    let cfg_path = root.join("peerswarm.toml");
+    let mut cfg = std::fs::read_to_string(&cfg_path).unwrap();
+    let cut = cfg.find("[resources]").unwrap();
+    cfg.truncate(cut);
+    cfg.push_str(
+        r#"[resources]
+order = ["ostrich", "build"]
+compat_env_prefix = "CUTEAFD_HW"
+
+[resources.definitions.ostrich]
+capacity = 1
+ssh_host = "ostrich"
+fail_closed_teardown = true
+
+[resources.definitions.build]
+capacity = 2
+"#,
+    );
+    std::fs::write(&cfg_path, cfg).unwrap();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let (seq, pid) = {
+        let conn = open_workspace_db(&ws).unwrap();
+        let (pid, ticks) = peerswarm::proc_util::current_pid_and_ticks();
+        conn.execute(
+            "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at)
+             VALUES (999, 'unrelated-helper', 'ps-j999.service', 'local', 'grok', '/tmp', '[\"build\"]', 'sleep 60', '/tmp/999.log', '/tmp/999.exit', 'running', '2027-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO resource_tickets
+                (resources_json, granted_resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, job_id, created_at, granted_at)
+             VALUES ('[\"ostrich\",\"build\"]', '[\"ostrich\",\"build\"]', 0, 0, 'held', ?1, ?2, 'grok', 'jobless-hold', NULL, '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
+            rusqlite::params![pid, ticks],
+        )
+        .unwrap();
+        let seq = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (?1, 'ostrich', 0), (?1, 'build', 0)",
+            rusqlite::params![seq],
+        )
+        .unwrap();
+        (seq, pid)
+    };
+    let ready = root.join("hold-jobless.json");
+    std::fs::write(
+        &ready,
+        serde_json::json!({
+            "ticket_seq": seq,
+            "pid": pid,
+            "resources": ["ostrich", "build"],
+            "granted_locks": ["ostrich", "build"],
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mock_bin = root.join("mock-ssh-bin");
+    std::fs::create_dir_all(&mock_bin).unwrap();
+    let ssh_log = root.join("ssh.log");
+    let fake_ssh = mock_bin.join("ssh");
+    std::fs::write(
+        &fake_ssh,
+        format!(
+            "#!/usr/bin/env bash\necho \"ssh $*\" >> '{}'\nprintf 'PEERSWARM_DOCKER_TEARDOWN=CLEAR\\n'\nexit 0\n",
+            ssh_log.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&fake_ssh).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(&fake_ssh, perms).unwrap();
+    let path_env = format!(
+        "{}:{}",
+        mock_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_peerswarm"))
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "drop",
+            &seq.to_string(),
+            "--locks",
+            "ostrich",
+            "--ready-file",
+            ready.to_str().unwrap(),
+        ])
+        .env("PATH", path_env)
+        // Clear inherited test-tmux isolation so the child binary executes the real
+        // production fail-closed remote teardown path against our mock `ssh` on `PATH`
+        // instead of short-circuiting on `is_test_tmux_isolation_active()`.
+        .env_remove(tmux::ENV_TEST_TMUX_ISOLATION)
+        .env("PEERSWARM_JOB_ID", "999")
+        .env("PEERSWARM_JOB_UNIT", "ps-j999.service")
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "jobless ticket drop must refuse ambient helper job env; stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("ostrich") && stderr.contains("unverified remote partial release"),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(
+        !ssh_log.exists(),
+        "must not invoke ssh using unrelated helper job env"
+    );
+    let conn = open_workspace_db(&ws).unwrap();
+    let still_held: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM resource_allocations WHERE ticket_seq = ?1 AND resource = 'ostrich'",
+            rusqlite::params![seq],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(still_held, 1, "ostrich must remain allocated");
+}
+
