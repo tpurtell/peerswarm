@@ -6322,9 +6322,10 @@ pub fn strip_ansi(input: &str) -> String {
 /// Update ECMA-48 SGR `dim` (faint, code `2`) state from the parameter bytes of a CSI `...m` sequence.
 /// Properly skips extended color sub-parameters (`38;5;n`, `38;2;r;g;b`, `48;5;n`, `48;2;r;g;b`,
 /// `58;5;n`, `58;2;r;g;b`) so an RGB mode selector `2` is never mistaken for SGR 2 (dim).
-fn apply_sgr_dim(dim: &mut bool, params: &str) {
+fn apply_sgr_placeholder_style(dim: &mut bool, italic: &mut bool, params: &str) {
     if params.is_empty() {
         *dim = false;
+        *italic = false;
         return;
     }
     let parts: Vec<&str> = params.split(';').collect();
@@ -6335,6 +6336,7 @@ fn apply_sgr_dim(dim: &mut bool, params: &str) {
         let primary = token.split(':').next().unwrap_or("");
         if primary.is_empty() {
             *dim = false;
+            *italic = false;
             i += 1;
             continue;
         }
@@ -6356,24 +6358,31 @@ fn apply_sgr_dim(dim: &mut bool, params: &str) {
             }
         }
         match code {
-            0 | 22 => *dim = false,
+            0 => {
+                *dim = false;
+                *italic = false;
+            }
+            22 => *dim = false,
             2 => *dim = true,
+            23 => *italic = false,
+            3 => *italic = true,
             _ => {}
         }
         i += 1;
     }
 }
 
-/// If `raw_line` is a `❯` / `›` prompt line whose entire visible text after the prompt sigil and
-/// separating whitespace is rendered with ANSI SGR 2 (`\x1b[2m`, dim/faint — e.g. Claude Code's
-/// or Codex's ghost prompt suggestion on an empty input buffer), return only the leading
-/// whitespace + prompt sigil. Any non-dim character after the prompt sigil (a real user draft,
-/// typed `/usage`, approval option, or plain text without ANSI) returns `None`.
+/// If `raw_line` is a `❯` / `›` prompt line (or Grok's boxed `│ ❯ ... │` prompt line) whose
+/// entire visible text after the prompt sigil and separating whitespace is rendered as a ghost
+/// suggestion — ANSI SGR 2 (dim/faint) on Claude/Codex, or SGR 2/3 (dim/italic) inside Grok's
+/// prompt box — return the empty prompt line. Any real non-ghost character (user draft, partial
+/// input + ghost suffix, typed `/usage`, approval option, or plain text without ANSI) returns `None`.
 fn strip_dim_prompt_placeholder_line(raw_line: &str) -> Option<String> {
     let bytes = raw_line.as_bytes();
     let mut i = 0;
     let mut dim = false;
-    let mut visible: Vec<(char, bool)> = Vec::new();
+    let mut italic = false;
+    let mut visible: Vec<(char, bool, bool)> = Vec::new();
     while i < bytes.len() {
         match bytes[i] {
             b'\r' | b'\0' => {
@@ -6419,7 +6428,7 @@ fn strip_dim_prompt_placeholder_line(raw_line: &str) -> Option<String> {
                         if final_byte == b'm' && param_end == inter_end {
                             if let Ok(params) = std::str::from_utf8(&bytes[param_start..param_end]) {
                                 if params.bytes().all(|b| b.is_ascii_digit() || b == b';' || b == b':') {
-                                    apply_sgr_dim(&mut dim, params);
+                                    apply_sgr_placeholder_style(&mut dim, &mut italic, params);
                                 }
                             }
                         }
@@ -6430,28 +6439,64 @@ fn strip_dim_prompt_placeholder_line(raw_line: &str) -> Option<String> {
                     i += 2;
                     continue;
                 }
-                visible.push(('\x1b', dim));
+                visible.push(('\x1b', dim, italic));
                 i += 1;
             }
             _ => {
                 let ch = raw_line[i..].chars().next()?;
-                visible.push((ch, dim));
+                visible.push((ch, dim, italic));
                 i += ch.len_utf8();
             }
         }
     }
 
-    let sigil_idx = visible.iter().position(|(c, _)| !c.is_whitespace())?;
-    let sigil = visible[sigil_idx].0;
-    if !matches!(sigil, '❯' | '›') {
+    let first_idx = visible.iter().position(|(c, _, _)| !c.is_whitespace())?;
+    let first_ch = visible[first_idx].0;
+
+    // Grok 2.x boxed prompt: `  │ ❯ \x1b[3m\x1b[38;2;88;88;88m<suggestion>\x1b[0m │`
+    if first_ch == '│' {
+        let last_idx = visible.iter().rposition(|(c, _, _)| !c.is_whitespace())?;
+        if last_idx <= first_idx || visible[last_idx].0 != '│' {
+            return None;
+        }
+        let inner = &visible[first_idx + 1..last_idx];
+        let sigil_rel = inner.iter().position(|(c, _, _)| !c.is_whitespace())?;
+        if inner[sigil_rel].0 != '❯' {
+            return None;
+        }
+        let rest = &inner[sigil_rel + 1..];
+        if !rest.first().is_some_and(|(c, _, _)| c.is_whitespace()) {
+            return None;
+        }
+        let mut saw_non_ws = false;
+        for &(ch, is_dim, is_italic) in rest {
+            if !ch.is_whitespace() {
+                if !(is_dim || is_italic) {
+                    return None;
+                }
+                saw_non_ws = true;
+            }
+        }
+        if !saw_non_ws {
+            return None;
+        }
+        let mut out = String::new();
+        for &(ch, _, _) in &visible[..=first_idx + 1 + sigil_rel] {
+            out.push(ch);
+        }
+        out.push_str(" │");
+        return Some(out);
+    }
+
+    if !matches!(first_ch, '❯' | '›') {
         return None;
     }
-    let rest = &visible[sigil_idx + 1..];
-    if !rest.first().is_some_and(|(c, _)| c.is_whitespace()) {
+    let rest = &visible[first_idx + 1..];
+    if !rest.first().is_some_and(|(c, _, _)| c.is_whitespace()) {
         return None;
     }
     let mut saw_non_ws = false;
-    for &(ch, is_dim) in rest {
+    for &(ch, is_dim, _) in rest {
         if !ch.is_whitespace() {
             if !is_dim {
                 return None;
@@ -6463,16 +6508,17 @@ fn strip_dim_prompt_placeholder_line(raw_line: &str) -> Option<String> {
         return None;
     }
     let mut out = String::new();
-    for &(ch, _) in &visible[..=sigil_idx] {
+    for &(ch, _, _) in &visible[..=first_idx] {
         out.push(ch);
     }
     Some(out)
 }
 
 /// Strip ANSI escape sequences from a captured tmux screen, additionally removing dim (SGR 2)
-/// ghost prompt suggestions only on the active `❯` / `›` prompt line (last prompt line within
-/// the final 24 non-empty lines). Real user drafts, typed commands (`/usage`), historical turns,
-/// approval menus, and plain text without ANSI are preserved verbatim.
+/// ghost prompt suggestions on active `❯` / `›` prompt lines (and SGR 2/3 ghost suggestions
+/// inside Grok's boxed `│ ❯ ... │` prompt) within the final 24 non-empty lines. Real user drafts,
+/// typed commands (`/usage`), historical turns, approval menus, and plain text without ANSI are
+/// preserved verbatim.
 pub(crate) fn strip_ansi_without_dim_prompt_placeholder(input: &str) -> String {
     if !input.contains('\x1b') {
         return strip_ansi(input);
@@ -6485,7 +6531,10 @@ pub(crate) fn strip_ansi_without_dim_prompt_placeholder(input: &str) -> String {
         .rev()
         .filter(|(_, l)| !l.trim().is_empty())
         .take(24)
-        .find(|(_, l)| l.trim_start().starts_with(['❯', '›']))
+        .find(|(_, l)| {
+            l.trim_start().starts_with(['❯', '›'])
+                || grok_prompt_box_inner(l).is_some_and(|inner| inner.starts_with('❯'))
+        })
         .map(|(idx, _)| idx);
     if let Some(idx) = target_idx {
         if let Some(empty_prompt) = strip_dim_prompt_placeholder_line(raw_lines[idx]) {
@@ -11577,6 +11626,36 @@ model = "gemini-4-neon-xhigh"
         // Plain text without ANSI is never stripped.
         let plain_draft = "❯ human draft without ansi\n";
         assert_eq!(strip_ansi_without_dim_prompt_placeholder(plain_draft), plain_draft);
+
+        // Grok 2.x boxed italic grey ghost suggestion (`Tab/→:accept suggestion`) MUST strip
+        // to an empty prompt so mail nudges and idle proofs succeed, while real non-italic user
+        // drafts and partial input + italic suffix MUST be preserved verbatim.
+        let grok_ghost = concat!(
+            "  \x1b[38;2;80;80;88m╭──────────────────────────────────────────────────────────────────────────╮\x1b[39m\n",
+            "  \x1b[38;2;80;80;88m│\x1b[38;2;225;225;225m \x1b[38;2;200;200;200m❯ \x1b[3m\x1b[38;2;88;88;88mYou have 25 unread peerswarm message(s). Run `peerswarm mail inbox --…\x1b[0m\x1b[38;2;225;225;225m \x1b[38;2;80;80;88m│\x1b[39m\n",
+            "  \x1b[38;2;80;80;88m╰───────────────────────────────── Gemini Helium (xhigh) · always-approve ─╯\x1b[39m\n",
+            "  Tab/→:accept suggestion  │  Shift+Tab:mode  │  Ctrl+x:shortcuts    [unified]\n",
+        );
+        let grok_cleaned = strip_ansi_without_dim_prompt_placeholder(grok_ghost);
+        assert!(screen_has_empty_prompt("grok", &grok_cleaned), "grok italic ghost must count as empty prompt:\n{grok_cleaned}");
+        assert!(idle_footer_proven("grok", &grok_cleaned), "grok italic ghost must prove idle footer:\n{grok_cleaned}");
+        assert!(!nudge_text_refused("grok", &grok_cleaned));
+
+        let grok_real_draft = grok_ghost.replace(
+            "\x1b[3m\x1b[38;2;88;88;88mYou have 25 unread peerswarm message(s). Run `peerswarm mail inbox --…\x1b[0m",
+            "\x1b[38;2;225;225;225mcheck build logs",
+        );
+        let grok_draft_cleaned = strip_ansi_without_dim_prompt_placeholder(&grok_real_draft);
+        assert!(!screen_has_empty_prompt("grok", &grok_draft_cleaned));
+        assert!(nudge_text_refused("grok", &grok_draft_cleaned));
+
+        let grok_partial = grok_ghost.replace(
+            "\x1b[3m\x1b[38;2;88;88;88mYou have 25 unread peerswarm message(s). Run `peerswarm mail inbox --…\x1b[0m",
+            "\x1b[38;2;225;225;225mcheck \x1b[3m\x1b[38;2;88;88;88mbuild logs\x1b[0m",
+        );
+        let grok_partial_cleaned = strip_ansi_without_dim_prompt_placeholder(&grok_partial);
+        assert!(!screen_has_empty_prompt("grok", &grok_partial_cleaned));
+        assert!(nudge_text_refused("grok", &grok_partial_cleaned));
     }
 
     #[test]
