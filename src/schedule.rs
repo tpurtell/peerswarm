@@ -1792,6 +1792,8 @@ pub struct PokeStalledItem {
 pub struct PokeBlockedItem {
     pub id: i64,
     pub priority: String,
+    #[serde(default)]
+    pub tier: String,
     pub owner_peer: Option<String>,
     pub milestone_title: Option<String>,
     pub is_active_milestone: bool,
@@ -1817,6 +1819,8 @@ pub struct PokeStaleLandedItem {
 pub struct PokeOrphanedReviewItem {
     pub id: i64,
     pub priority: String,
+    #[serde(default)]
+    pub tier: String,
     pub owner_peer: Option<String>,
     pub idle_mins: i64,
     pub latest_review: Option<String>,
@@ -2460,8 +2464,42 @@ pub fn check_cross_claim_eligibility(
     }
 }
 
+/// True when `tier` is allowed by the peer's `effective_supported_tiers()`.
+fn peer_supports_item_tier(ws: &Workspace, peer_id: &str, tier: &str) -> bool {
+    ws.config.peers.get(peer_id).is_none_or(|p| {
+        if !p.is_tier_restricted() {
+            return true;
+        }
+        let wanted = if tier.trim().is_empty() {
+            "standard"
+        } else {
+            tier.trim()
+        };
+        p.effective_supported_tiers()
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(wanted))
+    })
+}
+
+/// Restricted peers with 0 claimable items matching `effective_supported_tiers()` must not
+/// receive pacing-surplus pokes or be treated as surplus.
+fn restricted_peer_lacks_claimable_tier_work(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let Some(cfg) = ws.config.peers.get(peer_id) else {
+        return Ok(false);
+    };
+    if !cfg.is_tier_restricted() {
+        return Ok(false);
+    }
+    Ok(list_claimable_items_for_peer(ws, conn, peer_id, now, None)?.is_empty())
+}
+
 /// Per-peer eligibility for an `open` candidate:
-/// - enforces peer `supported_tiers` capability restriction;
+/// - enforces peer `effective_supported_tiers()` capability restriction;
 /// - respects explicit `pin:<peer|vendor>` labels;
 /// - excludes items where another peer currently has an active worktree checked out;
 /// - allows unowned, own, donor-owned, AND unstarted other-peer items (`cross_claimable`,
@@ -2472,10 +2510,8 @@ fn candidate_eligible_for_peer(
     target_peer: &str,
     target_vendor: &str,
 ) -> bool {
-    if let Some(pcfg) = ws.config.peers.get(target_peer) {
-        if !pcfg.supports_tier(&c.tier) {
-            return false;
-        }
+    if !peer_supports_item_tier(ws, target_peer, &c.tier) {
+        return false;
     }
     if let Some(ref pin) = c.pinned_target {
         if !item_matches_peer_pin(pin, target_peer, target_vendor) {
@@ -2492,27 +2528,25 @@ fn candidate_eligible_for_peer(
 }
 
 /// Per-peer eligibility for a stalled `in_progress` item:
-/// - own items appear if `own_stalled` (even if config later changed tiers so owned work isn't lost);
-/// - unowned / other-peer cross-claimable items must match `supported_tiers` and not be pinned away.
+/// - items must match the peer's `effective_supported_tiers()`;
+/// - own items appear if `own_stalled`;
+/// - unowned / other-peer cross-claimable items must not be pinned away.
 fn stalled_eligible_for_peer(
     ws: &Workspace,
     s: &PokeStalledItem,
     target_peer: &str,
     target_vendor: &str,
 ) -> bool {
-    let tier_ok = s.tier.is_empty()
-        || ws
-            .config
-            .peers
-            .get(target_peer)
-            .is_none_or(|p| p.supports_tier(&s.tier));
+    if !peer_supports_item_tier(ws, target_peer, &s.tier) {
+        return false;
+    }
     if s.owner_peer.as_deref() == Some(target_peer) {
         return s.own_stalled;
     }
     if s.owner_peer.is_none() {
-        return s.own_stalled && tier_ok;
+        return s.own_stalled;
     }
-    if !s.cross_claimable || !tier_ok {
+    if !s.cross_claimable {
         return false;
     }
     if let Some(ref pin) = s.pinned_target {
@@ -2521,6 +2555,25 @@ fn stalled_eligible_for_peer(
         }
     }
     true
+}
+
+/// Highlight eligibility for blocked / orphaned review items: matching tier, and unowned or
+/// owned by the target peer (donor-owned items remain visible for reclaim).
+fn blocked_or_review_highlight_eligible(
+    ws: &Workspace,
+    peer_id: &str,
+    tier: &str,
+    owner_peer: Option<&str>,
+    donor_peers: &[String],
+) -> bool {
+    if !peer_supports_item_tier(ws, peer_id, tier) {
+        return false;
+    }
+    match owner_peer {
+        None => true,
+        Some(owner) if owner == peer_id => true,
+        Some(owner) => donor_peers.iter().any(|d| d == owner),
+    }
 }
 
 /// List all unblocked `open` and idle/unstarted `in_progress` items across open milestones that
@@ -3339,10 +3392,6 @@ fn build_scheduling_poke_plan_inner(
         let watched_items = crate::watch::armed_watched_item_ids_for_peer_at(conn, &b.peer_id, now);
         let peer_cfg = ws.config.peers.get(&b.peer_id);
         let tier_restricted = peer_cfg.is_some_and(|p| p.is_tier_restricted());
-        let eligible_open_count = raw_candidates
-            .iter()
-            .filter(|c| candidate_eligible_for_peer(ws, c, &b.peer_id, &b.vendor))
-            .count();
         let unwatched_ready_count = raw_candidates
             .iter()
             .filter(|c| candidate_eligible_for_peer(ws, c, &b.peer_id, &b.vendor))
@@ -3364,8 +3413,8 @@ fn build_scheduling_poke_plan_inner(
             && b.routing_status == "FULL"
             && !watch_covered;
 
-        let tier_backlog_empty =
-            tier_restricted && eligible_open_count == 0 && b.in_progress_items == 0;
+        let tier_backlog_empty = tier_restricted
+            && restricted_peer_lacks_claimable_tier_work(ws, conn, &b.peer_id, now)?;
 
         let is_surplus = b.ineligible_reason.is_none()
             && !b.is_donor
@@ -3796,7 +3845,7 @@ fn build_scheduling_poke_plan_inner(
     let mut orphaned_review_items = Vec::new();
     {
         let mut rstmt = conn.prepare(
-            "SELECT i.id, i.priority, i.owner_peer, i.labels, i.title, i.updated_at
+            "SELECT i.id, i.priority, i.tier, i.owner_peer, i.labels, i.title, i.updated_at
              FROM items i
              LEFT JOIN milestones m ON m.id = i.milestone_id
              WHERE i.status = 'review'
@@ -3819,16 +3868,17 @@ fn build_scheduling_poke_plan_inner(
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
                 ))
             })?
             .filter_map(|r| r.ok())
             .collect::<Vec<_>>();
 
-        for (id, priority, owner_peer, labels, title, updated_at) in rrows {
+        for (id, priority, tier, owner_peer, labels, title, updated_at) in rrows {
             if item_is_held(&labels) {
                 continue;
             }
@@ -3862,6 +3912,7 @@ fn build_scheduling_poke_plan_inner(
             orphaned_review_items.push(PokeOrphanedReviewItem {
                 id,
                 priority,
+                tier,
                 owner_peer,
                 idle_mins,
                 latest_review: latest_rev.map(|(rid, st, _)| format!("#{rid} {st}")),
@@ -3885,7 +3936,7 @@ fn build_scheduling_poke_plan_inner(
     // CPU-preparable lanes and active milestone first) so the selector can release cleared
     // blockers OR launch unblocked CPU/design/test prep when open candidates are thin.
     let mut blocked_items = Vec::new();
-    let blocked_sql = "SELECT i.id, i.priority, i.owner_peer, i.labels, i.title, i.milestone_id, i.updated_at
+    let blocked_sql = "SELECT i.id, i.priority, i.tier, i.owner_peer, i.labels, i.title, i.milestone_id, i.updated_at
                        FROM items i
                        LEFT JOIN milestones m ON m.id = i.milestone_id
                        WHERE i.status = 'blocked'
@@ -3897,17 +3948,18 @@ fn build_scheduling_poke_plan_inner(
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, String>(3)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
                 r.get::<_, String>(4)?,
-                r.get::<_, Option<i64>>(5)?,
-                r.get::<_, String>(6)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+                r.get::<_, String>(7)?,
             ))
         })?
         .filter_map(|r| r.ok())
         .collect::<Vec<_>>();
 
-    for (id, priority, owner_peer, labels, title, milestone_id, updated_at) in blocked_rows {
+    for (id, priority, tier, owner_peer, labels, title, milestone_id, updated_at) in blocked_rows {
         let mut dstmt = conn.prepare(
             "SELECT b.id FROM item_deps d JOIN items b ON b.id = d.blocker_id
              WHERE d.blocked_id = ?1 AND b.status NOT IN ('done', 'cancelled') ORDER BY b.id ASC",
@@ -3937,6 +3989,7 @@ fn build_scheduling_poke_plan_inner(
         blocked_items.push(PokeBlockedItem {
             id,
             priority,
+            tier,
             owner_peer,
             milestone_title,
             is_active_milestone,
@@ -4112,10 +4165,24 @@ fn render_compact_work_shortlist(
     }
 
     // 2. Orphaned review items (compact 1-line pointers, capped at 3)
-    if !plan.orphaned_review_items.is_empty() {
+    let orphaned_reviews: Vec<&PokeOrphanedReviewItem> = plan
+        .orphaned_review_items
+        .iter()
+        .filter(|o| match target_peer {
+            Some(tp) => blocked_or_review_highlight_eligible(
+                ws,
+                tp,
+                &o.tier,
+                o.owner_peer.as_deref(),
+                &plan.donor_peers,
+            ),
+            None => true,
+        })
+        .collect();
+    if !orphaned_reviews.is_empty() {
         out.push_str("\n### Orphaned Review Items (status=review with 0 open reviews/merges)\n");
         let show = 3usize;
-        for o in plan.orphaned_review_items.iter().take(show) {
+        for o in orphaned_reviews.iter().take(show) {
             out.push_str(&format!(
                 "- #{} [{}|owner={}|idle={}m|last_rev={}]: {}\n",
                 o.id,
@@ -4126,10 +4193,10 @@ fn render_compact_work_shortlist(
                 o.title
             ));
         }
-        if plan.orphaned_review_items.len() > show {
+        if orphaned_reviews.len() > show {
             out.push_str(&format!(
                 "  _(+{} more — run `peerswarm item list --status review`)_\n",
-                plan.orphaned_review_items.len() - show
+                orphaned_reviews.len() - show
             ));
         }
     }
@@ -4283,6 +4350,9 @@ fn render_compact_work_shortlist(
                 b.cpu_prep_eligible
                     && (target_peer.is_some_and(|s| b.owner_peer.as_deref() == Some(s))
                         || b.owner_peer.is_none())
+                    && target_peer
+                        .map(|tp| peer_supports_item_tier(ws, tp, &b.tier))
+                        .unwrap_or(true)
             })
             .take(3)
             .collect()
@@ -4318,13 +4388,13 @@ fn render_compact_work_shortlist(
         .filter(|b| {
             !b.hard_blocked
                 && match target_peer {
-                    Some(tp) => {
-                        b.owner_peer.is_none()
-                            || b.owner_peer.as_deref() == Some(tp)
-                            || b.owner_peer
-                                .as_deref()
-                                .is_some_and(|o| plan.donor_peers.iter().any(|d| d == o))
-                    }
+                    Some(tp) => blocked_or_review_highlight_eligible(
+                        ws,
+                        tp,
+                        &b.tier,
+                        b.owner_peer.as_deref(),
+                        &plan.donor_peers,
+                    ),
                     None => true,
                 }
         })
@@ -5032,13 +5102,21 @@ fn build_soft_pacing_hint_inner(
         let mut own_prep: Vec<&PokeBlockedItem> = plan
             .blocked_items
             .iter()
-            .filter(|b| b.cpu_prep_eligible && b.owner_peer.as_deref() == Some(peer_id))
+            .filter(|b| {
+                b.cpu_prep_eligible
+                    && b.owner_peer.as_deref() == Some(peer_id)
+                    && peer_supports_item_tier(ws, peer_id, &b.tier)
+            })
             .collect();
         if own_prep.is_empty() {
             own_prep = plan
                 .blocked_items
                 .iter()
-                .filter(|b| b.cpu_prep_eligible && b.owner_peer.is_none())
+                .filter(|b| {
+                    b.cpu_prep_eligible
+                        && b.owner_peer.is_none()
+                        && peer_supports_item_tier(ws, peer_id, &b.tier)
+                })
                 .collect();
         }
         own_prep
@@ -6138,36 +6216,35 @@ fn evaluate_pacing_poke_inner(
     // - prefer idle/waiting peers with the fewest running subagents, then least-recently-poked
     //   so multiple SURPLUS peers rotate cleanly instead of starving low-concurrency peers.
     let has_per_peer_history = any_per_peer_pacing_poke_recorded(ws, conn);
-    let eligible_surplus: Vec<(&PeerPacingSnapshot, Option<DateTime<Utc>>)> = plan
-        .peers
-        .iter()
-        .filter(|p| p.role == "surplus")
-        .filter_map(|p| {
-            if has_unread_scheduling_poke_for_peer(conn, &p.peer_id) {
-                return None;
-            }
-            let empty_idle = p.running_subagents == 0 && p.status == "idle";
-            let peer_cd = if empty_idle {
-                (cfg.pacing_poke_cooldown_mins / 2)
-                    .max(15)
-                    .min(cfg.pacing_poke_cooldown_mins)
-            } else {
-                cfg.pacing_poke_cooldown_mins
-            };
-            let peer_last = last_pacing_poke_for_peer(conn, &p.peer_id);
-            let cd_active = if let Some(last_dt) = peer_last {
-                (now - last_dt).num_minutes() < peer_cd as i64
-            } else if !has_per_peer_history {
-                recent_poke_cooldown_active(conn, now, peer_cd)
-            } else {
-                false
-            };
-            if cd_active {
-                return None;
-            }
-            Some((p, peer_last))
-        })
-        .collect();
+    let mut eligible_surplus: Vec<(&PeerPacingSnapshot, Option<DateTime<Utc>>)> = Vec::new();
+    for p in plan.peers.iter().filter(|p| p.role == "surplus") {
+        if restricted_peer_lacks_claimable_tier_work(ws, conn, &p.peer_id, now)? {
+            continue;
+        }
+        if has_unread_scheduling_poke_for_peer(conn, &p.peer_id) {
+            continue;
+        }
+        let empty_idle = p.running_subagents == 0 && p.status == "idle";
+        let peer_cd = if empty_idle {
+            (cfg.pacing_poke_cooldown_mins / 2)
+                .max(15)
+                .min(cfg.pacing_poke_cooldown_mins)
+        } else {
+            cfg.pacing_poke_cooldown_mins
+        };
+        let peer_last = last_pacing_poke_for_peer(conn, &p.peer_id);
+        let cd_active = if let Some(last_dt) = peer_last {
+            (now - last_dt).num_minutes() < peer_cd as i64
+        } else if !has_per_peer_history {
+            recent_poke_cooldown_active(conn, now, peer_cd)
+        } else {
+            false
+        };
+        if cd_active {
+            continue;
+        }
+        eligible_surplus.push((p, peer_last));
+    }
 
     if eligible_surplus.is_empty() {
         return maybe_dispatch_wip_hygiene_poke_at(ws, conn, &plan, now);
@@ -10605,6 +10682,166 @@ fast = "grok-4.7 (xhigh)"
         assert!(plan_with_fast.body.contains("TIER-RESTRICTED"), "{}", plan_with_fast.body);
         assert!(plan_with_fast.body.contains(&format!("#{}", fast_item.id)), "{}", plan_with_fast.body);
         assert!(!plan_with_fast.body.contains(&format!("#{}", std_item.id)), "{}", plan_with_fast.body);
+    }
+
+    #[test]
+    fn test_fast_only_peer_pacing_poke_requires_claimable_fast_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        std::fs::write(
+            repo.join("peerswarm.toml"),
+            r#"
+[project]
+name = "fast-only-poke-test"
+master = "agy"
+
+[budget]
+pacing_poke_cooldown_mins = 30
+pacing_poke_min_surplus_pct = 5.0
+pacing_poke_idle_mins = 10
+pacing_poke_max_candidates = 12
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.3-astra"
+
+[peers.grok]
+cli = "grok"
+vendor = "xai"
+model = "grok-4.7"
+effort = "xhigh"
+supported_tiers = ["fast"]
+
+[peers.grok.tiers]
+fast = "grok-4.7 (xhigh)"
+"#,
+        )
+        .unwrap();
+        let ws = Workspace::load_from_root(repo.to_path_buf()).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let t0 = DateTime::parse_from_rfc3339("2026-12-22T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let now_s = t0.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let stale_s = (t0 - chrono::Duration::hours(3))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_s = (t0 + chrono::Duration::hours(100))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute(
+            "UPDATE peers SET desired_state='running', schedule_state='active', status='idle', breaker_state='closed'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO accounts (peer_id, account_id, is_active, weekly_remaining_pct, weekly_resets_at, last_checked_at)
+             VALUES ('agy', 'default', 1, 4.0, ?1, ?2),
+                    ('codex', 'default', 1, 4.0, ?1, ?2),
+                    ('grok', 'default', 1, 95.0, ?1, ?2)",
+            params![reset_s, now_s],
+        )
+        .unwrap();
+
+        let mk_item = |title: &str, tier: &str, owner: Option<&str>| {
+            crate::pm::create_item(
+                &conn,
+                crate::pm::CreateItemInput {
+                    title,
+                    body: "",
+                    kind: "task",
+                    priority: "p2",
+                    tier,
+                    milestone: None,
+                    parent_id: None,
+                    owner_peer: owner,
+                    created_by: "operator",
+                    branch: None,
+                    labels: "",
+                    gh_issue_number: None,
+                    gh_pr_number: None,
+                },
+            )
+            .unwrap()
+        };
+        let std_owned = mk_item("Standard leftover owned by codex", "standard", Some("codex"));
+        let prem_open = mk_item("Premium planner work", "premium", None);
+        conn.execute(
+            "UPDATE items SET updated_at = ?1, created_at = ?1 WHERE id IN (?2, ?3)",
+            params![stale_s, std_owned.id, prem_open.id],
+        )
+        .unwrap();
+
+        let grok_pokes = |conn: &Connection| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM messages WHERE to_peer = 'grok' AND subject LIKE 'Scheduling poke:%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        assert!(
+            list_claimable_items_for_peer(&ws, &conn, "grok", t0, None)
+                .unwrap()
+                .is_empty(),
+            "fast-only grok must see 0 claimable items when only standard/premium work exists"
+        );
+        assert!(
+            evaluate_pacing_poke_at(&ws, &conn, t0).unwrap().is_none(),
+            "first evaluate seeds surplus timers and must not fire"
+        );
+        let fired_none = evaluate_pacing_poke_at(&ws, &conn, t0 + chrono::Duration::minutes(12)).unwrap();
+        assert!(
+            fired_none.is_none(),
+            "fast-only grok must not receive a pacing-surplus poke when 0 claimable fast items exist: {:?}",
+            fired_none.as_ref().map(|p| (&p.selector_peer, &p.body))
+        );
+        assert_eq!(grok_pokes(&conn), 0, "0 pacing-surplus pokes must be emitted to grok");
+
+        let fast_item = mk_item("Fast doc cleanup", "fast", None);
+        let claimable = list_claimable_items_for_peer(&ws, &conn, "grok", t0, None).unwrap();
+        assert_eq!(claimable.len(), 1);
+        assert_eq!(claimable[0].id, fast_item.id);
+
+        assert!(
+            evaluate_pacing_poke_at(&ws, &conn, t0 + chrono::Duration::minutes(12))
+                .unwrap()
+                .is_none(),
+            "adding a fast item re-seeds grok surplus persistence before the poke fires"
+        );
+        let fired = evaluate_pacing_poke_at(&ws, &conn, t0 + chrono::Duration::minutes(24))
+            .unwrap()
+            .expect("pacing poke should fire once a claimable fast item exists");
+        assert_eq!(fired.selector_peer.as_deref(), Some("grok"));
+        assert!(
+            fired.body.contains(&format!("#{}", fast_item.id)),
+            "poke highlights must include the claimable fast item:\n{}",
+            fired.body
+        );
+        assert!(
+            !fired.body.contains(&format!("#{}", std_owned.id)),
+            "poke highlights must exclude standard items owned by another peer:\n{}",
+            fired.body
+        );
+        assert!(
+            !fired.body.contains(&format!("#{}", prem_open.id)),
+            "poke highlights must exclude premium items:\n{}",
+            fired.body
+        );
+        assert_eq!(grok_pokes(&conn), 1);
+        for item in &fired.suggested_items {
+            assert_eq!(
+                item.0, fast_item.id,
+                "suggested highlight items must be only the fast claimable item: {:?}",
+                fired.suggested_items
+            );
+        }
     }
 
     #[test]
