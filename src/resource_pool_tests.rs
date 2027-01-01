@@ -4632,8 +4632,8 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             verify_budget: Duration::from_secs(5),
         }).is_err());
 
-        // Drop CPU-only export-mem (no teardown hook required).
-        let mut hook_called = false;
+        // Drop export-mem (classified fail_closed_teardown in peerswarm -> runs teardown hook).
+        let mut export_mem_hook = false;
         let res1 = drop_ticket_locks_with_teardown(
             &ws,
             &mut conn,
@@ -4645,14 +4645,15 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
                 force: false,
                 verify_budget: Duration::from_secs(5),
             },
-            |_, _, _| {
-                hook_called = true;
+            |_, _, ctx| {
+                export_mem_hook = true;
+                assert!(ctx.local_fail_closed);
                 Ok(())
             },
         )
         .unwrap();
-        assert!(!hook_called, "pure CPU-only drop should not run teardown hook");
-        assert!(!res1.teardown_checked);
+        assert!(export_mem_hook, "fail-closed export-mem drop must invoke teardown hook");
+        assert!(res1.teardown_checked);
         assert_eq!(res1.authorized_by, "holder_pid");
         assert_eq!(res1.dropped_locks, vec!["export-mem"]);
         assert_eq!(res1.remaining_locks, vec!["ostrich", "release-build", "build"]);
@@ -4783,13 +4784,29 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             container: None, force: false, verify_budget: Duration::from_secs(5),
         }).is_err());
 
-        // Matching --ready-file authorizes the drop.
+        // Matching --ready-file authorizes dropping pure CPU-only `build` without teardown hook.
         let good_rf = tmp.path().join("good.json");
         std::fs::write(&good_rf, serde_json::json!({"ticket_seq": seq, "pid": sib.pid}).to_string()).unwrap();
-        let res3 = drop_ticket_locks(&ws, &mut conn, DropOptions {
-            seq, locks: lock_vec(&["build"]), ready_file: Some(&good_rf),
-            container: None, force: false, verify_budget: Duration::from_secs(5),
-        }).unwrap();
+        let mut cpu_hook_called = false;
+        let res3 = drop_ticket_locks_with_teardown(
+            &ws,
+            &mut conn,
+            DropOptions {
+                seq,
+                locks: lock_vec(&["build"]),
+                ready_file: Some(&good_rf),
+                container: None,
+                force: false,
+                verify_budget: Duration::from_secs(5),
+            },
+            |_, _, _| {
+                cpu_hook_called = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!cpu_hook_called, "pure CPU-only build drop must not invoke teardown hook");
+        assert!(!res3.teardown_checked);
         assert_eq!(res3.authorized_by, "ready_file");
         assert_eq!(res3.remaining_locks, vec!["release-build"]);
 
@@ -4801,6 +4818,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
         assert!(last_err.contains("cannot drop all remaining locks"), "got: {last_err}");
 
         // --force authorizes recovery on sibling-owned ticket; ancestor_pid authorizes descendant.
+        manual_release(&mut conn, seq, true).unwrap();
         let force_seq = 500;
         insert_held_ticket(
             &conn, force_seq, sib.pid, sib.ticks,
@@ -4812,6 +4830,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             container: None, force: true, verify_budget: Duration::from_secs(5),
         }).unwrap();
         assert_eq!(res_force.authorized_by, "force");
+        manual_release(&mut conn, force_seq, true).unwrap();
 
         let anc = ancestor_pids(my_pid);
         if let Some(&(parent_pid, parent_ticks)) = anc.iter().find(|&&(p, _)| p != my_pid) {
@@ -4826,6 +4845,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
                 container: None, force: false, verify_budget: Duration::from_secs(5),
             }).unwrap();
             assert_eq!(res_anc.authorized_by, "ancestor_pid");
+            manual_release(&mut conn, anc_seq, true).unwrap();
         }
 
         // Nested pass-through ticket (empty own allocs, enclosing_gate_seq set) cannot drop.
@@ -4855,7 +4875,6 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             container: None, force: true, verify_budget: Duration::from_secs(5),
         }).is_err());
 
-        manual_release(&mut conn, seq, true).unwrap();
         assert!(drop_ticket_locks(&ws, &mut conn, DropOptions {
             seq, locks: lock_vec(&["release-build"]), ready_file: None,
             container: None, force: true, verify_budget: Duration::from_secs(5),
@@ -5014,6 +5033,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             |_, _, _| Ok(()),
         ).unwrap_err().to_string();
         assert!(rem_err.contains("cannot drop all remaining locks"), "got: {rem_err}");
+        manual_release(&mut conn, 31, true).unwrap();
 
         // Partial-slot drop (1/3 kakapo) is refused fail-closed.
         insert_held_ticket(
@@ -5030,6 +5050,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             |_, _, _| Ok(()),
         ).unwrap_err().to_string();
         assert!(part_err.contains("partial-slot"), "got: {part_err}");
+        manual_release(&mut conn, 32, true).unwrap();
 
         // Full 3/3 kakapo with missing companion kakapo-gpu is refused fail-closed.
         insert_held_ticket(
@@ -5060,6 +5081,8 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             (43, Some(42), Some("remote cleanup unconfirmed")),
         ];
         for (seq, fenced_job_id, fence_reason) in cases {
+            conn.execute("DELETE FROM resource_allocations", []).unwrap();
+            conn.execute("DELETE FROM resource_tickets", []).unwrap();
             insert_held_ticket(
                 &conn, seq, my_pid, my_ticks,
                 &["release-build", "build"], Some(&["release-build", "build"]), false,
@@ -5161,6 +5184,8 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
         assert!(partial_release_token(&conn, 100).is_none());
 
         // 3. Racing fence_ticket_after_unconfirmed_teardown during hook.
+        conn.execute("DELETE FROM resource_partial_releases", []).unwrap();
+        conn.execute("DELETE FROM resource_allocations", []).unwrap();
         insert_held_ticket(
             &conn, 101, my_pid, my_ticks,
             &["release-build", "ostrich"], Some(&["release-build", "ostrich"]), false,
@@ -5188,6 +5213,8 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
         assert!(partial_release_token(&conn, 101).is_none());
 
         // 4. Racing manual_release(..., true) during hook: zero double-free, clean abort, token audited.
+        conn.execute("DELETE FROM resource_partial_releases", []).unwrap();
+        conn.execute("DELETE FROM resource_allocations", []).unwrap();
         insert_held_ticket(
             &conn, 102, my_pid, my_ticks,
             &["release-build", "ostrich"], Some(&["release-build", "ostrich"]), false,
@@ -5224,6 +5251,8 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
         assert!(rel_details.contains(&captured_tok));
 
         // 5. Racing release_ticket_after_confirmed_teardown during hook: zero double-free.
+        conn.execute("DELETE FROM resource_partial_releases", []).unwrap();
+        conn.execute("DELETE FROM resource_allocations", []).unwrap();
         insert_held_ticket(
             &conn, 103, my_pid, my_ticks,
             &["release-build", "ostrich"], Some(&["release-build", "ostrich"]), false,
@@ -5248,6 +5277,8 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
         assert!(allocs_map(&conn, 103).is_empty());
 
         // 6. Concurrent live reservation blocks second drop even with --force; replaced token preserved on abort.
+        conn.execute("DELETE FROM resource_partial_releases", []).unwrap();
+        conn.execute("DELETE FROM resource_allocations", []).unwrap();
         insert_held_ticket(
             &conn, 104, my_pid, my_ticks,
             &["release-build", "ostrich"], Some(&["release-build", "ostrich"]), false,
@@ -5314,6 +5345,8 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
         assert!(partial_release_token(&conn, 104).is_none());
 
         // 8. guard_durable_cancel_for_pid escalates active reservation even with blank fence_reason.
+        conn.execute("DELETE FROM resource_partial_releases", []).unwrap();
+        conn.execute("DELETE FROM resource_allocations", []).unwrap();
         insert_held_ticket(
             &conn, 105, my_pid, my_ticks,
             &["release-build", "ostrich"], Some(&["release-build", "ostrich"]), false,
@@ -5332,6 +5365,18 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
         // 9. reap_dead_in_tx with active reservation: fail-closed -> supervisor died fence;
         //    corrupt dropping_resources_json -> fail-closed; hard-fenced -> keeps hard fence;
         //    CPU-only & previously-dropped-hardware tickets release cleanly!
+        let run_reap = |conn: &mut Connection| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+            let _ = reap_dead_in_tx(&ws, &tx).unwrap();
+            tx.commit().unwrap();
+        };
+        let reset_db = |conn: &Connection| {
+            conn.execute("DELETE FROM resource_partial_releases", []).unwrap();
+            conn.execute("DELETE FROM resource_allocations", []).unwrap();
+            conn.execute("DELETE FROM resource_tickets", []).unwrap();
+        };
+
+        reset_db(&conn);
         insert_held_ticket(
             &conn, 110, 999998, 1,
             &["release-build", "ostrich"], Some(&["release-build", "ostrich"]), false,
@@ -5342,6 +5387,12 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
              VALUES (110, 'tok-110', '[\"ostrich\"]', 999998, 1, '2026-12-31T00:00:00Z')",
             [],
         ).unwrap();
+        run_reap(&mut conn);
+        assert_eq!(ticket_state(&conn, 110).0, "held");
+        assert_eq!(ticket_state(&conn, 110).2.as_deref(), Some(SUPERVISOR_DIED_DURING_TEARDOWN_FENCE));
+        assert!(partial_release_token(&conn, 110).is_none());
+
+        reset_db(&conn);
         insert_held_ticket(
             &conn, 111, 999997, 1,
             &["release-build", "build"], Some(&["release-build", "build"]), false,
@@ -5352,6 +5403,12 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
              VALUES (111, 'tok-111', 'not-valid-json', 999997, 1, '2026-12-31T00:00:00Z')",
             [],
         ).unwrap();
+        run_reap(&mut conn);
+        assert_eq!(ticket_state(&conn, 111).0, "held");
+        assert_eq!(ticket_state(&conn, 111).2.as_deref(), Some(SUPERVISOR_DIED_DURING_TEARDOWN_FENCE));
+        assert!(partial_release_token(&conn, 111).is_none());
+
+        reset_db(&conn);
         insert_held_ticket(
             &conn, 112, 999996, 1,
             &["release-build", "ostrich"], Some(&["release-build", "ostrich"]), false,
@@ -5366,6 +5423,13 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
              VALUES (112, 'tok-112', '[\"ostrich\"]', 999996, 1, '2026-12-31T00:00:00Z')",
             [],
         ).unwrap();
+        run_reap(&mut conn);
+        assert_eq!(ticket_state(&conn, 112).0, "held");
+        assert_eq!(ticket_state(&conn, 112).1, Some(77));
+        assert_eq!(ticket_state(&conn, 112).2.as_deref(), Some("hard-fence"));
+        assert!(partial_release_token(&conn, 112).is_none());
+
+        reset_db(&conn);
         insert_held_ticket(
             &conn, 113, 999995, 1,
             &["release-build", "build"], Some(&["release-build", "build"]), false,
@@ -5376,7 +5440,12 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
              VALUES (113, 'tok-113', '[\"build\"]', 999995, 1, '2026-12-31T00:00:00Z')",
             [],
         ).unwrap();
+        run_reap(&mut conn);
+        assert_eq!(ticket_state(&conn, 113).0, "released");
+        assert!(partial_release_token(&conn, 113).is_none());
+
         // Ticket 114 originally held ostrich, dropped it earlier, now has provisional fence on CPU-only build.
+        reset_db(&conn);
         insert_held_ticket(
             &conn, 114, 999994, 1,
             &["release-build", "build", "ostrich"], Some(&["release-build", "build"]), false,
@@ -5386,27 +5455,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             "UPDATE resource_tickets SET fence_reason = ?1 WHERE seq = 114",
             params![TEARDOWN_IN_PROGRESS_FENCE],
         ).unwrap();
-
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
-        let _ = reap_dead_in_tx(&ws, &tx).unwrap();
-        tx.commit().unwrap();
-
-        assert_eq!(ticket_state(&conn, 110).0, "held");
-        assert_eq!(ticket_state(&conn, 110).2.as_deref(), Some(SUPERVISOR_DIED_DURING_TEARDOWN_FENCE));
-        assert!(partial_release_token(&conn, 110).is_none());
-
-        assert_eq!(ticket_state(&conn, 111).0, "held");
-        assert_eq!(ticket_state(&conn, 111).2.as_deref(), Some(SUPERVISOR_DIED_DURING_TEARDOWN_FENCE));
-        assert!(partial_release_token(&conn, 111).is_none());
-
-        assert_eq!(ticket_state(&conn, 112).0, "held");
-        assert_eq!(ticket_state(&conn, 112).1, Some(77));
-        assert_eq!(ticket_state(&conn, 112).2.as_deref(), Some("hard-fence"));
-        assert!(partial_release_token(&conn, 112).is_none());
-
-        assert_eq!(ticket_state(&conn, 113).0, "released");
-        assert!(partial_release_token(&conn, 113).is_none());
-
+        run_reap(&mut conn);
         assert_eq!(ticket_state(&conn, 114).0, "released");
     }
 
@@ -5457,7 +5506,8 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
         };
         assert!(verify_drop_workload_teardown_with_tools(&ws, &conn, &ctx_fail, &tools).is_err());
 
-        // Dropping gpu0 while holding gpu0,gpu1 checks ONLY gpu0 and skips local labelled docker stop.
+        // Dropping gpu0 while holding gpu0,gpu1 checks ONLY gpu0 and skips local labelled docker stop:
+        // a live compute process on retained gpu1 (GPU-BBB) MUST NOT block dropping gpu0 (GPU-AAA).
         insert_held_ticket(
             &conn, 121, my_pid, my_ticks,
             &["gpu0", "gpu1"], Some(&["gpu0", "gpu1"]), false,
@@ -5472,7 +5522,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
         make_mock_exec(
             &bin, "nvidia-smi",
             &format!(
-                "echo \"nvidia-smi $*\" >> '{}'\ncase \"$*\" in *query-gpu=index,uuid*) echo '0, GPU-AAA'; echo '1, GPU-BBB' ;; *) ;; esac\nexit 0",
+                "echo \"nvidia-smi $*\" >> '{}'\ncase \"$*\" in *query-gpu=index,uuid*) echo '0, GPU-AAA'; echo '1, GPU-BBB' ;; *query-compute-apps=*) echo 'GPU-BBB, 4242, 1024' ;; *) ;; esac\nexit 0",
                 nvidia_log.display()
             ),
         );
@@ -5495,11 +5545,28 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             job_identity: None,
             verify_deadline: Instant::now() + Duration::from_secs(2),
         };
-        assert!(verify_drop_workload_teardown_with_tools(&ws, &conn, &ctx_gpu0, &tools).is_ok());
+        assert!(
+            verify_drop_workload_teardown_with_tools(&ws, &conn, &ctx_gpu0, &tools).is_ok(),
+            "compute process on retained gpu1 (GPU-BBB) must not block dropping gpu0 (GPU-AAA)"
+        );
         assert!(!docker_log.exists(), "must not stop labelled local containers while gpu1 remains held");
         let nlog = std::fs::read_to_string(&nvidia_log).unwrap();
-        assert!(nlog.contains("GPU-AAA"), "must query dropped gpu0 UUID, got: {nlog}");
-        assert!(!nlog.contains("GPU-BBB"), "must NOT query retained gpu1 UUID, got: {nlog}");
+        assert!(nlog.contains("query-gpu=index,uuid"), "got: {nlog}");
+        assert!(nlog.contains("query-compute-apps="), "got: {nlog}");
+
+        // Conversely, a live compute process on dropped gpu0 (GPU-AAA) MUST fail closed.
+        make_mock_exec(
+            &bin, "nvidia-smi",
+            "case \"$*\" in *query-gpu=index,uuid*) echo '0, GPU-AAA'; echo '1, GPU-BBB' ;; *query-compute-apps=*) echo 'GPU-AAA, 424242, 1024' ;; *) ;; esac\nexit 0",
+        );
+        let ctx_gpu0_busy = DropTeardownContext {
+            verify_deadline: Instant::now() + Duration::from_millis(250),
+            ..ctx_gpu0.clone()
+        };
+        assert!(
+            verify_drop_workload_teardown_with_tools(&ws, &conn, &ctx_gpu0_busy, &tools).is_err(),
+            "live compute process on dropped gpu0 (GPU-AAA) must fail closed"
+        );
     }
 
     #[test]
