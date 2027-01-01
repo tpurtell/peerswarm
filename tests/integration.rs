@@ -39655,7 +39655,7 @@ fn test_durable_job_runner_uses_validated_stable_executable_without_dispatching(
             .env("MOCK_LAUNCH_ARGS", &capture)
             .args(["--root", root.to_str().unwrap(), "job", "run", "--name", "stable-exe-fixture",
                 "--peer", "agy", "--workdir", root.to_str().unwrap(), "--locks", "build",
-                "--", "false"])
+                "--wip-slot", "first", "--wip-slot", "inst/second", "--", "false"])
             .output().unwrap()
     };
     for invalid in ["./missing", "./not-executable"] {
@@ -39673,6 +39673,23 @@ fn test_durable_job_runner_uses_validated_stable_executable_without_dispatching(
     let script = std::fs::read_to_string(script_path).unwrap();
     let stable = tmux::shell_quote(root.join("./peer's warm").to_str().unwrap());
     assert!(script.contains(&format!("{stable} --root")));
+    assert!(script.contains(&format!("export PEERSWARM_WIP_REGISTRAR={stable}")));
+    let (id, unit): (i64, String) = conn.query_row(
+        "SELECT id, unit_name FROM jobs", [], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap();
+    let registered = Command::new(&bin).current_dir(&root)
+        .env("PEERSWARM_JOB_ID", id.to_string())
+        .env("PEERSWARM_JOB_UNIT", unit)
+        .args(["--root", root.to_str().unwrap(), "job", "register-wip",
+            "--root-path", "/builds/wip-inst", "inst/third", "inst/third"])
+        .output().unwrap();
+    assert!(registered.status.success(), "{}", String::from_utf8_lossy(&registered.stderr));
+    let slots: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM job_wip_slots WHERE job_id=?1 AND
+         (instance,slot,root_path) IN (('','first',''), ('inst','second',''), ('inst','third','/builds/wip-inst'))",
+        [id], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(slots, 3);
     assert!(script.lines().any(|l| l.starts_with(&stable) && l.contains("resource exec --locks build")));
     assert_eq!(script.lines().filter(|l| l.contains("job _finish")).count(), 3);
     assert!(script.lines().filter(|l| l.contains("job _finish")).all(|l| l.trim_start().starts_with(&stable)));
