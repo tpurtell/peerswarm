@@ -2886,7 +2886,10 @@ pub fn build_launch_plan(
                             return false;
                         }
                         let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-                        canon != wt_canon && (trusted.contains(&canon) || trusted.contains(p))
+                        canon != wt_canon
+                            && !wt_canon.starts_with(&canon)
+                            && !canon.starts_with(&wt_canon)
+                            && (trusted.contains(&canon) || trusted.contains(p))
                     })
                     .cloned()
                     .collect();
@@ -11778,7 +11781,11 @@ model = "gemini-4-neon-xhigh"
         std::fs::create_dir_all(&untrusted_dir).unwrap();
         std::fs::write(
             grok_home.join("trusted_folders.toml"),
-            format!("[folders.\"{}\"]\ntrusted = true\n", trusted_dir.display()),
+            format!(
+                "[folders.\"{}\"]\ntrusted = true\n\n[folders.\"{}\"]\ntrusted = true\n",
+                trusted_dir.display(),
+                repo.display()
+            ),
         )
         .unwrap();
         let wt = repo.join("peerswarm.state/peers/grok/main");
@@ -11823,6 +11830,11 @@ env = {{ GROK_HOME = "{}" }}
             fresh_plan.worktree
         );
         assert!(!fresh_plan.argv.iter().any(|a| a == &untrusted_dir.display().to_string()));
+        assert!(
+            !fresh_plan.argv.iter().any(|a| a == &repo.display().to_string()),
+            "trusted ancestor repo overlapping cwd must not be passed to --add-dir: {:?}",
+            fresh_plan.argv
+        );
 
         sessions.peers.insert("grok".into(), fresh_plan.session_id.clone());
         let resumed_plan = build_launch_plan(&ws, "grok", peer, None, &mut sessions, false);
