@@ -2136,6 +2136,7 @@ fn validate_pool_prefer_for_request(
     ws: &Workspace,
     parsed: &ParsedResourceRequest,
     prefer: &[String],
+    pool_allow: &BTreeMap<String, Vec<String>>,
 ) -> Result<()> {
     if prefer.is_empty() {
         return Ok(());
@@ -2148,14 +2149,34 @@ fn validate_pool_prefer_for_request(
     }
     let req_pools: Vec<&str> = parsed.pool_counts.keys().map(String::as_str).collect();
     for m in prefer {
-        let valid = req_pools.iter().any(|pn| {
-            ws.allocatable_pool(pn)
-                .is_some_and(|p| p.members.iter().any(|pm| pm == m))
-        });
-        if !valid {
+        let containing_pools: Vec<&str> = req_pools
+            .iter()
+            .copied()
+            .filter(|pn| {
+                ws.allocatable_pool(pn)
+                    .is_some_and(|p| p.members.iter().any(|pm| pm == m))
+            })
+            .collect();
+        if containing_pools.is_empty() {
             bail!(
                 "unknown preferred member '{}' for requested pool(s) [{}]",
                 m,
+                req_pools.join(", ")
+            );
+        }
+        let allowed_in_any = containing_pools.iter().any(|pn| {
+            pool_allow
+                .get(*pn)
+                .is_none_or(|allow| allow.iter().any(|a| a == m))
+        });
+        if !allowed_in_any {
+            let pn = containing_pools[0];
+            let allow = &pool_allow[pn];
+            bail!(
+                "preferred member '{}' is outside --pool-allow {}={} (requested pool(s): [{}])",
+                m,
+                pn,
+                allow.join(","),
                 req_pools.join(", ")
             );
         }
@@ -3181,16 +3202,18 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
                     continue;
                 }
                 let (owner_peer, job_id, job_host, holder) = resolve_holder(t);
-                let infeasible_reason = check_ticket_feasibility(
-                    ws,
-                    &t.resources,
-                    t.exclusive,
-                    false,
-                    &drains,
-                    &dead_fenced,
-                    &t.pool_allow,
-                )
-                .err();
+                let infeasible_reason = t.pool_allow_corrupt_reason.clone().or_else(|| {
+                    check_ticket_feasibility(
+                        ws,
+                        &t.resources,
+                        t.exclusive,
+                        false,
+                        &drains,
+                        &dead_fenced,
+                        &t.pool_allow,
+                    )
+                    .err()
+                });
                 queued.push(QueueSummary {
                     no_backfill: t.no_backfill,
                     seq: t.seq,
@@ -3275,16 +3298,18 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
                 continue;
             };
             let (owner_peer, job_id, job_host, holder) = resolve_holder(t);
-            let infeasible_reason = check_ticket_feasibility(
-                ws,
-                &t.resources,
-                t.exclusive,
-                false,
-                &drains,
-                &dead_fenced,
-                &t.pool_allow,
-            )
-            .err();
+            let infeasible_reason = t.pool_allow_corrupt_reason.clone().or_else(|| {
+                check_ticket_feasibility(
+                    ws,
+                    &t.resources,
+                    t.exclusive,
+                    false,
+                    &drains,
+                    &dead_fenced,
+                    &t.pool_allow,
+                )
+                .err()
+            });
             if infeasible_reason.is_none() {
                 feasible_queued_demand = feasible_queued_demand.saturating_add(cnt);
             }
@@ -3703,6 +3728,7 @@ fn check_partial_drop_handoff_credit_in_tx(
         .iter()
         .filter(|t| {
             t.enclosing_gate_seq != Some(seq)
+                && t.pool_allow_corrupt_reason.is_none()
                 && check_ticket_feasibility(
                     ws,
                     &t.resources,
@@ -4260,6 +4286,11 @@ fn check_nesting_in_tx(
                         )));
                     }
                 }
+                if let Some(ref reason) = t.pool_allow_corrupt_reason {
+                    return Ok(NestCheck::Refused(format!(
+                        "refusing nested pool request '{pool_name}:{k}' inside {holder}{bf_note}: {reason}"
+                    )));
+                }
                 if let Some(outer_allow) = t.pool_allow.get(pool_name) {
                     if !outer_allow.iter().any(|a| a == m) {
                         return Ok(NestCheck::Refused(format!(
@@ -4270,6 +4301,12 @@ fn check_nesting_in_tx(
                 }
                 if let Some((bt, _)) = backing {
                     if bt.seq != t.seq {
+                        if let Some(ref reason) = bt.pool_allow_corrupt_reason {
+                            return Ok(NestCheck::Refused(format!(
+                                "refusing nested pool request '{pool_name}:{k}' inside {holder}{bf_note}: backing ticket #{} {reason}",
+                                bt.seq
+                            )));
+                        }
                         if let Some(backing_allow) = bt.pool_allow.get(pool_name) {
                             if !backing_allow.iter().any(|a| a == m) {
                                 return Ok(NestCheck::Refused(format!(
@@ -4330,6 +4367,11 @@ fn check_nesting_in_tx(
         // Enforce outer/backing `--pool-allow` on concrete nested requests targeting pool members.
         for req in &parsed.concrete {
             if let Some((pool_name, _)) = ws.pool_for_member(req) {
+                if let Some(ref reason) = t.pool_allow_corrupt_reason {
+                    return Ok(NestCheck::Refused(format!(
+                        "refusing nested lock request '{req}' inside {holder}{bf_note}: {reason}"
+                    )));
+                }
                 if let Some(outer_allow) = t.pool_allow.get(pool_name) {
                     if !outer_allow.iter().any(|a| a == req) {
                         return Ok(NestCheck::Refused(format!(
@@ -4340,6 +4382,12 @@ fn check_nesting_in_tx(
                 }
                 if let Some((bt, _)) = backing {
                     if bt.seq != t.seq {
+                        if let Some(ref reason) = bt.pool_allow_corrupt_reason {
+                            return Ok(NestCheck::Refused(format!(
+                                "refusing nested lock request '{req}' inside {holder}{bf_note}: backing ticket #{} {reason}",
+                                bt.seq
+                            )));
+                        }
                         if let Some(backing_allow) = bt.pool_allow.get(pool_name) {
                             if !backing_allow.iter().any(|a| a == req) {
                                 return Ok(NestCheck::Refused(format!(
@@ -4597,8 +4645,8 @@ pub fn acquire_ticket_with_pool_options_deadline(
         None => Vec::new(),
     };
     let pool_allow = parse_pool_allow_args(pool_allow_raw)?;
-    validate_pool_prefer_for_request(active_ws.as_ref(), &parsed, &pool_prefer)?;
     validate_pool_allow_for_request(active_ws.as_ref(), &parsed, &pool_allow)?;
+    validate_pool_prefer_for_request(active_ws.as_ref(), &parsed, &pool_prefer, &pool_allow)?;
     if exclusive && parsed.has_pool_counts() {
         let pool_toks: Vec<String> = parsed
             .pool_counts
@@ -4962,14 +5010,15 @@ pub fn acquire_ticket_with_pool_options_deadline(
                                     if !reloaded_ws.config_pools_active() {
                                         let new_parsed =
                                             reloaded_ws.parse_resource_request(locks)?;
+                                        validate_pool_allow_for_request(
+                                            &reloaded_ws,
+                                            &new_parsed,
+                                            &pool_allow,
+                                        )?;
                                         validate_pool_prefer_for_request(
                                             &reloaded_ws,
                                             &new_parsed,
                                             &pool_prefer,
-                                        )?;
-                                        validate_pool_allow_for_request(
-                                            &reloaded_ws,
-                                            &new_parsed,
                                             &pool_allow,
                                         )?;
                                         if exclusive && new_parsed.has_pool_counts() {
@@ -5869,8 +5918,291 @@ struct PoolOlderContention<'a> {
     soft_pin_waiters: Vec<(&'a ResourceTicket, BTreeSet<String>)>,
 }
 
+/// Unit-demand specification for bipartite matching over eligible pool members.
+/// Each entry expands to `count` indistinguishable unit demands, each eligible to match any
+/// available member `m` where `!pins.contains(m)` and `allow` (when `Some`) includes `m`.
+struct PoolDemand<'a> {
+    pins: &'a BTreeSet<String>,
+    allow: Option<&'a [String]>,
+    count: usize,
+}
+
+/// Compute the maximum number of unit pool demands simultaneously satisfiable by distinct
+/// members in `available_members` using Kuhn's augmenting-path bipartite matching.
+fn max_older_pool_demand_served(
+    available_members: &[&str],
+    demands: &[PoolDemand<'_>],
+) -> usize {
+    if available_members.is_empty() || demands.is_empty() {
+        return 0;
+    }
+    let m_len = available_members.len();
+    let mut adj: Vec<Vec<usize>> = Vec::new();
+    for d in demands {
+        if d.count == 0 {
+            continue;
+        }
+        let edges: Vec<usize> = available_members
+            .iter()
+            .enumerate()
+            .filter_map(|(j, &member)| {
+                let not_pinned = !d.pins.contains(member);
+                let allowed = d.allow.is_none_or(|a| a.iter().any(|x| x == member));
+                (not_pinned && allowed).then_some(j)
+            })
+            .collect();
+        if edges.is_empty() {
+            continue;
+        }
+        // A single demand group can never match more distinct members than its edge count.
+        let capped = d.count.min(edges.len());
+        for _ in 0..capped {
+            adj.push(edges.clone());
+        }
+    }
+    if adj.is_empty() {
+        return 0;
+    }
+    let mut match_member: Vec<Option<usize>> = vec![None; m_len];
+    let mut matched = 0usize;
+
+    fn try_augment(
+        u: usize,
+        adj: &[Vec<usize>],
+        match_member: &mut [Option<usize>],
+        seen: &mut [bool],
+    ) -> bool {
+        for &j in &adj[u] {
+            if seen[j] {
+                continue;
+            }
+            seen[j] = true;
+            if match_member[j].is_none_or(|other| try_augment(other, adj, match_member, seen)) {
+                match_member[j] = Some(u);
+                return true;
+            }
+        }
+        false
+    }
+
+    let mut seen = vec![false; m_len];
+    for u in 0..adj.len() {
+        seen.fill(false);
+        if try_augment(u, &adj, &mut match_member, &mut seen) {
+            matched += 1;
+            if matched == m_len {
+                break;
+            }
+        }
+    }
+    matched
+}
+
+/// Select `count` members from `candidates` (ordered by `(is_pinned_by_older, pref_rank, idx)`),
+/// choosing the lexicographically earliest `count`-subset whose removal leaves
+/// `max_older_pool_demand_served` at its pre-pick maximum (`target_m`).
+/// Falls back to the first `count` candidates if no subset preserves `target_m` (or if the bounded
+/// DFS search budget is exceeded), letting `allows_surplus` decide backfill normally.
+fn pick_pool_members_preserving_matching<'a>(
+    candidates: &[&'a str],
+    count: usize,
+    avail_before: &[&str],
+    demands: &[PoolDemand<'_>],
+) -> Vec<&'a str> {
+    if count == 0 || candidates.len() <= count || demands.is_empty() {
+        return candidates.iter().copied().take(count).collect();
+    }
+    let target_m = max_older_pool_demand_served(avail_before, demands);
+    if target_m == 0 {
+        return candidates.iter().copied().take(count).collect();
+    }
+
+    let first_pick: Vec<&'a str> = candidates.iter().copied().take(count).collect();
+    let avail_first: Vec<&str> = avail_before
+        .iter()
+        .copied()
+        .filter(|m| !first_pick.contains(m))
+        .collect();
+    if max_older_pool_demand_served(&avail_first, demands) >= target_m {
+        return first_pick;
+    }
+
+    const MAX_DFS_VISITS: usize = 256;
+    let mut chosen: Vec<&'a str> = Vec::with_capacity(count);
+    let mut visits = 0usize;
+
+    #[allow(clippy::too_many_arguments)]
+    fn dfs<'a>(
+        start: usize,
+        need: usize,
+        candidates: &[&'a str],
+        avail_before: &[&str],
+        demands: &[PoolDemand<'_>],
+        target_m: usize,
+        chosen: &mut Vec<&'a str>,
+        visits: &mut usize,
+    ) -> bool {
+        if need == 0 {
+            return true;
+        }
+        if candidates.len() - start < need {
+            return false;
+        }
+        for idx in start..=(candidates.len() - need) {
+            if *visits >= MAX_DFS_VISITS {
+                return false;
+            }
+            *visits += 1;
+            chosen.push(candidates[idx]);
+            let avail_partial: Vec<&str> = avail_before
+                .iter()
+                .copied()
+                .filter(|m| !chosen.contains(m))
+                .collect();
+            if max_older_pool_demand_served(&avail_partial, demands) >= target_m
+                && dfs(
+                    idx + 1,
+                    need - 1,
+                    candidates,
+                    avail_before,
+                    demands,
+                    target_m,
+                    chosen,
+                    visits,
+                )
+            {
+                return true;
+            }
+            chosen.pop();
+        }
+        false
+    }
+
+    if dfs(
+        0,
+        count,
+        candidates,
+        avail_before,
+        demands,
+        target_m,
+        &mut chosen,
+        &mut visits,
+    ) {
+        chosen
+    } else {
+        first_pick
+    }
+}
+
+/// Check whether ticket `t` (with counted demand `n_t`, concrete pins `pinned_t`, touched pool
+/// members `touched_t`, and optional allowlist `t_allow`) can coexist with active older waiters
+/// `ahead` at a candidate time when `free_at` lists the completely free eligible pool members.
+///
+/// Uses the exact same bipartite-matching rule as `PoolOlderContention::allows_surplus`:
+/// - When `n_t > 0`: there exist `n_t` distinct free allowed members for `t` without reducing the
+///   maximum number of `ahead` demands matched on `avail` iff
+///   `M(avail, ahead + [t]) >= M(avail, ahead) + n_t`.
+/// - When `n_t == 0` (concrete pin or dual-use build seed): `t` touches no hard-pinned member, and
+///   removing `touched_t` (with partly-used eligible members in `touched_t` included in `before`)
+///   does not reduce `M(before, ahead)`.
+#[allow(clippy::too_many_arguments)]
+fn pool_surplus_ok_at_time(
+    elig_names: &[String],
+    free_at: &[&str],
+    ahead: &[&(&ResourceTicket, BTreeSet<String>, usize, f64, bool)],
+    pool_name: &str,
+    n_t: usize,
+    pinned_t: &BTreeSet<String>,
+    touched_t: &BTreeSet<String>,
+    t_allow: Option<&[String]>,
+    check_pins_ready: bool,
+) -> bool {
+    let mut p_ahead_hard: BTreeSet<&str> = BTreeSet::new();
+    let mut p_ahead_all: BTreeSet<&str> = BTreeSet::new();
+    let mut ahead_demands: Vec<PoolDemand<'_>> = Vec::new();
+    for &(prev, pins, pn, _, is_soft) in ahead {
+        for pm in pins {
+            p_ahead_all.insert(pm.as_str());
+            if !*is_soft {
+                p_ahead_hard.insert(pm.as_str());
+            }
+        }
+        if *pn > 0 {
+            ahead_demands.push(PoolDemand {
+                pins,
+                allow: prev.pool_allow.get(pool_name).map(Vec::as_slice),
+                count: *pn,
+            });
+        }
+    }
+    if n_t > 0 {
+        let pins_ok = pinned_t.iter().all(|pm| {
+            (!check_pins_ready || free_at.contains(&pm.as_str()))
+                && !p_ahead_hard.contains(pm.as_str())
+        });
+        if !pins_ok {
+            return false;
+        }
+        let avail: Vec<&str> = free_at
+            .iter()
+            .copied()
+            .filter(|m| !pinned_t.contains(*m) && !p_ahead_all.contains(m))
+            .collect();
+        let m_ahead = max_older_pool_demand_served(&avail, &ahead_demands);
+        ahead_demands.push(PoolDemand {
+            pins: pinned_t,
+            allow: t_allow,
+            count: n_t,
+        });
+        let m_joint = max_older_pool_demand_served(&avail, &ahead_demands);
+        m_joint >= m_ahead.saturating_add(n_t)
+    } else {
+        if touched_t.iter().any(|m| p_ahead_hard.contains(m.as_str())) {
+            return false;
+        }
+        let free_set: HashSet<&str> = free_at.iter().copied().collect();
+        let mut avail_before: Vec<&str> = Vec::new();
+        let mut avail_after: Vec<&str> = Vec::new();
+        for m in elig_names {
+            let ms = m.as_str();
+            if p_ahead_all.contains(ms) {
+                continue;
+            }
+            let is_free = free_set.contains(ms);
+            let is_touched = touched_t.contains(ms);
+            if is_free {
+                avail_before.push(ms);
+                if !is_touched {
+                    avail_after.push(ms);
+                }
+            } else if is_touched {
+                avail_before.push(ms);
+            }
+        }
+        let before = max_older_pool_demand_served(&avail_before, &ahead_demands);
+        let after = max_older_pool_demand_served(&avail_after, &ahead_demands);
+        after >= before
+    }
+}
+
 impl PoolOlderContention<'_> {
+    fn demands(&self) -> Vec<PoolDemand<'_>> {
+        self.contending
+            .iter()
+            .filter(|(_, _, o_n)| *o_n > 0)
+            .map(|(o, o_pins, o_n)| PoolDemand {
+                pins: o_pins,
+                allow: o.pool_allow.get(self.pool_name).map(Vec::as_slice),
+                count: *o_n,
+            })
+            .collect()
+    }
+
     /// Shared by admission and status for a probe touching the same members.
+    /// Compares the maximum joint bipartite matching of older contending unit demands before and
+    /// after removing `touched_members` (with partly-used eligible members in `touched_members`
+    /// kept in `before` so a younger ticket cannot keep a draining member busy and starve an older
+    /// waiter whose matching relies on it). Hard pins remain reserved unconditionally.
     fn allows_surplus(
         &self,
         ws: &Workspace,
@@ -5883,49 +6215,47 @@ impl PoolOlderContention<'_> {
         for (_, o_pins) in &self.soft_pin_waiters {
             p_older_all.extend(o_pins.iter().cloned());
         }
-        let n_older: usize = self
-            .contending
+        if touched_members
             .iter()
-            .fold(0usize, |acc, (_, _, o_n)| acc.saturating_add(*o_n));
-        let touches_older_pin = touched_members
-            .iter()
-            .any(|m| self.p_older_hard.contains(m));
-        let free_unpinned_after = eligible_members
-            .iter()
-            .filter(|m| pool_member_is_completely_free(ws, m, pool, used_count_by_res))
-            .filter(|m| !touched_members.contains(*m) && !p_older_all.contains(*m))
-            .count();
-        if touches_older_pin || free_unpinned_after < n_older {
+            .any(|m| self.p_older_hard.contains(m))
+        {
             return false;
         }
-        // Preserve each older waiter's own `--pool-allow` subset so younger surplus grants
-        // cannot consume the last allowed member of a contending older waiter.
-        for (o, _, o_n) in &self.contending {
-            if *o_n == 0 {
+        let mut avail_before: Vec<&str> = Vec::new();
+        let mut avail_after: Vec<&str> = Vec::new();
+        for m in eligible_members {
+            let ms = m.as_str();
+            if p_older_all.contains(ms) {
                 continue;
             }
-            if let Some(o_allow) = o.pool_allow.get(self.pool_name) {
-                let free_allowed_after = eligible_members
-                    .iter()
-                    .filter(|m| o_allow.iter().any(|a| a == *m))
-                    .filter(|m| pool_member_is_completely_free(ws, m, pool, used_count_by_res))
-                    .filter(|m| !touched_members.contains(*m) && !p_older_all.contains(*m))
-                    .count();
-                if free_allowed_after < *o_n {
-                    return false;
+            let is_free = pool_member_is_completely_free(ws, ms, pool, used_count_by_res);
+            let is_touched = touched_members.contains(ms);
+            if is_free {
+                avail_before.push(ms);
+                if !is_touched {
+                    avail_after.push(ms);
                 }
+            } else if is_touched {
+                // Partly-used eligible member that K would keep busy (e.g., taking another 1/3
+                // build slot on kakapo/cassowary): count it in `before` so K cannot prevent it
+                // from draining for an older waiter whose matching depends on it.
+                avail_before.push(ms);
             }
         }
-        true
+        let demands = self.demands();
+        let before = max_older_pool_demand_served(&avail_before, &demands);
+        let after = max_older_pool_demand_served(&avail_after, &demands);
+        after >= before
     }
 }
 
 /// Filter older feasible waiters on pool `pool_name` that exert pool-level reservation against a
 /// candidate touching `touched_members ⊆ E(P)` (with `k_pool_count` counted demand on `P`),
-/// implementing the dual-use build-seed exception (`claude G`):
+/// implementing the dual-use build-seed exception (`claude G`) jointly via bipartite matching:
 /// - When `k_pool_count == 0`, every `m ∈ touched_members` has `cap(m) > 1` (dual-use build seed
-///   or its companion), and `touched_members ∩ P_older_pool == ∅`: an older pool waiter `O` only
-///   counts if `seed_need(O) = N(O).saturating_sub(|E_cap1(P) \ pinned_in_pool(O)|) > 0`.
+///   or its companion), and `touched_members ∩ P_older_pool == ∅`: older pool waiters exert no
+///   reservation if adding `touched_members` to unpinned `cap == 1` eligible members does not
+///   increase the maximum older pool demand served.
 fn active_older_pool_waiters_for<'a>(
     ws: &Workspace,
     pool_name: &'a str,
@@ -5961,23 +6291,33 @@ fn active_older_pool_waiters_for<'a>(
             .all(|m| !p_older_from_counted.contains(m));
 
     if is_dual_use_seed_only && !counted_waiters.is_empty() {
-        let eligible_cap1: Vec<&str> = eligible_members
+        let mut cap1_avail: Vec<&str> = Vec::new();
+        let mut cap1_plus_touched: Vec<&str> = Vec::new();
+        for m in eligible_members {
+            let ms = m.as_str();
+            if p_older_from_counted.contains(ms) {
+                continue;
+            }
+            if ws.resource_capacity(ms) == 1 {
+                cap1_avail.push(ms);
+                cap1_plus_touched.push(ms);
+            } else if touched_members.contains(ms) {
+                cap1_plus_touched.push(ms);
+            }
+        }
+        let demands: Vec<PoolDemand<'_>> = counted_waiters
             .iter()
-            .filter(|m| ws.resource_capacity(m) == 1)
-            .map(String::as_str)
+            .map(|(o, o_pins, o_count)| PoolDemand {
+                pins: o_pins,
+                allow: o.pool_allow.get(pool_name).map(Vec::as_slice),
+                count: *o_count,
+            })
             .collect();
-        counted_waiters.retain(|(o, o_pins, o_count)| {
-            let o_allow = o.pool_allow.get(pool_name);
-            let unpinned_cap1 = eligible_cap1
-                .iter()
-                .filter(|m| {
-                    !o_pins.contains(**m)
-                        && o_allow.is_none_or(|allow| allow.iter().any(|a| a == **m))
-                })
-                .count();
-            let seed_need = o_count.saturating_sub(unpinned_cap1);
-            seed_need > 0
-        });
+        let before = max_older_pool_demand_served(&cap1_plus_touched, &demands);
+        let after = max_older_pool_demand_served(&cap1_avail, &demands);
+        if after >= before {
+            counted_waiters.clear();
+        }
     }
 
     let has_active_counted = !counted_waiters.is_empty();
@@ -6047,6 +6387,12 @@ fn evaluate_grant_eligibility_core(
     check_older_impact: bool,
 ) -> Option<(BTreeMap<String, Vec<i64>>, Option<i64>, Option<f64>)> {
     let dead_fenced = dead_fenced_resources(held, allocs);
+    if queued
+        .iter()
+        .any(|t| t.seq == seq && t.pool_allow_corrupt_reason.is_some())
+    {
+        return None;
+    }
     if check_ticket_feasibility(
         ws,
         canonical,
@@ -6068,12 +6414,13 @@ fn evaluate_grant_eligibility_core(
     }
 
     // Filter older queued tickets to FEASIBLE waiters only (`claude #4`, `codex #3`):
-    // currently infeasible queued tickets reserve 0 capacity.
+    // currently infeasible queued tickets (including corrupt `pool_allow_json`) reserve 0 capacity.
     let older_feasible: Vec<&ResourceTicket> = queued
         .iter()
         .filter(|t| {
             t.seq < seq
                 && !gate_ancestors.contains(&t.seq)
+                && t.pool_allow_corrupt_reason.is_none()
                 && check_ticket_feasibility(
                     ws,
                     &t.resources,
@@ -6233,7 +6580,42 @@ fn evaluate_grant_eligibility_core(
             return None;
         }
         candidates.sort_by_key(|&(is_pinned, pref, idx, _)| (is_pinned, pref, idx));
-        for &(_, _, _, member) in candidates.iter().take(count) {
+        let mut touched_base: BTreeSet<String> = BTreeSet::new();
+        for res in chosen_slots.keys() {
+            if let Some((pn, _, owner_member)) = ws.pool_owning_resource(res) {
+                if pn == pool_name {
+                    touched_base.insert(owner_member.to_string());
+                }
+            }
+        }
+        let eligible_members = pool_eligible_members(pool, drains, &dead_fenced);
+        let pick_contention = active_older_pool_waiters_for(
+            ws,
+            pool_name,
+            pool,
+            count,
+            &touched_base,
+            &older_feasible,
+            &eligible_members,
+        );
+        let mut p_older_pick: BTreeSet<String> = pick_contention.p_older_hard.clone();
+        for (_, o_pins) in &pick_contention.soft_pin_waiters {
+            p_older_pick.extend(o_pins.iter().cloned());
+        }
+        let avail_before_pick: Vec<&str> = eligible_members
+            .iter()
+            .map(String::as_str)
+            .filter(|m| {
+                !p_older_pick.contains(*m)
+                    && !touched_base.contains(*m)
+                    && pool_member_is_completely_free(ws, m, pool, &used_count_by_res)
+            })
+            .collect();
+        let pick_demands = pick_contention.demands();
+        let cand_names: Vec<&str> = candidates.iter().map(|&(_, _, _, m)| m).collect();
+        let picked_members =
+            pick_pool_members_preserving_matching(&cand_names, count, &avail_before_pick, &pick_demands);
+        for member in picked_members {
             let cap = ws.resource_capacity(member);
             let used = used_slots_by_res.get(member);
             let used_len = used.map(HashSet::len).unwrap_or(0);
@@ -6471,6 +6853,7 @@ fn evaluate_grant_eligibility_core(
                         fence_reason: None,
                         pool_prefer: k_pool_prefer.to_vec(),
                         pool_allow: k_pool_allow.clone(),
+                        pool_allow_corrupt_reason: None,
                         job_id: None,
                         task: None,
                         branch: None,
@@ -6622,6 +7005,9 @@ fn can_ticket_grant_now_with_opts(
             let Some(self_ticket) = queued.iter().find(|t| t.seq == seq) else {
                 return Ok((false, orphaned_fences));
             };
+            if self_ticket.pool_allow_corrupt_reason.is_some() {
+                return Ok((false, orphaned_fences));
+            }
             evaluate_grant_eligibility_with_pending(
                 ws,
                 seq,
@@ -6838,6 +7224,12 @@ fn revalidate_nested_backing_in_tx(
                     }
                 }
             }
+            if let Some(ref reason) = backing_ticket.pool_allow_corrupt_reason {
+                return Ok(NestedBackingStatus::Invalid(format!(
+                    "backing ticket #{} {reason}",
+                    backing_ticket.seq
+                )));
+            }
             if let Some(backing_allow) = backing_ticket.pool_allow.get(pool_name) {
                 if !backing_allow.iter().any(|a| a == req) {
                     return Ok(NestedBackingStatus::Invalid(format!(
@@ -6944,6 +7336,9 @@ fn try_grant_ticket_with_opts(
             let Some(self_ticket) = queued.iter().find(|t| t.seq == seq) else {
                 return Ok((None, Vec::new()));
             };
+            if let Some(ref reason) = self_ticket.pool_allow_corrupt_reason {
+                bail!("refusing grant for ticket #{seq}: {reason}");
+            }
             if !has_reapable_dead_in_slices(&held, &queued)
                 && evaluate_grant_eligibility_with_pending(
                     ws,
@@ -7086,6 +7481,10 @@ fn try_grant_ticket_with_opts(
         tx.commit()?;
         return Ok((None, reap_out.orphaned_fences));
     };
+    if let Some(ref reason) = self_ticket.pool_allow_corrupt_reason {
+        tx.commit()?;
+        bail!("refusing grant for ticket #{seq}: {reason}");
+    }
 
     // 1-2. Authoritative check under BEGIN IMMEDIATE: physical slots + pool eligibility + FIFO/backfill.
     let Some((chosen_slots, backfilled_ahead_of, release_by)) = evaluate_grant_eligibility_with_pending(
@@ -7447,11 +7846,13 @@ fn compute_blocking_deadlines_core(
         pool_eligible_ready.insert(pool_name.as_str(), elig);
     }
 
-    // Filter to FEASIBLE older queued tickets (`claude #4`, `codex #3`): infeasible tickets reserve 0.
+    // Filter to FEASIBLE older queued tickets (`claude #4`, `codex #3`): infeasible tickets
+    // (including corrupt `pool_allow_json`) reserve 0.
     let mut older_queued: Vec<&ResourceTicket> = queued
         .iter()
         .filter(|t| {
             t.seq < before_seq
+                && t.pool_allow_corrupt_reason.is_none()
                 && check_ticket_feasibility(
                     ws,
                     &t.resources,
@@ -7616,43 +8017,22 @@ fn compute_blocking_deadlines_core(
                         .filter(|(_, r)| *r <= time)
                         .map(|(m, _)| m.as_str())
                         .collect();
-                    let mut p_ahead_hard: BTreeSet<&str> = BTreeSet::new();
-                    let mut p_ahead_all: BTreeSet<&str> = BTreeSet::new();
-                    let mut n_ahead: usize = 0;
-                    for (_, pins, pn, pw, is_soft) in &prev_pool {
-                        if *pw > time {
-                            for pm in pins {
-                                p_ahead_all.insert(pm.as_str());
-                                if !*is_soft {
-                                    p_ahead_hard.insert(pm.as_str());
-                                }
-                            }
-                            n_ahead = n_ahead.saturating_add(*pn);
-                        }
-                    }
-                    let ok = if n_t > 0 {
-                        let pins_ready = pinned_t.iter().all(|pm| {
-                            free_at.contains(&pm.as_str()) && !p_ahead_hard.contains(pm.as_str())
-                        });
-                        let free_unpinned = free_at
+                    let ahead_at: Vec<&(&ResourceTicket, BTreeSet<String>, usize, f64, bool)> =
+                        prev_pool
                             .iter()
-                            .filter(|m| {
-                                !pinned_t.contains(**m)
-                                    && !p_ahead_all.contains(**m)
-                                    && t_allow.is_none_or(|allow| allow.iter().any(|a| a == **m))
-                            })
-                            .count();
-                        pins_ready && free_unpinned >= n_t.saturating_add(n_ahead)
-                    } else {
-                        // Concrete pin or dual-use build seed touching `touched_t`.
-                        let touches_pin =
-                            touched_t.iter().any(|m| p_ahead_hard.contains(m.as_str()));
-                        let free_after = free_at
-                            .iter()
-                            .filter(|m| !touched_t.contains(**m) && !p_ahead_all.contains(**m))
-                            .count();
-                        !touches_pin && free_after >= n_ahead
-                    };
+                            .filter(|&&(_, _, _, pw, _)| pw > time)
+                            .collect();
+                    let ok = pool_surplus_ok_at_time(
+                        &elig_names,
+                        &free_at,
+                        &ahead_at,
+                        pool_name,
+                        n_t,
+                        &pinned_t,
+                        &touched_t,
+                        t_allow.map(Vec::as_slice),
+                        true,
+                    );
                     if ok {
                         r_fifo_pool = time;
                         break;
@@ -7791,41 +8171,20 @@ fn compute_blocking_deadlines_core(
                         if ahead.is_empty() {
                             return true;
                         }
-                        let mut p_ahead_hard: BTreeSet<&str> = BTreeSet::new();
-                        let mut p_ahead_all: BTreeSet<&str> = BTreeSet::new();
-                        let mut n_ahead: usize = 0;
-                        for (_, pins, pn, _, is_soft) in &ahead {
-                            for pm in pins {
-                                p_ahead_all.insert(pm.as_str());
-                                if !*is_soft {
-                                    p_ahead_hard.insert(pm.as_str());
-                                }
-                            }
-                            n_ahead = n_ahead.saturating_add(*pn);
-                        }
-                        let surplus_ok = if pp.n_t > 0 {
-                            let no_pin_conflict = pp
-                                .pinned_t
-                                .iter()
-                                .all(|pm| !p_ahead_hard.contains(pm.as_str()));
-                            let free_unpinned = free_at
-                                .iter()
-                                .filter(|m| !pp.pinned_t.contains(**m) && !p_ahead_all.contains(**m))
-                                .count();
-                            no_pin_conflict && free_unpinned >= pp.n_t.saturating_add(n_ahead)
-                        } else {
-                            let no_pin_conflict = pp
-                                .touched_t
-                                .iter()
-                                .all(|pm| !p_ahead_hard.contains(pm.as_str()));
-                            let free_after = free_at
-                                .iter()
-                                .filter(|m| {
-                                    !pp.touched_t.contains(**m) && !p_ahead_all.contains(**m)
-                                })
-                                .count();
-                            no_pin_conflict && free_after >= n_ahead
-                        };
+                        let elig_names: Vec<String> =
+                            elig_ready.iter().map(|(m, _)| m.clone()).collect();
+                        let t_allow = t.pool_allow.get(pp.pool_name).map(Vec::as_slice);
+                        let surplus_ok = pool_surplus_ok_at_time(
+                            &elig_names,
+                            &free_at,
+                            &ahead,
+                            pp.pool_name,
+                            pp.n_t,
+                            &pp.pinned_t,
+                            &pp.touched_t,
+                            t_allow,
+                            false,
+                        );
                         if surplus_ok {
                             return true;
                         }
@@ -7935,16 +8294,17 @@ fn compute_hol_blockers_core(
     let mut sorted_queued: Vec<&ResourceTicket> = queued
         .iter()
         .filter(|t| {
-            check_ticket_feasibility(
-                ws,
-                &t.resources,
-                t.exclusive,
-                false,
-                drains,
-                &dead_fenced,
-                &t.pool_allow,
-            )
-            .is_ok()
+            t.pool_allow_corrupt_reason.is_none()
+                && check_ticket_feasibility(
+                    ws,
+                    &t.resources,
+                    t.exclusive,
+                    false,
+                    drains,
+                    &dead_fenced,
+                    &t.pool_allow,
+                )
+                .is_ok()
         })
         .collect();
     sorted_queued.sort_by_key(|t| t.seq);
@@ -8010,8 +8370,16 @@ fn compute_hol_blockers_core(
             }
             if let Some((pool_name, count)) = parse_pool_count_token(other) {
                 if let Some(pool) = ws.allocatable_pool(pool_name) {
-                    let free_members =
-                        pool_free_members(ws, pool, allocs, drains, &dead_fenced).len();
+                    let (head_concrete, _) = ws.parse_ticket_tokens(&head.resources);
+                    let head_pins = ticket_pinned_members_in_pool(&head_concrete, pool);
+                    let head_allow = head.pool_allow.get(pool_name);
+                    let free_members = pool_free_members(ws, pool, allocs, drains, &dead_fenced)
+                        .into_iter()
+                        .filter(|m| {
+                            !head_pins.contains(m)
+                                && head_allow.is_none_or(|allow| allow.iter().any(|a| a == m))
+                        })
+                        .count();
                     if free_members < count {
                         waiting_on.push(other.clone());
                     }
@@ -11858,14 +12226,16 @@ pub fn exec_with_locks_worker(ws: &Workspace, opts: ExecOptions<'_>) -> Result<i
         Ok(l) => l,
         Err(code) => return Ok(code),
     };
-    if let Some(raw) = opts.prefer {
-        let _ = parse_pool_prefer_arg(raw)?;
-    }
+    let pool_prefer = match opts.prefer {
+        Some(raw) => parse_pool_prefer_arg(raw)?,
+        None => Vec::new(),
+    };
     let pool_allow = parse_pool_allow_args(&opts.pool_allow)?;
     if let Err(reason) = check_worker_pool_allow(ws, &lease.held_locks, &pool_allow) {
         eprintln!("peerswarm resource: worker mode refused lock: {reason}");
         return Ok(EXIT_WORKER_LEASE_REFUSED);
     }
+    check_worker_pool_prefer(ws, &pool_prefer, &pool_allow)?;
 
     if let Some(pf) = opts.preflight {
         if let Err(err) = run_preflight(pf, opts.preflight_timeout_secs) {
@@ -11973,14 +12343,16 @@ pub fn hold_locks_worker(ws: &Workspace, opts: HoldOptions<'_>) -> Result<i32> {
         Ok(l) => l,
         Err(code) => return Ok(code),
     };
-    if let Some(raw) = opts.prefer {
-        let _ = parse_pool_prefer_arg(raw)?;
-    }
+    let pool_prefer = match opts.prefer {
+        Some(raw) => parse_pool_prefer_arg(raw)?,
+        None => Vec::new(),
+    };
     let pool_allow = parse_pool_allow_args(&opts.pool_allow)?;
     if let Err(reason) = check_worker_pool_allow(ws, &lease.held_locks, &pool_allow) {
         eprintln!("peerswarm resource: worker mode refused hold: {reason}");
         return Ok(EXIT_WORKER_LEASE_REFUSED);
     }
+    check_worker_pool_prefer(ws, &pool_prefer, &pool_allow)?;
 
     let (pool_grants, env) = build_grant_pool_metadata(ws, &lease.held_locks, &[]);
     let grant = GrantInfo {
@@ -13611,6 +13983,30 @@ fn check_worker_pool_allow(
     Ok(())
 }
 
+fn check_worker_pool_prefer(
+    ws: &Workspace,
+    prefer: &[String],
+    pool_allow: &BTreeMap<String, Vec<String>>,
+) -> Result<()> {
+    for m in prefer {
+        for (pool_name, allow) in pool_allow {
+            if ws
+                .allocatable_pool(pool_name)
+                .is_some_and(|p| p.members.iter().any(|pm| pm == m))
+                && !allow.iter().any(|a| a == m)
+            {
+                bail!(
+                    "preferred member '{}' is outside --pool-allow {}={}",
+                    m,
+                    pool_name,
+                    allow.join(",")
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn load_active_tickets(conn: &Connection) -> Result<Vec<ResourceTicket>> {
     let mut stmt = conn.prepare(
         "SELECT seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
@@ -13708,16 +14104,27 @@ fn map_ticket(r: &rusqlite::Row<'_>) -> rusqlite::Result<ResourceTicket> {
     let pool_prefer_json: Option<String> = r.get(25)?;
     let pool_prefer: Vec<String> = match pool_prefer_json.as_deref() {
         None => Vec::new(),
-        Some(s) => serde_json::from_str::<Vec<String>>(s).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(25, rusqlite::types::Type::Text, Box::new(e))
-        })?,
+        Some(s) => match serde_json::from_str::<Vec<String>>(s) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!(
+                    "peerswarm resource: warning: ignoring corrupt pool_prefer_json on ticket #{seq} ({e}); falling back to default pool order"
+                );
+                Vec::new()
+            }
+        },
     };
     let pool_allow_json: Option<String> = r.get(26)?;
-    let pool_allow: BTreeMap<String, Vec<String>> = match pool_allow_json.as_deref() {
-        None => BTreeMap::new(),
-        Some(s) => serde_json::from_str::<BTreeMap<String, Vec<String>>>(s).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(26, rusqlite::types::Type::Text, Box::new(e))
-        })?,
+    let (pool_allow, pool_allow_corrupt_reason) = match pool_allow_json.as_deref() {
+        None => (BTreeMap::new(), None),
+        Some(s) => match serde_json::from_str::<BTreeMap<String, Vec<String>>>(s) {
+            Ok(m) => (m, None),
+            Err(e) => {
+                let reason = format!("corrupt pool_allow_json on ticket #{seq}: {e}");
+                eprintln!("peerswarm resource: warning: {reason}; treating ticket as infeasible");
+                (BTreeMap::new(), Some(reason))
+            }
+        },
     };
     Ok(ResourceTicket {
         seq,
@@ -13739,6 +14146,7 @@ fn map_ticket(r: &rusqlite::Row<'_>) -> rusqlite::Result<ResourceTicket> {
         fence_reason: r.get(15)?,
         pool_prefer,
         pool_allow,
+        pool_allow_corrupt_reason,
         job_id: r.get(16)?,
         task: r.get(17)?,
         branch: r.get(18)?,
@@ -15175,6 +15583,7 @@ capacity = 1
             fence_reason: None,
             pool_prefer: Vec::new(),
             pool_allow: BTreeMap::new(),
+            pool_allow_corrupt_reason: None,
             job_id: None,
             task: None,
             branch: None,

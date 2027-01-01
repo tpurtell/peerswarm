@@ -418,6 +418,7 @@ fn make_pool_ticket(
         fence_reason: fence_reason.map(str::to_string),
         pool_prefer: Vec::new(),
         pool_allow: BTreeMap::new(),
+        pool_allow_corrupt_reason: None,
         job_id: None,
         task: None,
         branch: None,
@@ -7263,6 +7264,7 @@ exit 0"#,
             fence_reason: None,
             pool_prefer: Vec::new(),
             pool_allow: BTreeMap::new(),
+            pool_allow_corrupt_reason: None,
             job_id: None,
             task: None,
             branch: None,
@@ -8926,8 +8928,8 @@ esac"#,
             );
         }
 
-        // Fail-closed request validation for --prefer.
-        assert!(acquire_ticket_with_pool_options_deadline(
+        // Fail-closed request validation for --prefer (asserting exact error messages).
+        let err_no_pool = acquire_ticket_with_pool_options_deadline(
             &ws,
             &mut conn,
             &lock_vec(&["ostrich"]),
@@ -8946,8 +8948,13 @@ esac"#,
             false,
             false,
         )
-        .is_err());
-        assert!(acquire_ticket_with_pool_options_deadline(
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_no_pool.contains("--prefer requires at least one counted pool request"),
+            "unexpected err: {err_no_pool}"
+        );
+        let err_unknown = acquire_ticket_with_pool_options_deadline(
             &ws,
             &mut conn,
             &lock_vec(&["sparks:1"]),
@@ -8966,8 +8973,13 @@ esac"#,
             false,
             false,
         )
-        .is_err());
-        assert!(acquire_ticket_with_pool_options_deadline(
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_unknown.contains("unknown preferred member 'nonexistent'"),
+            "unexpected err: {err_unknown}"
+        );
+        let err_wrong_pool = acquire_ticket_with_pool_options_deadline(
             &ws,
             &mut conn,
             &lock_vec(&["gpu:1"]),
@@ -8986,18 +8998,79 @@ esac"#,
             false,
             false,
         )
-        .is_err());
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_wrong_pool.contains("unknown preferred member 'kakapo'")
+                && err_wrong_pool.contains("[gpu]"),
+            "unexpected err: {err_wrong_pool}"
+        );
+
+        // Probe G (Review #6192 [NIT 3]): --prefer naming a member outside --pool-allow fails closed.
+        let err_pref_outside = acquire_ticket_with_pool_options_deadline(
+            &ws,
+            &mut conn,
+            &lock_vec(&["sparks:1"]),
+            Some("moa"),
+            &lock_vec(&["sparks=kakapo"]),
+            false,
+            false,
+            0,
+            dl,
+            None,
+            false,
+            10,
+            "grok",
+            "prefer-outside-allow",
+            &meta,
+            false,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_pref_outside.contains("preferred member 'moa'")
+                && err_pref_outside.contains("outside --pool-allow sparks=kakapo"),
+            "unexpected err: {err_pref_outside}"
+        );
+        // Mixed CSV --prefer where only the second entry falls outside --pool-allow also fails closed.
+        let err_pref_outside_csv = acquire_ticket_with_pool_options_deadline(
+            &ws,
+            &mut conn,
+            &lock_vec(&["sparks:1"]),
+            Some("kakapo,rhea"),
+            &lock_vec(&["sparks=kakapo,cassowary"]),
+            false,
+            false,
+            0,
+            dl,
+            None,
+            false,
+            10,
+            "grok",
+            "prefer-outside-allow-csv",
+            &meta,
+            false,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_pref_outside_csv.contains("preferred member 'rhea'")
+                && err_pref_outside_csv.contains("outside --pool-allow sparks=kakapo,cassowary"),
+            "unexpected err: {err_pref_outside_csv}"
+        );
 
         // Fail-closed request validation for --pool-allow (incl. infeasible len < k even with --wait-fenced).
-        for (label, locks, allow, wait_fenced) in [
-            ("unknown-pool", vec!["sparks:1"], vec!["bogus=kakapo"], false),
-            ("unknown-member", vec!["sparks:1"], vec!["sparks=bogus"], false),
-            ("no-counted-pool", vec!["ostrich"], vec!["sparks=kakapo"], false),
-            ("wrong-pool", vec!["gpu:1"], vec!["sparks=kakapo"], false),
-            ("pin-excluded", vec!["ostrich", "sparks:1"], vec!["sparks=kakapo,cassowary"], false),
-            ("len-lt-k", vec!["sparks:2"], vec!["sparks=kakapo"], false),
-            ("len-lt-k-wait-fenced", vec!["sparks:2"], vec!["sparks=kakapo"], true),
-            ("len-lt-pin-plus-k", vec!["kakapo", "sparks:2"], vec!["sparks=kakapo,cassowary"], true),
+        for (label, locks, allow, wait_fenced, expect_substr) in [
+            ("unknown-pool", vec!["sparks:1"], vec!["bogus=kakapo"], false, "unknown pool 'bogus'"),
+            ("unknown-member", vec!["sparks:1"], vec!["sparks=bogus"], false, "unknown member 'bogus'"),
+            ("no-counted-pool", vec!["ostrich"], vec!["sparks=kakapo"], false, "requires a counted pool request 'sparks:<N>'"),
+            ("wrong-pool", vec!["gpu:1"], vec!["sparks=kakapo"], false, "requires a counted pool request 'sparks:<N>'"),
+            ("pin-excluded", vec!["ostrich", "sparks:1"], vec!["sparks=kakapo,cassowary"], false, "pinned member 'ostrich' in pool 'sparks' is excluded by --pool-allow"),
+            ("len-lt-k", vec!["sparks:2"], vec!["sparks=kakapo"], false, "only allows 1"),
+            ("len-lt-k-wait-fenced", vec!["sparks:2"], vec!["sparks=kakapo"], true, "only allows 1"),
+            ("len-lt-pin-plus-k", vec!["kakapo", "sparks:2"], vec!["sparks=kakapo,cassowary"], true, "needs 3 (1 pinned + 2 counted)"),
         ] {
             let err = acquire_ticket_with_pool_options_deadline(
                 &ws,
@@ -9017,9 +9090,37 @@ esac"#,
                 &meta,
                 wait_fenced,
                 false,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains(expect_substr),
+                "validation '{label}': expected '{expect_substr}' in '{err}'"
             );
-            assert!(err.is_err(), "expected validation failure for '{label}'");
         }
+
+        // Direct worker-mode allowlist and prefer checks.
+        let mut w_allow = BTreeMap::new();
+        w_allow.insert("sparks".to_string(), lock_vec(&["kakapo", "cassowary"]));
+        assert!(check_worker_pool_allow(&ws, &lock_vec(&["kakapo", "kakapo-gpu"]), &w_allow).is_ok());
+        assert!(check_worker_pool_allow(&ws, &lock_vec(&["moa"]), &w_allow)
+            .unwrap_err()
+            .contains("parent lease holds member 'moa' outside --pool-allow sparks=kakapo,cassowary"));
+        let mut w_bad_pool = BTreeMap::new();
+        w_bad_pool.insert("bogus".to_string(), lock_vec(&["moa"]));
+        assert!(check_worker_pool_allow(&ws, &lock_vec(&["moa"]), &w_bad_pool)
+            .unwrap_err()
+            .contains("pool 'bogus' in --pool-allow is not allocatable"));
+        let mut w_bad_member = BTreeMap::new();
+        w_bad_member.insert("sparks".to_string(), lock_vec(&["nope"]));
+        assert!(check_worker_pool_allow(&ws, &lock_vec(&["kakapo"]), &w_bad_member)
+            .unwrap_err()
+            .contains("unknown member 'nope' for pool 'sparks'"));
+        assert!(check_worker_pool_prefer(&ws, &lock_vec(&["kakapo"]), &w_allow).is_ok());
+        assert!(check_worker_pool_prefer(&ws, &lock_vec(&["moa"]), &w_allow)
+            .unwrap_err()
+            .to_string()
+            .contains("preferred member 'moa' is outside --pool-allow sparks=kakapo,cassowary"));
 
         // Legacy --pool cannot be combined with --pool-allow.
         let pool_err = hold_locks_with_teardown(
@@ -9051,8 +9152,13 @@ esac"#,
             Duration::from_secs(1),
             Duration::from_secs(1),
             |_, _, _| Ok(()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            pool_err.contains("--pool") && pool_err.contains("--pool-allow"),
+            "unexpected --pool + --pool-allow error: {pool_err}"
         );
-        assert!(pool_err.is_err(), "--pool with --pool-allow must fail closed");
     }
 
     #[test]
@@ -9482,7 +9588,18 @@ esac"#,
         manual_release(&mut conn_reopened2, h_k.ticket_seq, true).unwrap();
         manual_release(&mut conn_reopened2, q_seq, true).unwrap();
 
-        // Corrupt pool_allow_json must fail closed on load rather than silently widening the allowlist.
+        // Corrupt pool_prefer_json logs and degrades to empty without breaking other loads/requests,
+        // while corrupt pool_allow_json isolates only that ticket as infeasible (Review #6192 [NIT 1]).
+        conn_reopened2
+            .execute(
+                "INSERT INTO resource_tickets (
+                    resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+                    owner, command, stop_grace_secs, created_at, no_backfill, pool_prefer_json
+                ) VALUES ('[\"sparks:1\"]', 0, 0, 'queued', ?1, ?2, 'grok', 'corrupt-prefer', 10, '2027-01-01T00:00:00Z', 0, '{bad-prefer')",
+                params![my_pid, my_ticks],
+            )
+            .unwrap();
+        let bad_pref_seq = conn_reopened2.last_insert_rowid();
         conn_reopened2
             .execute(
                 "INSERT INTO resource_tickets (
@@ -9492,10 +9609,107 @@ esac"#,
                 params![my_pid, my_ticks],
             )
             .unwrap();
+        let bad_allow_seq = conn_reopened2.last_insert_rowid();
+
+        let active_with_corrupt = load_active_tickets(&conn_reopened2)
+            .expect("corrupt JSON in one row must not break global ticket loads");
+        let bad_pref_t = active_with_corrupt.iter().find(|t| t.seq == bad_pref_seq).unwrap();
+        assert!(bad_pref_t.pool_prefer.is_empty());
+        assert!(bad_pref_t.pool_allow_corrupt_reason.is_none());
+        let bad_allow_t = active_with_corrupt.iter().find(|t| t.seq == bad_allow_seq).unwrap();
         assert!(
-            load_active_tickets(&conn_reopened2).is_err(),
-            "corrupt pool_allow_json must fail closed"
+            bad_allow_t
+                .pool_allow_corrupt_reason
+                .as_deref()
+                .is_some_and(|r| r.contains(&format!("#{bad_allow_seq}")) && r.contains("pool_allow_json")),
+            "expected corrupt reason naming seq #{bad_allow_seq}, got: {:?}",
+            bad_allow_t.pool_allow_corrupt_reason
         );
+
+        let unrelated_build = acquire_ticket_with_options_deadline(
+            &ws_reopened,
+            &mut conn_reopened2,
+            &lock_vec(&["build"]),
+            false,
+            false,
+            0,
+            Instant::now() + Duration::from_secs(5),
+            None,
+            false,
+            10,
+            "grok",
+            "unrelated-build",
+            &meta,
+            false,
+            false,
+        )
+        .expect("unrelated build must succeed despite corrupt row")
+        .expect("unrelated build must grant");
+        manual_release(&mut conn_reopened2, unrelated_build.ticket_seq, true).unwrap();
+
+        let st_corrupt = resource_status(&ws_reopened, &mut conn_reopened2)
+            .expect("resource_status must succeed despite corrupt row");
+        let sparks_corrupt = st_corrupt.pools.iter().find(|p| p.name == "sparks").unwrap();
+        let bad_q_sum = sparks_corrupt.queued.iter().find(|q| q.seq == bad_allow_seq).unwrap();
+        assert!(
+            bad_q_sum
+                .infeasible_reason
+                .as_deref()
+                .is_some_and(|r| r.contains(&format!("#{bad_allow_seq}")) && r.contains("pool_allow_json")),
+            "expected status infeasible reason naming #{bad_allow_seq}, got: {:?}",
+            bad_q_sum.infeasible_reason
+        );
+        // Corrupt ticket reserves 0 demand and fails closed when directly granted.
+        assert_eq!(sparks_corrupt.feasible_queued_demand, 1);
+        let corrupt_grant_err = try_grant_ticket_with_opts(
+            &ws_reopened,
+            &mut conn_reopened2,
+            bad_allow_seq,
+            &lock_vec(&["sparks:1"]),
+            &[],
+            false,
+            false,
+            None,
+            false,
+            10,
+            false,
+            &HashSet::new(),
+            None,
+            &[],
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            corrupt_grant_err.contains(&format!("#{bad_allow_seq}"))
+                && corrupt_grant_err.contains("pool_allow_json"),
+            "unexpected corrupt grant error: {corrupt_grant_err}"
+        );
+        // The sibling row with corrupt pool_prefer_json still grants cleanly!
+        let (bad_pref_grant, _) = try_grant_ticket_with_opts(
+            &ws_reopened,
+            &mut conn_reopened2,
+            bad_pref_seq,
+            &lock_vec(&["sparks:1"]),
+            &[],
+            false,
+            false,
+            None,
+            false,
+            10,
+            false,
+            &HashSet::new(),
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
+        assert!(
+            bad_pref_grant.is_some(),
+            "ticket with corrupt pool_prefer_json should degrade to default order and grant"
+        );
+        manual_release(&mut conn_reopened2, bad_pref_seq, true).unwrap();
+        manual_release(&mut conn_reopened2, bad_allow_seq, true).unwrap();
     }
 
     #[test]
@@ -9671,5 +9885,432 @@ esac"#,
             tx.rollback().unwrap();
         }
         manual_release(&mut conn, 900, true).unwrap();
+
+        // Corrupt pool_allow_json on an enclosing outer ticket fails closed naming #seq.
+        conn.execute(
+            "INSERT INTO resource_tickets (
+                seq, resources_json, granted_resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+                owner, command, stop_grace_secs, created_at, granted_at, no_backfill, pool_allow_json
+            ) VALUES (901, '[\"sparks:1\"]', '[\"kakapo\",\"kakapo-gpu\"]', 0, 0, 'held', ?1, ?2, 'grok', 'outer-corrupt', 10, '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z', 0, '{bad')",
+            params![my_pid, my_ticks],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (901, 'kakapo', 0), (901, 'kakapo', 1), (901, 'kakapo', 2), (901, 'kakapo-gpu', 0)",
+            [],
+        )
+        .unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            let parsed_sparks1 = ws.parse_resource_request(&lock_vec(&["sparks:1"])).unwrap();
+            let parsed_kakapo = ws.parse_resource_request(&lock_vec(&["kakapo"])).unwrap();
+            assert!(matches!(
+                check_nesting_in_tx(&ws, &tx, &parsed_sparks1, false, &BTreeMap::new()).unwrap(),
+                NestCheck::Refused(m) if m.contains("#901") && m.contains("pool_allow_json")
+            ));
+            assert!(matches!(
+                check_nesting_in_tx(&ws, &tx, &parsed_kakapo, false, &BTreeMap::new()).unwrap(),
+                NestCheck::Refused(m) if m.contains("#901") && m.contains("pool_allow_json")
+            ));
+            let inherited = lock_vec(&["kakapo", "kakapo-gpu"]);
+            assert!(matches!(
+                revalidate_nested_backing_in_tx(
+                    &ws,
+                    &tx,
+                    901,
+                    &parsed_sparks1.canonical_tokens,
+                    false,
+                    &inherited,
+                    &BTreeMap::new(),
+                )
+                .unwrap(),
+                NestedBackingStatus::Invalid(m) if m.contains("#901") && m.contains("pool_allow_json")
+            ));
+            tx.rollback().unwrap();
+        }
+        manual_release(&mut conn, 901, true).unwrap();
+    }
+
+    #[test]
+    fn rev6192_matching_surplus_picker_deadlines_and_hol() {
+        let (_tmp, ws, _conn) = setup_ws(ROCE_8SPARK_RELEASE_BUILD_TOML, true);
+        let none = BTreeMap::new();
+        let now = 1_800_000_000.0;
+        let q = |s: i64, r: &[&str]| make_pool_ticket(s, r, "queued", s, s, None, None, None, None);
+        let h = |s: i64, r: &[&str], rel: Option<f64>| {
+            make_pool_ticket(s, r, "held", s, s, None, rel, None, None)
+        };
+        let with_allow = |mut t: ResourceTicket, pool: &str, ms: &[&str]| {
+            t.pool_allow.insert(pool.to_string(), lock_vec(ms));
+            t
+        };
+        let eval = |seq: i64,
+                    locks: &[&str],
+                    max_run: Option<u64>,
+                    held: &[ResourceTicket],
+                    queued: &[ResourceTicket],
+                    allocs: &HashMap<i64, HashMap<String, Vec<i64>>>,
+                    prefer: &[&str],
+                    allow: &BTreeMap<String, Vec<String>>,
+                    at: f64| {
+            evaluate_grant_eligibility_core(
+                &ws,
+                seq,
+                &lock_vec(locks),
+                false,
+                false,
+                max_run,
+                false,
+                10,
+                false,
+                &HashSet::new(),
+                held,
+                queued,
+                allocs,
+                &BTreeMap::new(),
+                &HashMap::new(),
+                &lock_vec(prefer),
+                allow,
+                at,
+                true,
+            )
+            .map(|(c, b, _)| {
+                let mut keys: Vec<String> = c.keys().cloned().collect();
+                keys.sort();
+                (keys, b)
+            })
+        };
+
+        // Probe A [BLOCKER]: busy allowed member (kakapo held 3/3 without end) does NOT stall
+        // unrelated sparks/gpu/build requests behind sparks:1 --pool-allow sparks=kakapo.
+        let held_a = vec![h(1, &["kakapo", "kakapo-gpu"], None)];
+        let mut al_a = HashMap::new();
+        insert_alloc(&mut al_a, 1, "kakapo", vec![0, 1, 2]);
+        insert_alloc(&mut al_a, 1, "kakapo-gpu", vec![0]);
+        let o_a = vec![with_allow(q(2, &["sparks:1"]), "sparks", &["kakapo"])];
+        assert!(eval(2, &["sparks:1"], None, &held_a, &o_a, &al_a, &[], &o_a[0].pool_allow, now).is_none());
+        for k in [
+            &["sparks:1"][..],
+            &["gpu:1", "sparks:4"],
+            &["moa"],
+            &["cassowary"],
+            &["gpu:1"],
+        ] {
+            for mr in [None, Some(600)] {
+                let res = eval(3, k, mr, &held_a, &o_a, &al_a, &[], &none, now)
+                    .unwrap_or_else(|| panic!("Probe A: younger {k:?} max_run={mr:?} must grant"));
+                assert!(!res.0.iter().any(|r| r == "kakapo"), "must not touch busy kakapo: {res:?}");
+            }
+        }
+
+        // Probe A2 [BLOCKER]: gpu0 held, older gpu:1 allow gpu0 -> younger gpu:1 gets gpu1.
+        let held_a2 = vec![h(1, &["gpu0"], None)];
+        let mut al_a2 = HashMap::new();
+        insert_alloc(&mut al_a2, 1, "gpu0", vec![0]);
+        let o_a2 = vec![with_allow(q(2, &["gpu:1"]), "gpu", &["gpu0"])];
+        let g_a2 = eval(3, &["gpu:1"], None, &held_a2, &o_a2, &al_a2, &[], &none, now)
+            .expect("Probe A2: younger gpu:1 must grant idle gpu1");
+        assert_eq!(g_a2.0, vec!["gpu1"]);
+        assert_eq!(g_a2.1, None);
+
+        // Probe B [IMPORTANT 1]: picker tries alternatives to preserve older matching.
+        let held_b = vec![h(1, &["gpu0", "rhea"], None)];
+        let mut al_b = HashMap::new();
+        insert_alloc(&mut al_b, 1, "gpu0", vec![0]);
+        insert_alloc(&mut al_b, 1, "rhea", vec![0]);
+        let o_b = vec![with_allow(q(2, &["gpu0", "sparks:1"]), "sparks", &["moa", "rhea"])];
+        let g_b = eval(3, &["sparks:1"], None, &held_b, &o_b, &al_b, &[], &none, now)
+            .expect("Probe B: younger sparks:1 must avoid moa and grant another host");
+        assert!(
+            !g_b.0.iter().any(|r| r == "moa" || r == "rhea"),
+            "Probe B must preserve moa for older waiter, got: {g_b:?}"
+        );
+        let g_b_pref = eval(3, &["sparks:1"], None, &held_b, &o_b, &al_b, &["kiwi"], &none, now)
+            .expect("Probe B with --prefer kiwi must grant kiwi");
+        assert_eq!(g_b_pref.0, vec!["kiwi"]);
+
+        // Probe C [IMPORTANT 2]: overlapping allowlists checked jointly.
+        let held_c = vec![h(1, &["gpu0"], None), h(2, &["gpu1"], None)];
+        let mut al_c = HashMap::new();
+        insert_alloc(&mut al_c, 1, "gpu0", vec![0]);
+        insert_alloc(&mut al_c, 2, "gpu1", vec![0]);
+        let o1 = with_allow(q(3, &["gpu0", "sparks:1"]), "sparks", &["kakapo", "cassowary"]);
+        let o2 = with_allow(q(4, &["gpu1", "sparks:1"]), "sparks", &["kakapo", "cassowary"]);
+        let g_c_unrestricted = eval(
+            5,
+            &["sparks:1"],
+            None,
+            &held_c,
+            &[o1.clone(), o2.clone()],
+            &al_c,
+            &["kakapo"],
+            &none,
+            now,
+        )
+        .expect("Probe C: unrestricted younger --prefer kakapo must avoid {kakapo,cassowary} and grant another host");
+        assert!(
+            !g_c_unrestricted
+                .0
+                .iter()
+                .any(|r| r == "kakapo" || r == "cassowary"),
+            "Probe C must leave both kakapo and cassowary for O1+O2, got: {g_c_unrestricted:?}"
+        );
+        // Restricted younger targeting the same {kakapo,cassowary} without max_run must be refused.
+        let mut allow_kc = BTreeMap::new();
+        allow_kc.insert("sparks".to_string(), lock_vec(&["kakapo", "cassowary"]));
+        assert!(
+            eval(
+                5,
+                &["sparks:1"],
+                None,
+                &held_c,
+                &[o1.clone(), o2.clone()],
+                &al_c,
+                &["kakapo"],
+                &allow_kc,
+                now,
+            )
+            .is_none(),
+            "Probe C: younger restricted to {{kakapo,cassowary}} cannot steal from O1+O2"
+        );
+        // Once GPUs free while younger holds its chosen non-overlapping host, BOTH O1 and O2 grant!
+        let picked_host = g_c_unrestricted.0[0].clone();
+        let held_c2 = vec![h(5, &["sparks:1"], None)];
+        let mut al_c2 = HashMap::new();
+        insert_alloc(&mut al_c2, 5, &picked_host, vec![0]);
+        let g_o1 = eval(3, &["gpu0", "sparks:1"], None, &held_c2, &[o1.clone(), o2.clone()], &al_c2, &[], &o1.pool_allow, now)
+            .expect("Probe C: O1 must grant immediately once gpu0 frees");
+        let mut held_c3 = held_c2;
+        held_c3.push(h(3, &["gpu0", "sparks:1"], None));
+        for k in &g_o1.0 {
+            let cap = ws.resource_capacity(k);
+            insert_alloc(&mut al_c2, 3, k, (0..cap as i64).collect());
+        }
+        let g_o2 = eval(4, &["gpu1", "sparks:1"], None, &held_c3, &[o2.clone()], &al_c2, &[], &o2.pool_allow, now)
+            .expect("Probe C: O2 must grant immediately after O1");
+        assert!(
+            g_o2.0.iter().any(|r| r == "kakapo" || r == "cassowary"),
+            "unexpected O2 grant: {g_o2:?}"
+        );
+
+        // Probe D [IMPORTANT 3]: deadline agrees with grant + partly-used kakapo protection.
+        let held_d = vec![
+            h(1, &["export-mem"], Some(now + 36000.0)),
+            h(2, &["kakapo"], Some(now + 3600.0)),
+        ];
+        let mut al_d = HashMap::new();
+        insert_alloc(&mut al_d, 1, "export-mem", vec![0]);
+        insert_alloc(&mut al_d, 2, "kakapo", vec![0]);
+        let mut a_d = q(3, &["export-mem", "sparks:1"]);
+        a_d.max_run_secs = Some(3600);
+        let b_d = with_allow(q(4, &["sparks:1"]), "sparks", &["kakapo"]);
+        let qs_d = vec![a_d.clone(), b_d.clone()];
+        let w_d = compute_blocking_deadlines_core(
+            &ws,
+            &held_d,
+            &qs_d,
+            &al_d,
+            &BTreeMap::new(),
+            &HashMap::new(),
+            99,
+            now,
+        );
+        assert_eq!(w_d[&3], Some(now + 36000.0));
+        assert_eq!(w_d[&4], Some(now + 3600.0));
+        // Younger 1/3 kakapo with 5h max_run exceeds W(B)=1h -> refused (partly-used kakapo counts in before!).
+        assert!(
+            eval(5, &["kakapo"], Some(18000), &held_d, &qs_d, &al_d, &[], &none, now).is_none(),
+            "Probe D: 5h 1/3 kakapo must not jump ahead of W(B)=1h"
+        );
+        // Younger 1/3 kakapo with 30m max_run fits inside W(B)=1h (and W(A)=10h) -> backfills!
+        // Both #3 (a_d) and #4 (b_d) jointly contend on kakapo under bipartite matching
+        // (cap1_plus_touched=7 matches 2 vs cap1_avail=6 matches 1), so contending_older[0] is #3.
+        let bf_d = eval(5, &["kakapo"], Some(1800), &held_d, &qs_d, &al_d, &[], &none, now)
+            .expect("Probe D: 30m 1/3 kakapo must backfill before W(B)=1h");
+        assert_eq!(bf_d.1, Some(3));
+        // When kakapo frees at 1h, B grants immediately.
+        let mut al_d_1h = al_d.clone();
+        al_d_1h.remove(&2);
+        let g_b_1h = eval(4, &["sparks:1"], None, &held_d[..1], &qs_d, &al_d_1h, &[], &b_d.pool_allow, now + 3600.0)
+            .expect("Probe D: B must grant at 1h");
+        assert_eq!(g_b_1h.0, vec!["kakapo", "kakapo-gpu"]);
+
+        // Deadline variant D2: when A is ALSO restricted to kakapo, B waits for A's finish (10.5h),
+        // so a 5h 1/3 kakapo backfills cleanly.
+        let a_d2 = with_allow(a_d, "sparks", &["kakapo"]);
+        let qs_d2 = vec![a_d2, b_d.clone()];
+        let w_d2 = compute_blocking_deadlines_core(
+            &ws,
+            &held_d,
+            &qs_d2,
+            &al_d,
+            &BTreeMap::new(),
+            &HashMap::new(),
+            99,
+            now,
+        );
+        assert_eq!(w_d2[&4], Some(now + 37800.0));
+        assert!(eval(5, &["kakapo"], Some(18000), &held_d, &qs_d2, &al_d, &[], &none, now).is_some());
+
+        // Deadline variant D3: A restricted to kakapo (unbounded behind 10h export-mem),
+        // B restricted to {kakapo, cassowary}, kakapo free now, cassowary free at 1h -> W(B) = 1h.
+        let held_d3 = vec![
+            h(1, &["export-mem"], Some(now + 36000.0)),
+            h(2, &["cassowary"], Some(now + 3600.0)),
+        ];
+        let mut al_d3 = HashMap::new();
+        insert_alloc(&mut al_d3, 1, "export-mem", vec![0]);
+        insert_alloc(&mut al_d3, 2, "cassowary", vec![0]);
+        let a_d3 = with_allow(q(3, &["export-mem", "sparks:1"]), "sparks", &["kakapo"]);
+        let b_d3 = with_allow(q(4, &["sparks:1"]), "sparks", &["kakapo", "cassowary"]);
+        let w_d3 = compute_blocking_deadlines_core(
+            &ws,
+            &held_d3,
+            &[a_d3.clone(), b_d3],
+            &al_d3,
+            &BTreeMap::new(),
+            &HashMap::new(),
+            99,
+            now,
+        );
+        assert_eq!(w_d3[&4], Some(now + 3600.0));
+
+        // Deadline variant D4: A restricted to busy kakapo (10h), B unrestricted with 7 free hosts -> W(B) = None.
+        let held_d4 = vec![
+            h(1, &["export-mem"], Some(now + 36000.0)),
+            h(2, &["kakapo", "kakapo-gpu"], Some(now + 36000.0)),
+        ];
+        let mut al_d4 = HashMap::new();
+        insert_alloc(&mut al_d4, 1, "export-mem", vec![0]);
+        insert_alloc(&mut al_d4, 2, "kakapo", vec![0, 1, 2]);
+        insert_alloc(&mut al_d4, 2, "kakapo-gpu", vec![0]);
+        let w_d4 = compute_blocking_deadlines_core(
+            &ws,
+            &held_d4,
+            &[a_d3, q(4, &["sparks:1"])],
+            &al_d4,
+            &BTreeMap::new(),
+            &HashMap::new(),
+            99,
+            now,
+        );
+        assert_eq!(w_d4[&4], None);
+
+        // Probe E [NIT 2]: HOL blocker info respects head's pool_allow (and head's own pins).
+        let qs_e = vec![
+            with_allow(q(2, &["export-mem", "sparks:1"]), "sparks", &["kakapo"]),
+            q(3, &["export-mem"]),
+        ];
+        let hol_e = compute_hol_blockers(&ws, &held_a, &qs_e, &al_a, now);
+        assert_eq!(
+            hol_e.get("export-mem").map(|x| x.waiting_on.clone()),
+            Some(vec!["sparks:1".to_string()])
+        );
+        assert!(eval(3, &["export-mem"], None, &held_a, &qs_e, &al_a, &[], &none, now).is_none());
+        // Head pinning kakapo with allow={kakapo,moa} while moa is held must still report waiting_on sparks:1.
+        let mut al_e2 = HashMap::new();
+        insert_alloc(&mut al_e2, 1, "moa", vec![0]);
+        let held_e2 = vec![h(1, &["moa"], None)];
+        let qs_e2 = vec![
+            with_allow(q(2, &["export-mem", "kakapo", "sparks:1"]), "sparks", &["kakapo", "moa"]),
+            q(3, &["export-mem"]),
+        ];
+        let hol_e2 = compute_hol_blockers(&ws, &held_e2, &qs_e2, &al_e2, now);
+        assert_eq!(
+            hol_e2.get("export-mem").map(|x| x.waiting_on.clone()),
+            Some(vec!["sparks:1".to_string()])
+        );
+
+        // Mixed restricted + unrestricted augmenting-path matching & multi-member backtracking picker:
+        // Hold everything except {moa, rhea, kiwi}. Older: O1 allow {moa, rhea}, O2 allow {moa}, O3 unrestricted.
+        let held_m = vec![h(
+            1,
+            &["ostrich", "dodo", "emu", "kakapo", "kakapo-gpu", "cassowary", "cassowary-gpu"],
+            None,
+        )];
+        let mut al_m = HashMap::new();
+        for host in ["ostrich", "dodo", "emu", "kakapo-gpu", "cassowary-gpu"] {
+            insert_alloc(&mut al_m, 1, host, vec![0]);
+        }
+        insert_alloc(&mut al_m, 1, "kakapo", vec![0, 1, 2]);
+        insert_alloc(&mut al_m, 1, "cassowary", vec![0, 1, 2]);
+        let o_m = vec![
+            with_allow(q(2, &["sparks:1"]), "sparks", &["moa", "rhea"]),
+            with_allow(q(3, &["sparks:1"]), "sparks", &["moa"]),
+            q(4, &["sparks:1"]),
+        ];
+        assert!(
+            eval(5, &["sparks:1"], None, &held_m, &o_m, &al_m, &[], &none, now).is_none(),
+            "mixed restricted+unrestricted waiters saturate {{moa,rhea,kiwi}} via augmenting path"
+        );
+        // Free ostrich too: picker must skip moa and rhea and pick kiwi or ostrich.
+        let mut al_m2 = al_m.clone();
+        al_m2.remove(&1);
+        for host in ["dodo", "emu", "kakapo-gpu", "cassowary-gpu"] {
+            insert_alloc(&mut al_m2, 1, host, vec![0]);
+        }
+        insert_alloc(&mut al_m2, 1, "kakapo", vec![0, 1, 2]);
+        insert_alloc(&mut al_m2, 1, "cassowary", vec![0, 1, 2]);
+        let g_m2 = eval(5, &["sparks:1"], None, &held_m, &o_m, &al_m2, &[], &none, now)
+            .expect("with 4 free hosts, younger sparks:1 must grant without dropping M=3");
+        assert!(
+            !g_m2.0.iter().any(|r| r == "moa" || r == "rhea"),
+            "must leave moa and rhea for restricted older waiters, got: {g_m2:?}"
+        );
+
+        // Multi-member backtracking picker: free {moa, rhea, kiwi}, older allows {moa, rhea},
+        // younger requests sparks:2 -> must pick {moa, kiwi} (or {rhea, kiwi}), NOT {moa, rhea}.
+        let mut al_bt = HashMap::new();
+        insert_alloc(&mut al_bt, 1, "gpu0", vec![0]);
+        for host in ["ostrich", "dodo", "emu", "kakapo-gpu", "cassowary-gpu"] {
+            insert_alloc(&mut al_bt, 1, host, vec![0]);
+        }
+        insert_alloc(&mut al_bt, 1, "kakapo", vec![0, 1, 2]);
+        insert_alloc(&mut al_bt, 1, "cassowary", vec![0, 1, 2]);
+        let held_bt = vec![h(1, &["gpu0"], None)];
+        let o_bt = vec![with_allow(q(2, &["gpu0", "sparks:1"]), "sparks", &["moa", "rhea"])];
+        let g_bt = eval(3, &["sparks:2"], None, &held_bt, &o_bt, &al_bt, &[], &none, now)
+            .expect("backtracking picker must pick {moa,kiwi} leaving rhea for older waiter");
+        assert!(
+            g_bt.0.contains(&"kiwi".to_string()) && g_bt.0.len() == 2,
+            "expected kiwi plus one of moa/rhea, got: {g_bt:?}"
+        );
+
+        // Dual-use overlapping allowlists (claude G extended via M):
+        // O1 allows {kakapo, rhea}, O2 allows {rhea}: jointly they need kakapo + rhea,
+        // so 1/3 kakapo is blocked while 1/3 cassowary grants freely.
+        let held_du = vec![h(1, &["gpu0"], None), h(2, &["gpu1"], None)];
+        let mut al_du = HashMap::new();
+        insert_alloc(&mut al_du, 1, "gpu0", vec![0]);
+        insert_alloc(&mut al_du, 2, "gpu1", vec![0]);
+        let o_du = vec![
+            with_allow(q(3, &["gpu0", "sparks:1"]), "sparks", &["kakapo", "rhea"]),
+            with_allow(q(4, &["gpu1", "sparks:1"]), "sparks", &["rhea"]),
+        ];
+        assert!(
+            eval(5, &["kakapo"], None, &held_du, &o_du, &al_du, &[], &none, now).is_none(),
+            "1/3 kakapo must be blocked when O1+O2 jointly need kakapo + rhea"
+        );
+        assert!(
+            eval(5, &["cassowary"], None, &held_du, &o_du, &al_du, &[], &none, now).is_some(),
+            "1/3 cassowary must grant freely"
+        );
+
+        // Partly-used member with unbounded holder: 1/3 cassowary held without end, all other
+        // sparks held 3/3 without end -> younger 1/3 cassowary must NOT steal from an older
+        // unrestricted waiter whose demand requires a dual-use seed node (sparks:7; unrestricted
+        // sparks:1 is exempted by claude G because the 6 dedicated cap=1 Sparks cover it).
+        let held_pu = vec![h(1, &["cassowary"], None), h(2, &["moa"], None)];
+        let mut al_pu = HashMap::new();
+        insert_alloc(&mut al_pu, 1, "cassowary", vec![0]);
+        for host in ["moa", "rhea", "ostrich", "dodo", "emu", "kiwi", "kakapo-gpu"] {
+            insert_alloc(&mut al_pu, 2, host, vec![0]);
+        }
+        insert_alloc(&mut al_pu, 2, "kakapo", vec![0, 1, 2]);
+        let o_pu = vec![q(3, &["sparks:7"])];
+        assert!(
+            eval(4, &["cassowary"], None, &held_pu, &o_pu, &al_pu, &[], &none, now).is_none(),
+            "younger 1/3 cassowary must not keep partly-used cassowary busy behind waiting sparks:7"
+        );
     }
 }

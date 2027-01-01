@@ -415,6 +415,10 @@ pub struct ResourceTicket {
     pub pool_prefer: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pool_allow: BTreeMap<String, Vec<String>>,
+    /// Populated on load when `pool_allow_json` is corrupt so only this ticket fails closed
+    /// (marked infeasible, never granted, never blocking other tickets or global loads).
+    #[serde(skip)]
+    pub pool_allow_corrupt_reason: Option<String>,
     #[serde(default)]
     pub job_id: Option<i64>,
     #[serde(default)]

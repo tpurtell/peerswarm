@@ -1091,16 +1091,17 @@ pub fn live_hardware_availability(ws: &Workspace, conn: &Connection) -> LiveHard
     let mut queued_pool_demand: HashMap<String, usize> = HashMap::new();
     let mut queued_pool_tickets: HashMap<String, usize> = HashMap::new();
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT resources_json, exclusive, pool_allow_json FROM resource_tickets WHERE state = 'queued'",
+        "SELECT seq, resources_json, exclusive, pool_allow_json FROM resource_tickets WHERE state = 'queued'",
     ) {
         if let Ok(rows) = stmt.query_map([], |r| {
             Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)? != 0,
-                r.get::<_, Option<String>>(2)?,
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)? != 0,
+                r.get::<_, Option<String>>(3)?,
             ))
         }) {
-            for (raw, exclusive, allow_raw) in rows.flatten() {
+            for (seq, raw, exclusive, allow_raw) in rows.flatten() {
                 if let Ok(locks) = serde_json::from_str::<Vec<String>>(&raw) {
                     let pool_allow = match allow_raw.as_deref() {
                         None => std::collections::BTreeMap::new(),
@@ -1109,7 +1110,10 @@ pub fn live_hardware_availability(ws: &Workspace, conn: &Connection) -> LiveHard
                         >(s)
                         {
                             Ok(map) => map,
-                            Err(_) => {
+                            Err(e) => {
+                                eprintln!(
+                                    "peerswarm schedule: warning: corrupt pool_allow_json on queued ticket #{seq} ({e}); treating as infeasible"
+                                );
                                 // Corrupt allowlist fails closed: treat queued ticket as infeasible.
                                 for lock in locks {
                                     if let Some((pool_name, _)) =
@@ -9195,6 +9199,127 @@ fallback = ["rhea", "moa"]
         );
         assert!(adv.gate_build_queue.as_deref().unwrap_or("").starts_with("3 gate/build waiter(s) queued"));
         assert!(adv.gpu_advisory.is_none());
+    }
+
+    #[test]
+    fn live_hardware_availability_handles_pool_allow_and_corrupt_allow_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "test"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[resources]
+pools_active = true
+order = ["gpu0", "gpu1", "moa", "rhea", "kakapo"]
+
+[resources.definitions.gpu0]
+capacity = 1
+description = "GPU 0"
+
+[resources.definitions.gpu1]
+capacity = 1
+description = "GPU 1"
+
+[resources.definitions.moa]
+capacity = 1
+description = "moa"
+
+[resources.definitions.rhea]
+capacity = 1
+description = "rhea"
+
+[resources.definitions.kakapo]
+capacity = 3
+description = "kakapo"
+
+[resources.pools.gpu]
+allocatable = true
+members = ["gpu0", "gpu1"]
+export_env = "PEERSWARM_GPU_DEVICES"
+export_locks_env = "PEERSWARM_GPU_LOCKS"
+
+[resources.pools.sparks]
+allocatable = true
+exclusive_members = true
+members = ["moa", "rhea", "kakapo"]
+export_env = "PEERSWARM_SPARK_HOSTS"
+"#;
+        std::fs::write(dir.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(dir.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+        crate::db::set_meta(&conn, "pools_active", "1").unwrap();
+        let now_s = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        for idx in 0..2 {
+            conn.execute(
+                "INSERT INTO gpu_snapshots (host, gpu_index, name, util_pct, mem_used_mb, mem_total_mb, temp_c, power_w, created_at)
+                 VALUES ('local', ?1, 'RTX PRO 6000', 0.0, 0, 98304, 30.0, 20.0, ?2)",
+                params![idx, now_s],
+            )
+            .unwrap();
+        }
+        // 1. Corrupt pool_allow_json on queued gpu:1 ticket: counted in rtx_queued, reserves 0 rtx_free.
+        conn.execute(
+            "INSERT INTO resource_tickets (seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, stop_grace_secs, created_at, no_backfill, pool_allow_json)
+             VALUES (1, '[\"gpu:1\"]', 0, 0, 'queued', 1, 1, 'grok', 'corrupt-gpu', 10, ?1, 0, '{bad')",
+            params![now_s],
+        )
+        .unwrap();
+        // 2. Feasible allowlisted sparks:1 ticket restricted to kakapo while moa, rhea, kakapo are free.
+        conn.execute(
+            "INSERT INTO resource_tickets (seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, stop_grace_secs, created_at, no_backfill, pool_allow_json)
+             VALUES (2, '[\"sparks:1\"]', 0, 0, 'queued', 1, 1, 'grok', 'allow-kakapo', 10, ?1, 0, '{\"sparks\":[\"kakapo\"]}')",
+            params![now_s],
+        )
+        .unwrap();
+        // 3. Also drain kakapo so ticket #2 becomes infeasible -> reserves 0 sparks demand.
+        conn.execute(
+            "INSERT INTO resource_drains (resource, reason, drained_by, drained_at)
+             VALUES ('kakapo', 'maint', 'grok', ?1)",
+            params![now_s],
+        )
+        .unwrap();
+        let avail_drained = live_hardware_availability(&ws, &conn);
+        assert_eq!(avail_drained.rtx_queued, 1);
+        assert_eq!(
+            avail_drained.rtx_free, 2,
+            "corrupt pool_allow_json must fail closed and reserve 0 rtx_free demand"
+        );
+        assert_eq!(
+            avail_drained.sparks_free_locks,
+            vec!["moa".to_string(), "rhea".to_string()],
+            "infeasible drained-allowlist sparks ticket must reserve 0 sparks demand"
+        );
+
+        // Undrain kakapo, hold moa and rhea so only 1 eligible spark (kakapo) remains; feasible
+        // ticket #2 now reserves that 1 spark and empties sparks_free_locks.
+        conn.execute("DELETE FROM resource_drains WHERE resource = 'kakapo'", [])
+            .unwrap();
+        for (seq, host) in [(10, "moa"), (11, "rhea")] {
+            conn.execute(
+                "INSERT INTO resource_tickets (seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, stop_grace_secs, created_at, no_backfill)
+                 VALUES (?1, ?2, 1, 0, 'held', 1, 1, 'grok', 'hold', 10, ?3, 0)",
+                params![seq, format!("[\"{host}\"]"), now_s],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (?1, ?2, 0)",
+                params![seq, host],
+            )
+            .unwrap();
+        }
+        let avail_live = live_hardware_availability(&ws, &conn);
+        assert!(
+            avail_live.sparks_free_locks.is_empty(),
+            "feasible allowlisted sparks:1 must reserve remaining kakapo: {:?}",
+            avail_live.sparks_free_locks
+        );
     }
 
     #[test]
