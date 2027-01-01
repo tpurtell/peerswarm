@@ -299,7 +299,7 @@ pub fn sleep_poll_loop_sqlite_busy(
 // Forward-only schema rule: every schema or column change (including any ensure_column) MUST bump SCHEMA_VERSION.
 // Keep migrations strictly additive while pre-guard v23 binaries may still open the DB: pre-guard v23 runs
 // CREATE/ALTER in autocommit before writing schema_meta.version, so destructive drops require retiring pre-guard binaries first.
-pub const SCHEMA_VERSION: &str = "34";
+pub const SCHEMA_VERSION: &str = "35";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -677,6 +677,14 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, id);
+
+CREATE TABLE IF NOT EXISTS job_wip_slots (
+    job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    instance TEXT NOT NULL,
+    slot TEXT NOT NULL,
+    root_path TEXT NOT NULL,
+    PRIMARY KEY (job_id, instance, slot, root_path)
+);
 
 CREATE TABLE IF NOT EXISTS subagents (
     id TEXT PRIMARY KEY,
@@ -3146,6 +3154,42 @@ capacity = 1
         );
         let reopened = open_db(&path).unwrap();
         assert_eq!(get_meta(&reopened, "version").as_deref(), Some(SCHEMA_VERSION));
+    }
+
+    #[test]
+    fn v34_to_v35_job_wip_slots() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("v34.db");
+        let conn = open_db(&path).unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER trg_schema_meta_no_downgrade_insert;
+             DROP TRIGGER trg_schema_meta_no_downgrade_update;
+             DROP TABLE job_wip_slots;
+             INSERT INTO jobs(name, unit_name, workdir, command, log_path, exit_file, started_at)
+             VALUES ('test', 'u.service', '.', 'true', '', '', '2027-01-01T00:00:00Z');
+             UPDATE schema_meta SET value='34' WHERE key='version';",
+        ).unwrap();
+        conn.execute_batch(VERSION_GUARD_TRIGGERS_SQL).unwrap();
+        drop(conn);
+
+        let conn = open_db(&path).unwrap();
+        let register = |unit: &str, slots: &[&str]| {
+            let values: Vec<_> = slots.iter().map(|s| s.to_string()).collect();
+            crate::jobs::register_wip(&conn, 1, unit, &values, Some(Path::new("/builds/wip")))
+        };
+        register("u.service", &["old", "inst/new"]).unwrap();
+        register("u.service", &["inst/new", "inst/new-abcdef01"]).unwrap();
+        assert!(register("u.service", &["extra", "../bad"]).is_err());
+        assert!(register("wrong.service", &["unrelated"]).is_err());
+        conn.execute("UPDATE jobs SET status='completed'", []).unwrap();
+        assert!(register("u.service", &["late"]).is_err());
+        let count = |sql| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT count(*) FROM job_wip_slots"), 3);
+        assert_eq!(count("SELECT count(*) FROM job_wip_slots WHERE instance='inst'"), 2);
+        conn.execute("DELETE FROM jobs", []).unwrap();
+        assert_eq!(count("SELECT count(*) FROM job_wip_slots"), 0);
+        drop(conn);
+        assert!(open_db_for_version(&path, "34").is_err());
     }
 
     #[test]

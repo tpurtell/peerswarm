@@ -1664,8 +1664,18 @@ pub enum AccountCmd {
 
 #[derive(Debug, Subcommand)]
 pub enum JobCmd {
+    /// Append references to the current local job before accessing WIP slots
+    RegisterWip {
+        #[arg(long)]
+        root_path: Option<PathBuf>,
+        #[arg(required = true, value_name = "[INSTANCE/]SLOT")]
+        slots: Vec<String>,
+    },
     /// Launch a crash-proof detached background job via systemd-run --user (local or --host <ssh>)
     Run {
+        /// Protect a WIP slot from launch through completion (repeatable, including remote jobs)
+        #[arg(long = "wip-slot", value_name = "[INSTANCE/]SLOT")]
+        wip_slots: Vec<String>,
         /// Short job name/slug (e.g. "v7-cpu-gate", "glm5-card-ab")
         #[arg(long)]
         name: String,

@@ -4688,7 +4688,14 @@ pub fn run(cli: Cli) -> Result<i32> {
             }
             let conn = db::open_workspace_db(&ws)?;
             match cmd {
+                JobCmd::RegisterWip { slots, root_path } => {
+                    let id = std::env::var("PEERSWARM_JOB_ID")?.parse::<i64>()?;
+                    let unit = std::env::var("PEERSWARM_JOB_UNIT")?;
+                    jobs::register_wip(&conn, id, &unit, &slots, root_path.as_deref())?;
+                    Ok(0)
+                }
                 JobCmd::Run {
+                    wip_slots,
                     name,
                     peer,
                     host,
@@ -4733,9 +4740,10 @@ pub fn run(cli: Cli) -> Result<i32> {
                     } else {
                         None
                     };
-                    let (rec, enforced_compat_policy) = jobs::run_job_with_compat_policy(
+                    let (rec, enforced_compat_policy) = jobs::run_job_with_slots(
                         &ws,
                         &conn,
+                        &wip_slots,
                         jobs::RunJobArgs {
                             name,
                             peer_id,

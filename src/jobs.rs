@@ -596,6 +596,68 @@ pub fn run_job_with_compat_policy(
     conn: &Connection,
     args: RunJobArgs,
 ) -> Result<(JobRecord, Option<WorkerCompatPolicy>)> {
+    run_job_with_slots(ws, conn, &[], args)
+}
+
+fn valid_wip_name(name: &str, limit: usize) -> bool {
+    name.len() <= limit
+        && name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+// Always inside the job insertion or registration transaction. Never replace earlier
+// claims: parallel build arms, clone sources and auto-named destinations can coexist.
+fn append_wip_slots(conn: &Connection, id: i64, slots: &[String], root: &str) -> Result<()> {
+    for value in slots {
+        let (instance, slot) = match value.split_once('/') {
+            Some((inst, name)) if valid_wip_name(inst, 41) => (inst, name),
+            None => ("", value.as_str()),
+            _ => bail!("invalid WIP instance in {value:?}"),
+        };
+        if !valid_wip_name(slot, 64) {
+            bail!("invalid WIP slot in {value:?}");
+        }
+        conn.execute(
+            "INSERT INTO job_wip_slots (job_id, instance, slot, root_path)
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+            params![id, instance, slot, root],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn register_wip(
+    conn: &Connection,
+    id: i64,
+    unit: &str,
+    slots: &[String],
+    root: Option<&Path>,
+) -> Result<()> {
+    let root = match root {
+        Some(path) if path.is_absolute() => path.to_str().context("non-UTF8 WIP root")?,
+        Some(_) => bail!("WIP root must be absolute"),
+        None => "",
+    };
+    let tx = ImmediateTx::begin(conn)?;
+    let active: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND unit_name=?2
+         AND host='local' AND status='running')",
+        params![id, unit],
+        |row| row.get(0),
+    )?;
+    if !active {
+        bail!("cannot register WIP slots for inactive or mismatched local job #{id}");
+    }
+    append_wip_slots(conn, id, slots, root)?;
+    tx.commit()
+}
+
+pub(crate) fn run_job_with_slots(
+    ws: &Workspace,
+    conn: &Connection,
+    wip_slots: &[String],
+    args: RunJobArgs,
+) -> Result<(JobRecord, Option<WorkerCompatPolicy>)> {
     if args.command.is_empty() {
         bail!("job command cannot be empty");
     }
@@ -1078,6 +1140,7 @@ pub fn run_job_with_compat_policy(
             ],
         )?;
         let jid = conn.last_insert_rowid();
+        append_wip_slots(conn, jid, wip_slots, "")?;
         if let Some(ref cspec) = colab_spec {
             let session_name =
                 crate::colab::make_session_name(&ws.config.colab.session_prefix, jid, &slug);
@@ -1393,6 +1456,7 @@ export PEERSWARM_STATE_DIR={state_dir}
 export PEERSWARM_CACHES={caches}
 export PEERSWARM_JOB_ID={job_id}
 export PEERSWARM_JOB_UNIT={unit_q}
+export PEERSWARM_WIP_REGISTRAR={ps_exe}
 {ephemeral_export}
 {peer_export}
 {item_export}
