@@ -164,22 +164,22 @@ pub fn parse_docker_teardown_output(out: &Output) -> DockerTeardownCheck {
     }
 }
 
-/// Stop and verify absence of all running Docker containers labelled for `(job_id, unit_name)`
-/// on remote host `host` over SSH, bounded strictly by `deadline`.
-pub fn stop_and_verify_remote_job_containers(
+/// Build the shell-quoted remote command string for job-owned labelled Docker teardown, or
+/// return `Err(DockerTeardownCheck::Unknown { .. })` when `deadline` has already expired.
+pub(crate) fn build_remote_job_teardown_command(
     ws: &Workspace,
     host: &str,
     job_id: i64,
     unit_name: &str,
     deadline: Instant,
-) -> DockerTeardownCheck {
+) -> Result<String, DockerTeardownCheck> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
-        return DockerTeardownCheck::Unknown {
+        return Err(DockerTeardownCheck::Unknown {
             reason: format!(
                 "remote docker container teardown deadline already expired for job #{job_id} on {host}"
             ),
-        };
+        });
     }
     let ws_id = crate::ephemeral::workspace_id(ws);
     let unit_trimmed = unit_name.trim();
@@ -193,7 +193,23 @@ pub fn stop_and_verify_remote_job_containers(
         stop_grace_secs,
         wait_timeout_secs,
     };
-    let remote_cmd = build_remote_docker_teardown_cmd(&params);
+    Ok(build_remote_docker_teardown_cmd(&params))
+}
+
+/// Stop and verify absence of all running Docker containers labelled for `(job_id, unit_name)`
+/// on remote host `host` over SSH, bounded strictly by `deadline`.
+pub fn stop_and_verify_remote_job_containers(
+    ws: &Workspace,
+    host: &str,
+    job_id: i64,
+    unit_name: &str,
+    deadline: Instant,
+) -> DockerTeardownCheck {
+    let remote_cmd = match build_remote_job_teardown_command(ws, host, job_id, unit_name, deadline)
+    {
+        Ok(cmd) => cmd,
+        Err(check) => return check,
+    };
     let Some(out) = crate::jobs::run_ssh_bounded(host, &remote_cmd, deadline) else {
         return DockerTeardownCheck::Unknown {
             reason: format!(

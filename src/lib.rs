@@ -3061,6 +3061,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                     locks,
                     ready_file,
                     container,
+                    surrender,
                     force,
                 } => {
                     let res = resource::drop_ticket_locks(
@@ -3071,6 +3072,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                             locks,
                             ready_file: ready_file.as_deref(),
                             container: container.as_deref(),
+                            surrender,
                             force,
                             verify_budget: resource::DROP_TEARDOWN_VERIFY_DEFAULT_WAIT,
                         },
@@ -3078,8 +3080,13 @@ pub fn run(cli: Cli) -> Result<i32> {
                     if json_mode {
                         println!("{}", serde_json::to_string_pretty(&res)?);
                     } else {
+                        let note = if res.surrendered {
+                            " (cooperative surrender)"
+                        } else {
+                            ""
+                        };
                         println!(
-                            "Dropped [{}] from resource ticket #{} (remaining: [{}])",
+                            "Dropped [{}] from resource ticket #{} (remaining: [{}]){note}",
                             res.dropped_locks.join(", "),
                             res.ticket_seq,
                             res.remaining_locks.join(", ")

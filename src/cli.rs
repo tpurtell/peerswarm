@@ -1169,6 +1169,11 @@ pub enum ResourceCmd {
         /// Stop and verify absence of this Docker container on the dropped host(s) before freeing
         #[arg(long)]
         container: Option<String>,
+        /// Explicit cooperative revocation: waive missing-evidence refusal when dropping locks
+        /// without positive scoped teardown evidence (requires holder PID, ancestor PID, or
+        /// matching --ready-file; incompatible with --container; concrete probes still run)
+        #[arg(long)]
+        surrender: bool,
         /// Force operator recovery (bypass holder/descendant/ready-file auth or stale dead-caller reservation)
         #[arg(long)]
         force: bool,

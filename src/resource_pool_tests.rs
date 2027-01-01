@@ -4615,6 +4615,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
                     locks,
                     ready_file: None,
                     container: None,
+                    surrender: false,
                     force: false,
                     verify_budget: Duration::from_secs(5),
                 },
@@ -4628,6 +4629,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             locks: lock_vec(&["build"]),
             ready_file: None,
             container: None,
+            surrender: false,
             force: false,
             verify_budget: Duration::from_secs(5),
         }).is_err());
@@ -4642,6 +4644,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
                 locks: lock_vec(&["export-mem.lock"]),
                 ready_file: None,
                 container: None,
+                surrender: false,
                 force: false,
                 verify_budget: Duration::from_secs(5),
             },
@@ -4670,6 +4673,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
                 locks: lock_vec(&["export-mem"]),
                 ready_file: None,
                 container: None,
+                surrender: false,
                 force: false,
                 verify_budget: Duration::from_secs(5),
             },
@@ -4720,6 +4724,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
                 locks: lock_vec(&["ostrich"]),
                 ready_file: None,
                 container: None,
+                surrender: false,
                 force: false,
                 verify_budget: Duration::from_secs(5),
             },
@@ -4755,6 +4760,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
                 locks: lock_vec(&["build"]),
                 ready_file: None,
                 container: None,
+                surrender: false,
                 force: false,
                 verify_budget: Duration::from_secs(5),
             },
@@ -4767,21 +4773,21 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
         let missing_rf = tmp.path().join("missing.json");
         assert!(drop_ticket_locks(&ws, &mut conn, DropOptions {
             seq, locks: lock_vec(&["build"]), ready_file: Some(&missing_rf),
-            container: None, force: false, verify_budget: Duration::from_secs(5),
+            container: None, surrender: false, force: false, verify_budget: Duration::from_secs(5),
         }).is_err());
 
         let wrong_seq_rf = tmp.path().join("wrong_seq.json");
         std::fs::write(&wrong_seq_rf, serde_json::json!({"ticket_seq": seq + 1, "pid": sib.pid}).to_string()).unwrap();
         assert!(drop_ticket_locks(&ws, &mut conn, DropOptions {
             seq, locks: lock_vec(&["build"]), ready_file: Some(&wrong_seq_rf),
-            container: None, force: false, verify_budget: Duration::from_secs(5),
+            container: None, surrender: false, force: false, verify_budget: Duration::from_secs(5),
         }).is_err());
 
         let wrong_pid_rf = tmp.path().join("wrong_pid.json");
         std::fs::write(&wrong_pid_rf, serde_json::json!({"ticket_seq": seq, "pid": my_pid}).to_string()).unwrap();
         assert!(drop_ticket_locks(&ws, &mut conn, DropOptions {
             seq, locks: lock_vec(&["build"]), ready_file: Some(&wrong_pid_rf),
-            container: None, force: false, verify_budget: Duration::from_secs(5),
+            container: None, surrender: false, force: false, verify_budget: Duration::from_secs(5),
         }).is_err());
 
         // Matching --ready-file authorizes dropping pure CPU-only `build` without teardown hook.
@@ -4796,6 +4802,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
                 locks: lock_vec(&["build"]),
                 ready_file: Some(&good_rf),
                 container: None,
+                surrender: false,
                 force: false,
                 verify_budget: Duration::from_secs(5),
             },
@@ -4813,7 +4820,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
         // Dropping the last remaining lock is refused.
         let last_err = drop_ticket_locks(&ws, &mut conn, DropOptions {
             seq, locks: lock_vec(&["release-build"]), ready_file: Some(&good_rf),
-            container: None, force: true, verify_budget: Duration::from_secs(5),
+            container: None, surrender: false, force: true, verify_budget: Duration::from_secs(5),
         }).unwrap_err().to_string();
         assert!(last_err.contains("cannot drop all remaining locks"), "got: {last_err}");
 
@@ -4827,7 +4834,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
         );
         let res_force = drop_ticket_locks(&ws, &mut conn, DropOptions {
             seq: force_seq, locks: lock_vec(&["build"]), ready_file: None,
-            container: None, force: true, verify_budget: Duration::from_secs(5),
+            container: None, surrender: false, force: true, verify_budget: Duration::from_secs(5),
         }).unwrap();
         assert_eq!(res_force.authorized_by, "force");
         manual_release(&mut conn, force_seq, true).unwrap();
@@ -4842,7 +4849,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             );
             let res_anc = drop_ticket_locks(&ws, &mut conn, DropOptions {
                 seq: anc_seq, locks: lock_vec(&["build"]), ready_file: None,
-                container: None, force: false, verify_budget: Duration::from_secs(5),
+                container: None, surrender: false, force: false, verify_budget: Duration::from_secs(5),
             }).unwrap();
             assert_eq!(res_anc.authorized_by, "ancestor_pid");
             manual_release(&mut conn, anc_seq, true).unwrap();
@@ -4858,7 +4865,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
         ).unwrap();
         let pass_err = drop_ticket_locks(&ws, &mut conn, DropOptions {
             seq: pass_seq, locks: lock_vec(&["build"]), ready_file: None,
-            container: None, force: false, verify_budget: Duration::from_secs(5),
+            container: None, surrender: false, force: false, verify_budget: Duration::from_secs(5),
         }).unwrap_err().to_string();
         assert!(pass_err.contains("pass-through"), "got: {pass_err}");
 
@@ -4872,12 +4879,12 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
         ).unwrap();
         assert!(drop_ticket_locks(&ws, &mut conn, DropOptions {
             seq: q_seq, locks: lock_vec(&["build"]), ready_file: None,
-            container: None, force: true, verify_budget: Duration::from_secs(5),
+            container: None, surrender: false, force: true, verify_budget: Duration::from_secs(5),
         }).is_err());
 
         assert!(drop_ticket_locks(&ws, &mut conn, DropOptions {
             seq, locks: lock_vec(&["release-build"]), ready_file: None,
-            container: None, force: true, verify_budget: Duration::from_secs(5),
+            container: None, surrender: false, force: true, verify_budget: Duration::from_secs(5),
         }).is_err());
     }
 
@@ -4966,7 +4973,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             &ws, &mut conn,
             DropOptions {
                 seq: k_seq, locks: lock_vec(&["kakapo-gpu"]), ready_file: None,
-                container: None, force: false, verify_budget: Duration::from_secs(5),
+                container: None, surrender: false, force: false, verify_budget: Duration::from_secs(5),
             },
             |_, _, _| Ok(()),
         ).unwrap_err().to_string();
@@ -4978,7 +4985,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             &ws, &mut conn,
             DropOptions {
                 seq: k_seq, locks: lock_vec(&["kakapo"]), ready_file: None,
-                container: None, force: false, verify_budget: Duration::from_secs(5),
+                container: None, surrender: false, force: false, verify_budget: Duration::from_secs(5),
             },
             |_, _, ctx| {
                 assert_eq!(ctx.dropped_resources, &["kakapo", "kakapo-gpu"]);
@@ -5010,7 +5017,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             &ws, &mut conn,
             DropOptions {
                 seq: k_excl2.ticket_seq, locks: lock_vec(&["kakapo", "kakapo-gpu"]), ready_file: None,
-                container: None, force: false, verify_budget: Duration::from_secs(5),
+                container: None, surrender: false, force: false, verify_budget: Duration::from_secs(5),
             },
             |_, _, _| Ok(()),
         ).unwrap();
@@ -5028,7 +5035,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             &ws, &mut conn,
             DropOptions {
                 seq: 31, locks: lock_vec(&["kakapo"]), ready_file: None,
-                container: None, force: false, verify_budget: Duration::from_secs(5),
+                container: None, surrender: false, force: false, verify_budget: Duration::from_secs(5),
             },
             |_, _, _| Ok(()),
         ).unwrap_err().to_string();
@@ -5045,7 +5052,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             &ws, &mut conn,
             DropOptions {
                 seq: 32, locks: lock_vec(&["kakapo"]), ready_file: None,
-                container: None, force: true, verify_budget: Duration::from_secs(5),
+                container: None, surrender: false, force: true, verify_budget: Duration::from_secs(5),
             },
             |_, _, _| Ok(()),
         ).unwrap_err().to_string();
@@ -5062,7 +5069,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             &ws, &mut conn,
             DropOptions {
                 seq: 33, locks: lock_vec(&["kakapo"]), ready_file: None,
-                container: None, force: true, verify_budget: Duration::from_secs(5),
+                container: None, surrender: false, force: true, verify_budget: Duration::from_secs(5),
             },
             |_, _, _| Ok(()),
         ).unwrap_err().to_string();
@@ -5097,7 +5104,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
                 &ws, &mut conn,
                 DropOptions {
                     seq, locks: lock_vec(&["build"]), ready_file: None,
-                    container: None, force: true, verify_budget: Duration::from_secs(5),
+                    container: None, surrender: false, force: true, verify_budget: Duration::from_secs(5),
                 },
                 |_, _, _| panic!("teardown hook must not run on fenced ticket #{seq}"),
             )
@@ -5125,7 +5132,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             &ws, &mut conn,
             DropOptions {
                 seq: 100, locks: lock_vec(&["ostrich"]), ready_file: None,
-                container: None, force: false, verify_budget: Duration::from_secs(5),
+                container: None, surrender: false, force: false, verify_budget: Duration::from_secs(5),
             },
             |_, _, _| {
                 let mut c2 = Connection::open(&db_path).unwrap();
@@ -5161,7 +5168,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             &ws, &mut conn,
             DropOptions {
                 seq: 100, locks: lock_vec(&["ostrich"]), ready_file: None,
-                container: None, force: false, verify_budget: Duration::from_secs(5),
+                container: None, surrender: false, force: false, verify_budget: Duration::from_secs(5),
             },
             |_, _, _| {
                 let mut c2 = Connection::open(&db_path).unwrap();
@@ -5195,7 +5202,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             &ws, &mut conn,
             DropOptions {
                 seq: 101, locks: lock_vec(&["ostrich"]), ready_file: None,
-                container: None, force: false, verify_budget: Duration::from_secs(5),
+                container: None, surrender: false, force: false, verify_budget: Duration::from_secs(5),
             },
             |ws, _, _| {
                 let mut c2 = Connection::open(&db_path).unwrap();
@@ -5225,7 +5232,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             &ws, &mut conn,
             DropOptions {
                 seq: 102, locks: lock_vec(&["ostrich"]), ready_file: None,
-                container: None, force: false, verify_budget: Duration::from_secs(5),
+                container: None, surrender: false, force: false, verify_budget: Duration::from_secs(5),
             },
             |_, _, _| {
                 let mut c2 = Connection::open(&db_path).unwrap();
@@ -5262,7 +5269,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             &ws, &mut conn,
             DropOptions {
                 seq: 103, locks: lock_vec(&["ostrich"]), ready_file: None,
-                container: None, force: false, verify_budget: Duration::from_secs(5),
+                container: None, surrender: false, force: false, verify_budget: Duration::from_secs(5),
             },
             |_, _, _| {
                 let mut c2 = Connection::open(&db_path).unwrap();
@@ -5288,7 +5295,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             &ws, &mut conn,
             DropOptions {
                 seq: 104, locks: lock_vec(&["ostrich"]), ready_file: None,
-                container: None, force: false, verify_budget: Duration::from_secs(5),
+                container: None, surrender: false, force: false, verify_budget: Duration::from_secs(5),
             },
             |ws, _, _| {
                 let mut c2 = Connection::open(&db_path).unwrap();
@@ -5296,7 +5303,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
                     ws, &mut c2,
                     DropOptions {
                         seq: 104, locks: lock_vec(&["ostrich"]), ready_file: None,
-                        container: None, force: true, verify_budget: Duration::from_secs(5),
+                        container: None, surrender: false, force: true, verify_budget: Duration::from_secs(5),
                     },
                     |_, _, _| panic!("second drop must not enter teardown hook"),
                 ).unwrap_err().to_string();
@@ -5323,7 +5330,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             &ws, &mut conn,
             DropOptions {
                 seq: 104, locks: lock_vec(&["ostrich"]), ready_file: None,
-                container: None, force: false, verify_budget: Duration::from_secs(5),
+                container: None, surrender: false, force: false, verify_budget: Duration::from_secs(5),
             },
             |_, _, _| panic!("stale reservation without --force must fail before teardown"),
         ).unwrap_err().to_string();
@@ -5333,7 +5340,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             &ws, &mut conn,
             DropOptions {
                 seq: 104, locks: lock_vec(&["ostrich"]), ready_file: None,
-                container: None, force: true, verify_budget: Duration::from_secs(5),
+                container: None, surrender: false, force: true, verify_budget: Duration::from_secs(5),
             },
             |_, _, _| {
                 recovered_hook = true;
@@ -5500,6 +5507,8 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             local_fail_closed: false,
             local_fail_closed_remains: false,
             local_gpu_indices: &[],
+            local_non_gpu_fail_closed_locks: &[],
+            cooperative_surrender: false,
             ws_id: "ws-test",
             job_identity: None,
             verify_deadline: Instant::now() + Duration::from_millis(250),
@@ -5541,6 +5550,8 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             local_fail_closed: true,
             local_fail_closed_remains: true,
             local_gpu_indices: &[0],
+            local_non_gpu_fail_closed_locks: &[],
+            cooperative_surrender: false,
             ws_id: "ws-test",
             job_identity: None,
             verify_deadline: Instant::now() + Duration::from_secs(2),
@@ -5664,7 +5675,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
         // Drop export-mem from backing ticket #1 MUST be refused while pass-through wrapper #2 still borrows it.
         let drop_err = drop_ticket_locks(&ws, &mut conn, DropOptions {
             seq: 1, locks: lock_vec(&["export-mem"]), ready_file: None,
-            container: None, force: false, verify_budget: Duration::from_secs(5),
+            container: None, surrender: false, force: false, verify_budget: Duration::from_secs(5),
         }).unwrap_err();
         assert!(
             drop_err.to_string().contains("#2") && drop_err.to_string().contains("export-mem"),
@@ -5675,7 +5686,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
         conn.execute("DELETE FROM resource_tickets WHERE seq = 2", []).unwrap();
         drop_ticket_locks(&ws, &mut conn, DropOptions {
             seq: 1, locks: lock_vec(&["export-mem"]), ready_file: None,
-            container: None, force: false, verify_budget: Duration::from_secs(5),
+            container: None, surrender: false, force: false, verify_budget: Duration::from_secs(5),
         }).unwrap();
         conn.execute(
             "INSERT INTO resource_tickets
@@ -5691,7 +5702,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             &ws, &mut conn,
             DropOptions {
                 seq: 1, locks: lock_vec(&["kakapo"]), ready_file: None,
-                container: None, force: false, verify_budget: Duration::from_secs(5),
+                container: None, surrender: false, force: false, verify_budget: Duration::from_secs(5),
             },
             |_, _, _| Ok(()),
         ).unwrap();
@@ -5701,7 +5712,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
         // Drop build -> outer now holds ONLY ["release-build"].
         drop_ticket_locks(&ws, &mut conn, DropOptions {
             seq: 1, locks: lock_vec(&["build"]), ready_file: None,
-            container: None, force: false, verify_budget: Duration::from_secs(5),
+            container: None, surrender: false, force: false, verify_budget: Duration::from_secs(5),
         }).unwrap();
 
         // Allowed single-Spark distribution acquisitions (NestCheck::Clean).
@@ -5819,7 +5830,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
         // Dropping export-mem unblocks queued build,export-mem immediately.
         drop_ticket_locks(&ws, &mut conn, DropOptions {
             seq: rb_seq, locks: lock_vec(&["export-mem"]), ready_file: Some(&rb_rf),
-            container: None, force: false, verify_budget: Duration::from_secs(5),
+            container: None, surrender: false, force: false, verify_budget: Duration::from_secs(5),
         }).unwrap();
         let tx = conn.unchecked_transaction().unwrap();
         let held2 = load_tickets_by_state_in_tx(&tx, "held").unwrap();
@@ -5848,7 +5859,7 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             &ws, &mut conn,
             DropOptions {
                 seq: rb_seq, locks: lock_vec(&["ostrich"]), ready_file: Some(&rb_rf),
-                container: None, force: false, verify_budget: Duration::from_secs(5),
+                container: None, surrender: false, force: false, verify_budget: Duration::from_secs(5),
             },
             |_, _, _| Ok(()),
         ).unwrap();
@@ -6060,6 +6071,7 @@ exit 0"#,
                     locks: lock_vec(&["gpu0"]),
                     ready_file: None,
                     container: None,
+                    surrender: false,
                     force: false,
                     verify_budget: Duration::from_secs(2),
                 },
@@ -6154,6 +6166,7 @@ exit 0"#,
                     locks: lock_vec(&["gpu0"]),
                     ready_file: Some(&ready_hold),
                     container: None,
+                    surrender: false,
                     force: false,
                     verify_budget: Duration::from_secs(2),
                 },
@@ -6250,6 +6263,7 @@ exit 0"#,
                     locks: lock_vec(&["gpu0"]),
                     ready_file: None,
                     container: None,
+                    surrender: false,
                     force: false,
                     verify_budget: Duration::from_secs(2),
                 },
@@ -6433,7 +6447,7 @@ exit 0"#,
             &ws, &mut conn,
             DropOptions {
                 seq: 1, locks: lock_vec(&["ostrich"]), ready_file: None,
-                container: None, force: false, verify_budget: Duration::from_secs(2),
+                container: None, surrender: false, force: false, verify_budget: Duration::from_secs(2),
             },
             |_, _, _| Ok(()),
         )
@@ -6448,7 +6462,7 @@ exit 0"#,
             &ws, &mut conn,
             DropOptions {
                 seq: 1, locks: lock_vec(&["ostrich"]), ready_file: None,
-                container: None, force: false, verify_budget: Duration::from_secs(2),
+                container: None, surrender: false, force: false, verify_budget: Duration::from_secs(2),
             },
             |_, _, _| Ok(()),
         )
@@ -6469,7 +6483,7 @@ exit 0"#,
             &ws, &mut conn,
             DropOptions {
                 seq: 1, locks: lock_vec(&["kakapo"]), ready_file: None,
-                container: None, force: false, verify_budget: Duration::from_secs(2),
+                container: None, surrender: false, force: false, verify_budget: Duration::from_secs(2),
             },
             |_, _, _| Ok(()),
         )
@@ -6497,6 +6511,7 @@ exit 0"#,
                 locks: lock_vec(&["ostrich"]),
                 ready_file: None,
                 container: None,
+                surrender: false,
                 force: false,
                 verify_budget: Duration::from_secs(2),
             },
@@ -6565,6 +6580,7 @@ exit 0"#,
                 locks: lock_vec(&["ostrich"]),
                 ready_file: None,
                 container: None,
+                surrender: false,
                 force: false,
                 verify_budget: Duration::from_secs(2),
             },
@@ -6606,6 +6622,7 @@ exit 0"#,
                 locks: lock_vec(&["ostrich"]),
                 ready_file: None,
                 container: None,
+                surrender: false,
                 force: false,
                 verify_budget: Duration::from_secs(2),
             },
@@ -6646,7 +6663,7 @@ exit 0"#,
             &ws, &mut conn,
             DropOptions {
                 seq: 1, locks: lock_vec(&["ostrich"]), ready_file: None,
-                container: None, force: false, verify_budget: Duration::from_secs(2),
+                container: None, surrender: false, force: false, verify_budget: Duration::from_secs(2),
             },
             |_, _, ctx| {
                 assert_eq!(ctx.remaining_resources.len(), 3);
@@ -6662,7 +6679,7 @@ exit 0"#,
             &ws, &mut conn,
             DropOptions {
                 seq: 1, locks: lock_vec(&["gpu0"]), ready_file: None,
-                container: None, force: false, verify_budget: Duration::from_secs(2),
+                container: None, surrender: false, force: false, verify_budget: Duration::from_secs(2),
             },
             |_, _, _| Ok(()),
         )
@@ -6671,5 +6688,911 @@ exit 0"#,
         let st2: String = conn.query_row("SELECT state FROM resource_tickets WHERE seq = 2", [], |r| r.get(0)).unwrap();
         assert_eq!(st2, "held", "disjoint sibling borrower #2 must remain held and unaffected");
         assert_eq!(allocs_map(&conn, 1).keys().cloned().collect::<Vec<_>>(), vec!["build", "release-build"]);
+    }
+
+    #[test]
+    fn blocker3_unverified_partial_release_and_cooperative_surrender() {
+        let (_tmp, ws, mut conn) = setup_ws(ROCE_8SPARK_RELEASE_BUILD_TOML, true);
+        let mock_tmp = tempfile::TempDir::new().unwrap();
+        let bin = mock_tmp.path().join("bin");
+        let proc_root = mock_tmp.path().join("proc");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&proc_root).unwrap();
+        let (my_pid, my_ticks) = current_pid_and_ticks();
+        let ssh_log = mock_tmp.path().join("ssh.log");
+        let docker_log = mock_tmp.path().join("docker.log");
+        let nvidia_log = mock_tmp.path().join("nvidia.log");
+
+        let mut tools = TeardownTools::with_mock_dir(&bin, proc_root);
+        tools.ssh_bin = bin.join("ssh").to_string_lossy().into_owned();
+
+        // Always record nvidia-smi calls (must NOT be called when dropping export-mem with gpu0 retained).
+        make_mock_exec(
+            &bin,
+            "nvidia-smi",
+            &format!("echo \"nvidia-smi $*\" >> '{}'\nexit 0", nvidia_log.display()),
+        );
+
+        // Ticket #200 holds release-build + ostrich (remote fail-closed).
+        insert_held_ticket(
+            &conn,
+            200,
+            my_pid,
+            my_ticks,
+            &["release-build", "ostrich"],
+            Some(&["release-build", "ostrich"]),
+            false,
+            &[("release-build", &[0]), ("ostrich", &[0])],
+        );
+        let mut ostrich_slots = BTreeMap::new();
+        ostrich_slots.insert("ostrich".to_string(), vec![0]);
+
+        // 1. Plain remote fail-closed drop without --container or durable job identity MUST refuse fail-closed.
+        make_mock_exec(
+            &bin,
+            "ssh",
+            &format!("echo \"ssh $*\" >> '{}'\nexit 0", ssh_log.display()),
+        );
+        let ctx_plain_remote = DropTeardownContext {
+            ticket_seq: 200,
+            owner_pid: my_pid,
+            dropped_resources: &lock_vec(&["ostrich"]),
+            dropped_slots: &ostrich_slots,
+            remaining_resources: &lock_vec(&["release-build"]),
+            container: None,
+            remote_container_hosts: &lock_vec(&["ostrich"]),
+            remote_fail_closed_hosts: &lock_vec(&["ostrich"]),
+            local_has_container_target: false,
+            local_fail_closed: false,
+            local_fail_closed_remains: false,
+            local_gpu_indices: &[],
+            local_non_gpu_fail_closed_locks: &[],
+            cooperative_surrender: false,
+            ws_id: "ws-test",
+            job_identity: None,
+            verify_deadline: Instant::now() + Duration::from_secs(2),
+        };
+        let err_plain = verify_drop_workload_teardown_with_tools(&ws, &conn, &ctx_plain_remote, &tools)
+            .unwrap_err();
+        assert!(
+            err_plain.contains("ostrich") && err_plain.contains("unverified remote partial release"),
+            "plain remote drop without container/job_identity must refuse fail-closed, got: {err_plain}"
+        );
+        assert!(!ssh_log.exists(), "plain unverified remote drop must refuse before calling ssh");
+
+        // 2a. Remote fail-closed drop WITH --container invokes mock ssh; fails when running, succeeds when absent.
+        let ctx_remote_ctr = DropTeardownContext {
+            container: Some("seed-ctr"),
+            verify_deadline: Instant::now() + Duration::from_millis(250),
+            ..ctx_plain_remote.clone()
+        };
+        make_mock_exec(
+            &bin,
+            "ssh",
+            &format!("echo \"ssh $*\" >> '{}'\nprintf 'true\\n'", ssh_log.display()),
+        );
+        assert!(
+            verify_drop_workload_teardown_with_tools(&ws, &conn, &ctx_remote_ctr, &tools).is_err(),
+            "running remote container must fail closed"
+        );
+        let slog = std::fs::read_to_string(&ssh_log).unwrap();
+        assert!(slog.contains("ostrich") && slog.contains("seed-ctr"), "got: {slog}");
+        make_mock_exec(
+            &bin,
+            "ssh",
+            &format!(
+                "echo \"ssh $*\" >> '{}'\ncase \"$*\" in *inspect*) printf 'false\\n' ;; *) ;; esac\nexit 0",
+                ssh_log.display()
+            ),
+        );
+        let ctx_remote_ctr_ok = DropTeardownContext {
+            verify_deadline: Instant::now() + Duration::from_secs(2),
+            ..ctx_remote_ctr.clone()
+        };
+        assert!(
+            verify_drop_workload_teardown_with_tools(&ws, &conn, &ctx_remote_ctr_ok, &tools).is_ok(),
+            "absent remote container must pass"
+        );
+
+        // 2b. Remote fail-closed drop WITH durable job_identity invokes mock ssh job teardown probe.
+        let _ = std::fs::remove_file(&ssh_log);
+        let ident = ResolvedJobIdentity {
+            job_id: Some(77),
+            unit_name: Some("ps-j77.service".to_string()),
+            generation: None,
+        };
+        let ctx_remote_job = DropTeardownContext {
+            container: None,
+            job_identity: Some(&ident),
+            verify_deadline: Instant::now() + Duration::from_secs(2),
+            ..ctx_plain_remote.clone()
+        };
+        make_mock_exec(
+            &bin,
+            "ssh",
+            &format!(
+                "echo \"ssh $*\" >> '{}'\nprintf 'PEERSWARM_DOCKER_TEARDOWN=STILL_RUNNING ctr-77\\n'\nexit 1",
+                ssh_log.display()
+            ),
+        );
+        let err_rjob = verify_drop_workload_teardown_with_tools(&ws, &conn, &ctx_remote_job, &tools)
+            .unwrap_err();
+        assert!(err_rjob.contains("ostrich") && err_rjob.contains("ctr-77"), "got: {err_rjob}");
+        let slog_job = std::fs::read_to_string(&ssh_log).unwrap();
+        assert!(slog_job.contains("PEERSWARM_DOCKER_TEARDOWN") && slog_job.contains("77"), "got: {slog_job}");
+
+        make_mock_exec(
+            &bin,
+            "ssh",
+            &format!(
+                "echo \"ssh $*\" >> '{}'\nprintf 'PEERSWARM_DOCKER_TEARDOWN=CLEAR\\n'\nexit 0",
+                ssh_log.display()
+            ),
+        );
+        assert!(
+            verify_drop_workload_teardown_with_tools(&ws, &conn, &ctx_remote_job, &tools).is_ok(),
+            "CLEAR remote job probe must succeed"
+        );
+
+        // 3. Dropping `export-mem` while local GPU `gpu0` remains held MUST NOT skip verification.
+        insert_held_ticket(
+            &conn,
+            201,
+            my_pid,
+            my_ticks,
+            &["gpu0", "export-mem"],
+            Some(&["gpu0", "export-mem"]),
+            false,
+            &[("gpu0", &[0]), ("export-mem", &[0])],
+        );
+        let mut em_slots = BTreeMap::new();
+        em_slots.insert("export-mem".to_string(), vec![0]);
+        let em_locks = lock_vec(&["export-mem"]);
+        let ctx_em_no_ctr = DropTeardownContext {
+            ticket_seq: 201,
+            owner_pid: my_pid,
+            dropped_resources: &em_locks,
+            dropped_slots: &em_slots,
+            remaining_resources: &lock_vec(&["gpu0"]),
+            container: None,
+            remote_container_hosts: &[],
+            remote_fail_closed_hosts: &[],
+            local_has_container_target: true,
+            local_fail_closed: true,
+            local_fail_closed_remains: true,
+            local_gpu_indices: &[],
+            local_non_gpu_fail_closed_locks: &em_locks,
+            cooperative_surrender: false,
+            ws_id: "ws-test",
+            job_identity: Some(&ident),
+            verify_deadline: Instant::now() + Duration::from_secs(2),
+        };
+        let err_em_plain =
+            verify_drop_workload_teardown_with_tools(&ws, &conn, &ctx_em_no_ctr, &tools).unwrap_err();
+        assert!(
+            err_em_plain.contains("export-mem") && err_em_plain.contains("unverified partial release"),
+            "export-mem drop with gpu0 retained must refuse without --container or --surrender, got: {err_em_plain}"
+        );
+        assert!(!nvidia_log.exists(), "retained gpu0 must not be probed when dropping export-mem");
+
+        // With --container: fails while running, passes when absent, never touches retained gpu0.
+        make_mock_exec(
+            &bin,
+            "docker",
+            &format!("echo \"docker $*\" >> '{}'\nprintf 'true\\n'", docker_log.display()),
+        );
+        let ctx_em_ctr_busy = DropTeardownContext {
+            container: Some("em-ctr"),
+            verify_deadline: Instant::now() + Duration::from_millis(250),
+            ..ctx_em_no_ctr.clone()
+        };
+        assert!(
+            verify_drop_workload_teardown_with_tools(&ws, &conn, &ctx_em_ctr_busy, &tools).is_err(),
+            "running export-mem container must fail closed"
+        );
+        make_mock_exec(
+            &bin,
+            "docker",
+            &format!(
+                "echo \"docker $*\" >> '{}'\ncase \"$*\" in *inspect*) printf 'false\\n' ;; *) ;; esac\nexit 0",
+                docker_log.display()
+            ),
+        );
+        let ctx_em_ctr_ok = DropTeardownContext {
+            verify_deadline: Instant::now() + Duration::from_secs(2),
+            ..ctx_em_ctr_busy.clone()
+        };
+        assert!(
+            verify_drop_workload_teardown_with_tools(&ws, &conn, &ctx_em_ctr_ok, &tools).is_ok(),
+            "confirmed absent export-mem container must pass"
+        );
+        let dlog = std::fs::read_to_string(&docker_log).unwrap();
+        assert!(dlog.contains("em-ctr"), "got: {dlog}");
+        assert!(!nvidia_log.exists(), "retained gpu0 must remain untouched");
+
+        // 4. Cooperative `--surrender`:
+        // 4a. Rejects combining --surrender and --container.
+        let err_combo = drop_ticket_locks_with_teardown(
+            &ws,
+            &mut conn,
+            DropOptions {
+                seq: 200,
+                locks: lock_vec(&["ostrich"]),
+                ready_file: None,
+                container: Some("seed-ctr"),
+                surrender: true,
+                force: false,
+                verify_budget: Duration::from_secs(2),
+            },
+            |w, c, ctx| verify_drop_workload_teardown_with_tools(w, c, ctx, &tools),
+        )
+        .unwrap_err();
+        assert!(err_combo.to_string().contains("--surrender cannot be combined"), "{err_combo:#}");
+
+        // 4b. Rejects --surrender with --force-only unauthorized caller.
+        let sib = LiveSibling::spawn();
+        insert_held_ticket(
+            &conn,
+            202,
+            sib.pid,
+            sib.ticks,
+            &["build", "dodo"],
+            Some(&["build", "dodo"]),
+            false,
+            &[("build", &[0]), ("dodo", &[0])],
+        );
+        let err_force_surr = drop_ticket_locks_with_teardown(
+            &ws,
+            &mut conn,
+            DropOptions {
+                seq: 202,
+                locks: lock_vec(&["dodo"]),
+                ready_file: None,
+                container: None,
+                surrender: true,
+                force: true,
+                verify_budget: Duration::from_secs(2),
+            },
+            |w, c, ctx| verify_drop_workload_teardown_with_tools(w, c, ctx, &tools),
+        )
+        .unwrap_err();
+        assert!(err_force_surr.to_string().contains("--force alone is not permitted"), "{err_force_surr:#}");
+
+        // 4c. Valid cooperative surrender waives missing-evidence refusal when concrete job probe is absent,
+        //     but STILL executes concrete probes when job_identity exists.
+        make_mock_exec(
+            &bin,
+            "ssh",
+            "printf 'PEERSWARM_DOCKER_TEARDOWN=STILL_RUNNING ctr-77\\n'\nexit 1",
+        );
+        let ctx_surr_with_job = DropTeardownContext {
+            cooperative_surrender: true,
+            ..ctx_remote_job.clone()
+        };
+        assert!(
+            verify_drop_workload_teardown_with_tools(&ws, &conn, &ctx_surr_with_job, &tools).is_err(),
+            "cooperative surrender must NOT skip concrete durable-job remote probes"
+        );
+
+        let res_surr_remote = drop_ticket_locks_with_teardown(
+            &ws,
+            &mut conn,
+            DropOptions {
+                seq: 200,
+                locks: lock_vec(&["ostrich"]),
+                ready_file: None,
+                container: None,
+                surrender: true,
+                force: false,
+                verify_budget: Duration::from_secs(2),
+            },
+            |w, c, ctx| verify_drop_workload_teardown_with_tools(w, c, ctx, &tools),
+        )
+        .unwrap();
+        assert!(res_surr_remote.surrendered);
+        assert!(!res_surr_remote.teardown_checked);
+        assert_eq!(res_surr_remote.remaining_locks, vec!["release-build"]);
+        let ev_json: String = conn
+            .query_row(
+                "SELECT details_json FROM events WHERE kind = 'resource.partial_release' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let ev: serde_json::Value = serde_json::from_str(&ev_json).unwrap();
+        assert_eq!(ev["cooperative_surrender"], serde_json::json!(true));
+        assert_eq!(ev["teardown_checked"], serde_json::json!(false));
+
+        let res_surr_em = drop_ticket_locks_with_teardown(
+            &ws,
+            &mut conn,
+            DropOptions {
+                seq: 201,
+                locks: lock_vec(&["export-mem"]),
+                ready_file: None,
+                container: None,
+                surrender: true,
+                force: false,
+                verify_budget: Duration::from_secs(2),
+            },
+            |w, c, ctx| verify_drop_workload_teardown_with_tools(w, c, ctx, &tools),
+        )
+        .unwrap();
+        assert!(res_surr_em.surrendered);
+        assert!(!res_surr_em.teardown_checked);
+        assert_eq!(res_surr_em.remaining_locks, vec!["gpu0"]);
+    }
+
+    #[test]
+    fn important1_exclusive_concrete_pool_member_under_partial_gate_refused() {
+        let (_tmp, ws, mut conn) = setup_ws(ROCE_8SPARK_RELEASE_BUILD_TOML, true);
+        let (my_pid, my_ticks) = current_pid_and_ticks();
+        let req_kakapo = ws.parse_resource_request(&lock_vec(&["kakapo"])).unwrap();
+        let run_nest = |conn: &mut Connection, parsed: &ParsedResourceRequest, exclusive: bool| {
+            let tx = conn.transaction().unwrap();
+            let res = check_nesting_in_tx(&ws, &tx, parsed, exclusive).unwrap();
+            tx.commit().unwrap();
+            res
+        };
+        let run_reval = |conn: &mut Connection, gate_seq: i64, exclusive: bool| {
+            let tx = conn.transaction().unwrap();
+            let res = revalidate_nested_backing_in_tx(
+                &ws,
+                &tx,
+                gate_seq,
+                &req_kakapo.canonical_tokens,
+                exclusive,
+                &lock_vec(&["kakapo"]),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            res
+        };
+        let clear = |conn: &Connection| {
+            conn.execute("DELETE FROM resource_partial_releases", []).unwrap();
+            conn.execute("DELETE FROM resource_allocations", []).unwrap();
+            conn.execute("DELETE FROM resource_tickets", []).unwrap();
+        };
+        let insert_gate = |conn: &Connection,
+                           seq: i64,
+                           resources: &[&str],
+                           allocs: &[(&str, &[i64])]| {
+            let j = serde_json::to_string(resources).unwrap();
+            conn.execute(
+                "INSERT INTO resource_tickets
+                    (seq, resources_json, granted_resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, created_at, granted_at)
+                 VALUES (?1, ?2, ?2, 0, 1, 'held', ?3, ?4, 'agy', 'gate', '2026-12-31T00:00:00Z', '2026-12-31T00:00:00Z')",
+                params![seq, j, my_pid, my_ticks],
+            )
+            .unwrap();
+            for (res, slots) in allocs {
+                for slot in *slots {
+                    conn.execute(
+                        "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (?1, ?2, ?3)",
+                        params![seq, res, slot],
+                    )
+                    .unwrap();
+                }
+            }
+        };
+
+        // 1. Non-exclusive gate holding 1/3 kakapo + kakapo-gpu:
+        //    - `--exclusive --locks kakapo` MUST be refused in both check_nesting_in_tx and revalidate_nested_backing_in_tx.
+        //    - non-exclusive `--locks kakapo` MUST still be allowed.
+        insert_gate(
+            &conn,
+            1,
+            &["kakapo", "kakapo-gpu"],
+            &[("kakapo", &[0]), ("kakapo-gpu", &[0])],
+        );
+        assert!(
+            matches!(run_nest(&mut conn, &req_kakapo, true), NestCheck::Refused(m) if m.contains("1/3") && m.contains("kakapo"))
+        );
+        assert!(
+            matches!(run_reval(&mut conn, 1, true), NestedBackingStatus::Invalid(m) if m.contains("kakapo(1/3)"))
+        );
+        assert!(matches!(run_nest(&mut conn, &req_kakapo, false), NestCheck::Enclosed { gate_seq: 1, .. }));
+        assert!(matches!(run_reval(&mut conn, 1, false), NestedBackingStatus::Ready(_)));
+
+        // 2. Non-exclusive gate holding 3/3 kakapo WITHOUT kakapo-gpu: refused in both.
+        clear(&conn);
+        insert_gate(&conn, 1, &["kakapo"], &[("kakapo", &[0, 1, 2])]);
+        assert!(
+            matches!(run_nest(&mut conn, &req_kakapo, true), NestCheck::Refused(m) if m.contains("kakapo-gpu"))
+        );
+        assert!(
+            matches!(run_reval(&mut conn, 1, true), NestedBackingStatus::Invalid(m) if m.contains("kakapo-gpu"))
+        );
+
+        // 3. Intermediate pass-through wrapper holding only `["kakapo"]` (omitting `kakapo-gpu`)
+        //    atop backing holding full kakapo(0..3)+kakapo-gpu(0): refused in both.
+        clear(&conn);
+        insert_gate(
+            &conn,
+            1,
+            &["kakapo", "kakapo-gpu"],
+            &[("kakapo", &[0, 1, 2]), ("kakapo-gpu", &[0])],
+        );
+        conn.execute(
+            "INSERT INTO resource_tickets
+                (seq, resources_json, granted_resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, enclosing_gate_seq, created_at, granted_at)
+             VALUES (2, '[\"kakapo\"]', '[\"kakapo\"]', 0, 1, 'held', ?1, ?2, 'agy', 'wrap', 1, '2026-12-31T00:00:00Z', '2026-12-31T00:00:00Z')",
+            params![my_pid, my_ticks],
+        )
+        .unwrap();
+        assert!(
+            matches!(run_nest(&mut conn, &req_kakapo, true), NestCheck::Refused(m) if m.contains("kakapo-gpu"))
+        );
+        assert!(
+            matches!(run_reval(&mut conn, 2, true), NestedBackingStatus::Invalid(m) if m.contains("kakapo-gpu"))
+        );
+
+        // 4. Non-exclusive gate holding full kakapo(0..3)+kakapo-gpu(0): allowed cleanly.
+        conn.execute("DELETE FROM resource_tickets WHERE seq = 2", []).unwrap();
+        assert!(matches!(run_nest(&mut conn, &req_kakapo, true), NestCheck::Enclosed { gate_seq: 1, .. }));
+        assert!(matches!(run_reval(&mut conn, 1, true), NestedBackingStatus::Ready(_)));
+
+        // 5. Partial companion capacity (kakapo-gpu capacity=2, held=1/2): refused in both.
+        let mut toml_cap2 = ROCE_8SPARK_RELEASE_BUILD_TOML.replace(
+            "kakapo-gpu = { capacity = 1, ssh_host = \"kakapo\", device_id = \"0\" }",
+            "kakapo-gpu = { capacity = 2, ssh_host = \"kakapo\", device_id = \"0\" }",
+        );
+        if toml_cap2 == ROCE_8SPARK_RELEASE_BUILD_TOML {
+            toml_cap2 = format!("{ROCE_8SPARK_RELEASE_BUILD_TOML}\n");
+        }
+        let (_tmp2, mut ws2, mut conn2) = setup_ws(&toml_cap2, true);
+        ws2.config
+            .resources
+            .definitions
+            .get_mut("kakapo-gpu")
+            .unwrap()
+            .capacity = 2;
+        let req2 = ws2.parse_resource_request(&lock_vec(&["kakapo"])).unwrap();
+        conn2
+            .execute(
+                "INSERT INTO resource_tickets
+                    (seq, resources_json, granted_resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, created_at, granted_at)
+                 VALUES (1, '[\"kakapo\",\"kakapo-gpu\"]', '[\"kakapo\",\"kakapo-gpu\"]', 0, 1, 'held', ?1, ?2, 'agy', 'gate', '2026-12-31T00:00:00Z', '2026-12-31T00:00:00Z')",
+                params![my_pid, my_ticks],
+            )
+            .unwrap();
+        for (res, slot) in [("kakapo", 0), ("kakapo", 1), ("kakapo", 2), ("kakapo-gpu", 0)] {
+            conn2
+                .execute(
+                    "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (1, ?1, ?2)",
+                    params![res, slot],
+                )
+                .unwrap();
+        }
+        let tx = conn2.transaction().unwrap();
+        assert!(matches!(
+            check_nesting_in_tx(&ws2, &tx, &req2, true).unwrap(),
+            NestCheck::Refused(m) if m.contains("1/2") && m.contains("kakapo-gpu")
+        ));
+        assert!(matches!(
+            revalidate_nested_backing_in_tx(
+                &ws2, &tx, 1, &req2.canonical_tokens, true, &lock_vec(&["kakapo"])
+            ).unwrap(),
+            NestedBackingStatus::Invalid(m) if m.contains("kakapo-gpu(1/2)")
+        ));
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn important2_partial_drop_no_phantom_handoff_credit_build_export_mem() {
+        let (_tmp, ws, mut conn) = setup_ws(ROCE_8SPARK_RELEASE_BUILD_TOML, true);
+        let (my_pid, my_ticks) = current_pid_and_ticks();
+        let now = 1_800_000_000.0;
+
+        // Exact scenario: build cap=5, 4/5 held (#1 holds build+export-mem, #2..#4 hold build).
+        let mut h_build_em = HashMap::new();
+        h_build_em.insert("build".to_string(), vec![0]);
+        h_build_em.insert("export-mem".to_string(), vec![0]);
+        let build_cap = ws.resource_capacity("build");
+        let mut held = vec![ResourceTicket {
+            seq: 1,
+            resources: lock_vec(&["build", "export-mem"]),
+            granted_resources: Some(lock_vec(&["build", "export-mem"])),
+            exclusive: false,
+            is_gate: false,
+            state: "held".to_string(),
+            pid: my_pid,
+            pid_start_ticks: my_ticks,
+            owner: "agy".to_string(),
+            command: "em".to_string(),
+            max_run_secs: None,
+            stop_grace_secs: 60,
+            release_by_epoch: None,
+            backfilled_ahead_of: None,
+            enclosing_gate_seq: None,
+            fenced_job_id: None,
+            fence_reason: None,
+            job_id: None,
+            task: None,
+            branch: None,
+            sha: None,
+            created_at: String::new(),
+            granted_at: None,
+            released_at: None,
+            no_backfill: false,
+        }];
+        let mut allocs = HashMap::new();
+        allocs.insert(1, h_build_em.clone());
+        insert_held_ticket(
+            &conn,
+            1,
+            my_pid,
+            my_ticks,
+            &["build", "export-mem"],
+            Some(&["build", "export-mem"]),
+            false,
+            &[("build", &[0]), ("export-mem", &[0])],
+        );
+        for slot in 1..(build_cap - 1) {
+            let seq = (slot + 1) as i64;
+            let mut t = held[0].clone();
+            t.seq = seq;
+            t.resources = lock_vec(&["build"]);
+            t.granted_resources = Some(lock_vec(&["build"]));
+            held.push(t);
+            let mut m = HashMap::new();
+            m.insert("build".to_string(), vec![slot as i64]);
+            allocs.insert(seq, m);
+        }
+        // Drop `export-mem` from #1 (retaining `build`) when `free(build) == 1` and `#11` has NOT
+        // taken slot 4 yet -> allowed!
+        let mut q10 = held[0].clone();
+        q10.seq = 10;
+        q10.state = "queued".to_string();
+        let mut q11 = q10.clone();
+        q11.seq = 11;
+        q11.resources = lock_vec(&["build"]);
+        q11.granted_resources = None;
+
+        // 1. Before drop: `#1` holds `build+export-mem`, so `#876` handoff credit lets `#11`
+        //    (`build`) see `reserved_slots == 0` and take the last free `build` slot (5/5 full).
+        let held_alloc_refs: Vec<&HashMap<String, Vec<i64>>> = allocs.values().collect();
+        assert_eq!(
+            effective_reserved_slots_on_res(&ws, "build", build_cap, &[&q10], &held_alloc_refs),
+            0
+        );
+        let (s11, _, _) = evaluate_grant_eligibility_at(
+            &ws, 11, &lock_vec(&["build"]), false, false, None, false, 60,
+            &HashSet::new(), &held, &[q10.clone(), q11.clone()], &allocs, now,
+        )
+        .expect("#876 handoff credit lets #11 take the last build slot while #1 holds build+export-mem");
+        let last_build_slot = s11["build"][0];
+
+        // Persist queued `#10` and grant `#11` into SQLite (`free(build) == 0`).
+        conn.execute(
+            "INSERT INTO resource_tickets (seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, stop_grace_secs, created_at)
+             VALUES (10, '[\"build\",\"export-mem\"]', 0, 0, 'queued', ?1, ?2, 'agy', 'em10', 60, '2027-01-01T00:00:00Z')",
+            params![my_pid, my_ticks],
+        )
+        .unwrap();
+        insert_held_ticket(
+            &conn,
+            11,
+            my_pid,
+            my_ticks,
+            &["build"],
+            Some(&["build"]),
+            false,
+            &[("build", &[last_build_slot])],
+        );
+        for slot in 1..(build_cap - 1) {
+            insert_held_ticket(
+                &conn,
+                (slot + 1) as i64,
+                my_pid,
+                my_ticks,
+                &["build"],
+                Some(&["build"]),
+                false,
+                &[("build", &[slot as i64])],
+            );
+        }
+
+        // Because `#11` consumed `#1`'s handoff slot (`free(build) == 0`, `r_before=0`, `r_after=1`),
+        // dropping `export-mem` while retaining `build` MUST be refused!
+        let err = drop_ticket_locks_with_teardown(
+            &ws,
+            &mut conn,
+            DropOptions {
+                seq: 1,
+                locks: lock_vec(&["export-mem"]),
+                ready_file: None,
+                container: None,
+                surrender: true,
+                force: false,
+                verify_budget: Duration::from_secs(2),
+            },
+            |_, _, _| Ok(()),
+        )
+        .expect_err("must refuse partial drop that invalidates active #876 handoff credit");
+        assert!(
+            err.to_string().contains("invalidate active #876 handoff credit"),
+            "unexpected error: {err:#}"
+        );
+
+        // 2. Release `#11` so `free(build) == 1`. During unlocked teardown of `export-mem`, the
+        //    `resource_partial_releases` row strips `export-mem` from `#1` in `active_held_allocs`,
+        //    so `#11` (`build`) CANNOT slip in and steal the last `build` slot before Phase 2 commits!
+        conn.execute("DELETE FROM resource_allocations WHERE ticket_seq = 11", []).unwrap();
+        conn.execute("UPDATE resource_tickets SET state = 'released' WHERE seq = 11", []).unwrap();
+
+        let mut saw_blocked_during_teardown = false;
+        let drop_res = drop_ticket_locks_with_teardown(
+            &ws,
+            &mut conn,
+            DropOptions {
+                seq: 1,
+                locks: lock_vec(&["export-mem"]),
+                ready_file: None,
+                container: None,
+                surrender: true,
+                force: false,
+                verify_budget: Duration::from_secs(2),
+            },
+            |ws_cb, conn_cb, _ctx| {
+                let active_cb = load_active_tickets(conn_cb).unwrap();
+                let held_cb: Vec<ResourceTicket> = active_cb
+                    .iter()
+                    .filter(|t| t.state == "held")
+                    .cloned()
+                    .collect();
+                let queued_cb: Vec<ResourceTicket> = active_cb
+                    .iter()
+                    .filter(|t| t.state == "queued")
+                    .cloned()
+                    .collect();
+                let allocs_cb = load_allocations(conn_cb).unwrap();
+                let drains_cb = load_drains(conn_cb).unwrap();
+                let pending_cb = load_partial_release_dropping(conn_cb).unwrap();
+                let hol = compute_hol_blockers_core(
+                    ws_cb, &held_cb, &queued_cb, &allocs_cb, &drains_cb, &pending_cb, now,
+                );
+                let b_hol = hol.get("build").expect("build HOL blocker during teardown");
+                assert_eq!(b_hol.reserved_slots, 1, "export-mem pending drop must remove handoff credit");
+                assert_eq!(b_hol.bypass_free_slots, 0, "no bypass slot may remain during teardown");
+                let grant_11 = evaluate_grant_eligibility_core(
+                    ws_cb, 11, &lock_vec(&["build"]), false, false, None, false, 60, false,
+                    &HashSet::new(), &held_cb, &[q10.clone(), q11.clone()], &allocs_cb,
+                    &drains_cb, &pending_cb, now, true,
+                );
+                assert!(grant_11.is_none(), "#11 must be blocked during export-mem teardown");
+                saw_blocked_during_teardown = true;
+                Ok(())
+            },
+        )
+        .expect("partial drop must succeed when free(build) == 1 covers r_after == 1");
+        assert!(saw_blocked_during_teardown);
+        assert_eq!(drop_res.dropped_locks, vec!["export-mem"]);
+        assert_eq!(drop_res.remaining_locks, vec!["build"]);
+
+        // 3. After Phase 2 commits: `#10` immediately grants on `export-mem` + preserved slot 4!
+        held[0].resources = lock_vec(&["build"]);
+        held[0].granted_resources = Some(lock_vec(&["build"]));
+        allocs.get_mut(&1).unwrap().remove("export-mem");
+        let (granted10, _, _) = evaluate_grant_eligibility_at(
+            &ws, 10, &lock_vec(&["build", "export-mem"]), false, false, None, false, 60,
+            &HashSet::new(), &held, &[q10.clone(), q11.clone()], &allocs, now,
+        )
+        .expect("#10 must grant immediately on export-mem + preserved build slot after #1 drops export-mem");
+        assert_eq!(granted10.get("export-mem"), Some(&vec![0]));
+        assert_eq!(granted10.get("build"), Some(&vec![last_build_slot]));
+
+        // 4. Bonus: multi-resource waiter `#12` (`build+gpu0`) waiting alongside `#10` with
+        //    `free(build) == 1` (`r_before=1`, `r_after=2`) also refuses dropping `export-mem`!
+        let (_tmp2, ws2, mut conn2) = setup_ws(ROCE_8SPARK_RELEASE_BUILD_TOML, true);
+        let build_cap2 = ws2.resource_capacity("build");
+        insert_held_ticket(
+            &conn2,
+            1,
+            my_pid,
+            my_ticks,
+            &["build", "export-mem"],
+            Some(&["build", "export-mem"]),
+            false,
+            &[("build", &[0]), ("export-mem", &[0])],
+        );
+        for slot in 1..(build_cap2 - 1) {
+            insert_held_ticket(
+                &conn2,
+                (slot + 1) as i64,
+                my_pid,
+                my_ticks,
+                &["build"],
+                Some(&["build"]),
+                false,
+                &[("build", &[slot as i64])],
+            );
+        }
+        conn2.execute(
+            "INSERT INTO resource_tickets (seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, stop_grace_secs, created_at)
+             VALUES (10, '[\"build\",\"export-mem\"]', 0, 0, 'queued', ?1, ?2, 'agy', 'em10', 60, '2027-01-01T00:00:00Z')",
+            params![my_pid, my_ticks],
+        )
+        .unwrap();
+        conn2.execute(
+            "INSERT INTO resource_tickets (seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, stop_grace_secs, created_at)
+             VALUES (12, '[\"build\",\"gpu0\"]', 0, 0, 'queued', ?1, ?2, 'agy', 'g12', 60, '2027-01-01T00:00:00Z')",
+            params![my_pid, my_ticks],
+        )
+        .unwrap();
+        let err2 = drop_ticket_locks_with_teardown(
+            &ws2,
+            &mut conn2,
+            DropOptions {
+                seq: 1,
+                locks: lock_vec(&["export-mem"]),
+                ready_file: None,
+                container: None,
+                surrender: true,
+                force: false,
+                verify_budget: Duration::from_secs(2),
+            },
+            |_, _, _| Ok(()),
+        )
+        .expect_err("must refuse partial drop when r_after=2 exceeds free=1 across multi-resource waiters");
+        assert!(
+            err2.to_string().contains("from 1 to 2 with only 1 free"),
+            "unexpected error: {err2:#}"
+        );
+    }
+
+    #[test]
+    fn important3_live_exec_env_excludes_dropped_locks_and_pool_vars() {
+        let (_tmp, ws, mut conn) = setup_ws(ROCE_8SPARK_RELEASE_BUILD_TOML, true);
+        let (my_pid, my_ticks) = current_pid_and_ticks();
+
+        // Parent holds gpu0, ostrich, dodo, release-build, build.
+        insert_held_ticket(
+            &conn,
+            1,
+            my_pid,
+            my_ticks,
+            &["gpu0", "ostrich", "dodo", "release-build", "build"],
+            Some(&["gpu0", "ostrich", "dodo", "release-build", "build"]),
+            false,
+            &[
+                ("gpu0", &[0]),
+                ("ostrich", &[0]),
+                ("dodo", &[0]),
+                ("release-build", &[0]),
+                ("build", &[0]),
+            ],
+        );
+
+        let child_grant_build = GrantInfo {
+            ticket_seq: 99,
+            host: None,
+            resources: lock_vec(&["build"]),
+            granted_locks: lock_vec(&["build"]),
+            locks_held: lock_vec(&["build"]),
+            pool_grants: BTreeMap::new(),
+            env: BTreeMap::new(),
+            legacy_bare_aliases: vec![],
+            slots: BTreeMap::new(),
+            exclusive: false,
+            is_gate: false,
+            pid: my_pid,
+            owner: "agy".to_string(),
+            backfilled_ahead_of: None,
+            release_by_epoch: None,
+            granted_at: String::new(),
+            borrowed: false,
+            parent_fence_id: None,
+            parent_host: None,
+            borrowed_resources: vec![],
+        };
+
+        // Drop `gpu0` and `ostrich`; `dodo`, `release-build`, `build` remain live.
+        drop_ticket_locks_with_teardown(
+            &ws,
+            &mut conn,
+            DropOptions {
+                seq: 1,
+                locks: lock_vec(&["gpu0", "ostrich"]),
+                ready_file: None,
+                container: None,
+                surrender: true,
+                force: false,
+                verify_budget: Duration::from_secs(2),
+            },
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
+
+        let (tokens1, env1) = compute_live_exec_env(&ws, &mut conn, 99, &child_grant_build).unwrap();
+        assert!(!tokens1.iter().any(|t| t == "gpu0" || t == "ostrich"), "got: {tokens1:?}");
+        assert!(
+            tokens1.iter().any(|t| t == "dodo")
+                && tokens1.iter().any(|t| t == "release-build")
+                && tokens1.iter().any(|t| t == "build"),
+            "got: {tokens1:?}"
+        );
+        assert_eq!(
+            env1.get("PEERSWARM_SPARK_HOSTS").map(String::as_str),
+            Some("dodo"),
+            "dropped ostrich must disappear from PEERSWARM_SPARK_HOSTS: {env1:?}"
+        );
+        assert!(
+            !env1.contains_key("PEERSWARM_GPU_DEVICES") && !env1.contains_key("PEERSWARM_GPU_LOCKS"),
+            "dropped gpu0 must clear GPU env vars: {env1:?}"
+        );
+
+        // Drop `dodo` too; only `release-build,build` remain live and all pool env vars clear.
+        drop_ticket_locks_with_teardown(
+            &ws,
+            &mut conn,
+            DropOptions {
+                seq: 1,
+                locks: lock_vec(&["dodo"]),
+                ready_file: None,
+                container: None,
+                surrender: true,
+                force: false,
+                verify_budget: Duration::from_secs(2),
+            },
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
+        let (tokens2, env2) = compute_live_exec_env(&ws, &mut conn, 99, &child_grant_build).unwrap();
+        assert_eq!(tokens2, vec!["release-build", "build"]);
+        assert!(env2.is_empty(), "expected no live pool env vars, got: {env2:?}");
+
+        // Legacy bare `sparks` (expanded concrete hosts in `resources_json` per `pools_active=1`,
+        // literal `"sparks"` in `granted_resources_json`): emits `"sparks"` while all 4 remain live,
+        // and stops exporting `"sparks"` once 1 of 4 concrete members is dropped.
+        conn.execute("DELETE FROM resource_partial_releases", []).unwrap();
+        conn.execute("DELETE FROM resource_allocations", []).unwrap();
+        conn.execute("DELETE FROM resource_tickets", []).unwrap();
+        insert_held_ticket(
+            &conn,
+            10,
+            my_pid,
+            my_ticks,
+            &["ostrich", "dodo", "emu", "kiwi", "build"],
+            Some(&["sparks", "ostrich", "dodo", "emu", "kiwi", "build"]),
+            false,
+            &[
+                ("ostrich", &[0]),
+                ("dodo", &[0]),
+                ("emu", &[0]),
+                ("kiwi", &[0]),
+                ("build", &[0]),
+            ],
+        );
+        let (tokens_pre, env_pre) =
+            compute_live_exec_env(&ws, &mut conn, 99, &child_grant_build).unwrap();
+        assert!(tokens_pre.iter().any(|t| t == "sparks"), "got: {tokens_pre:?}");
+        assert_eq!(
+            env_pre.get("PEERSWARM_SPARK_HOSTS").map(String::as_str),
+            Some("ostrich,dodo,emu,kiwi"),
+            "got: {env_pre:?}"
+        );
+        drop_ticket_locks_with_teardown(
+            &ws,
+            &mut conn,
+            DropOptions {
+                seq: 10,
+                locks: lock_vec(&["ostrich"]),
+                ready_file: None,
+                container: None,
+                surrender: true,
+                force: false,
+                verify_budget: Duration::from_secs(2),
+            },
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
+        let (tokens3, env3) = compute_live_exec_env(&ws, &mut conn, 99, &child_grant_build).unwrap();
+        assert!(!tokens3.iter().any(|t| t == "sparks" || t == "ostrich"), "got: {tokens3:?}");
+        assert_eq!(
+            env3.get("PEERSWARM_SPARK_HOSTS").map(String::as_str),
+            Some("kiwi,emu,dodo"),
+            "got: {env3:?}"
+        );
     }
 }

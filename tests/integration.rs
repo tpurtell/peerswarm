@@ -44526,3 +44526,133 @@ inbox_owned_repos = ["tpurtell/cuteafd"]
     assert_eq!(rlist["rules"].as_array().unwrap().len(), 1);
     assert!(run_cli(&["gh", "rule", "rm", "--id", &cli_rule_id, "--json"]).status.success());
 }
+
+#[test]
+fn test_resource_drop_surrender_clears_stale_lock_and_pool_env_in_child_exec() {
+    let (_tmp, root) = setup_temp_repo();
+    let cfg_path = root.join("peerswarm.toml");
+    let mut cfg = std::fs::read_to_string(&cfg_path).unwrap();
+    let cut = cfg.find("[resources]").unwrap();
+    cfg.truncate(cut);
+    cfg.push_str(
+        r#"[resources]
+order = ["gpu0", "ostrich", "dodo", "build"]
+compat_env_prefix = "CUTEAFD_HW"
+
+[resources.definitions.gpu0]
+capacity = 1
+device_id = "0"
+fail_closed_teardown = true
+
+[resources.definitions.ostrich]
+capacity = 1
+ssh_host = "ostrich"
+fail_closed_teardown = true
+
+[resources.definitions.dodo]
+capacity = 1
+ssh_host = "dodo"
+fail_closed_teardown = true
+
+[resources.definitions.build]
+capacity = 2
+
+[resources.pools.gpu]
+allocatable = true
+members = ["gpu0"]
+exclusive_members = true
+export_env = "PEERSWARM_GPU_DEVICES"
+export_locks_env = "PEERSWARM_GPU_LOCKS"
+
+[resources.pools.sparks]
+allocatable = true
+members = ["ostrich", "dodo"]
+exclusive_members = true
+export_env = "PEERSWARM_SPARK_HOSTS"
+"#,
+    );
+    std::fs::write(&cfg_path, cfg).unwrap();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    {
+        let mut conn = open_workspace_db(&ws).unwrap();
+        peerswarm::resource::pool_mode_enable(&ws, &mut conn, &[], "test").unwrap();
+    }
+    let bin = env!("CARGO_BIN_EXE_peerswarm");
+    let root_str = root.to_str().unwrap();
+
+    // Isolate the subprocess from raptor's live GPU/Docker daemon with mock tools on PATH.
+    let mock_bin = root.join("mock-bin");
+    std::fs::create_dir_all(&mock_bin).unwrap();
+    let write_mock = |name: &str, body: &str| {
+        let p = mock_bin.join(name);
+        std::fs::write(&p, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
+        let mut perms = std::fs::metadata(&p).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        std::fs::set_permissions(&p, perms).unwrap();
+    };
+    write_mock("docker", "exit 0");
+    write_mock(
+        "nvidia-smi",
+        "case \"$*\" in *query-gpu=index,uuid*) echo '0, GPU-TEST-0' ;; *) ;; esac\nexit 0",
+    );
+    let path_env = format!(
+        "{}:{}",
+        mock_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // Parent gate holds gpu0 + ostrich + dodo + build; drops gpu0 and ostrich via explicit
+    // --surrender inside the same shell (so inherited PEERSWARM_LOCKS_HELD, CUTEAFD_HW_LOCKS_HELD,
+    // PEERSWARM_SPARK_HOSTS, PEERSWARM_GPU_DEVICES, PEERSWARM_GPU_LOCKS still carry dropped names),
+    // then runs nested `resource exec --locks build` and verifies all 5 env vars reflect live state.
+    let script = format!(
+        "set -e; \
+         test \"$PEERSWARM_GPU_DEVICES\" = '0'; \
+         test \"$PEERSWARM_GPU_LOCKS\" = 'gpu0'; \
+         test \"$PEERSWARM_SPARK_HOSTS\" = 'ostrich,dodo'; \
+         '{bin}' --root '{root_str}' resource drop \"$PEERSWARM_RESOURCE_TICKET\" --locks gpu0,ostrich --surrender >/dev/null; \
+         '{bin}' --root '{root_str}' resource exec --wait 30 --locks build -- bash -c \
+           'printf \"LOCKS=%s\\nCOMPAT=%s\\nSPARKS=%s\\nGPU_DEV=%s\\nGPU_LOCKS=%s\\n\" \
+              \"$PEERSWARM_LOCKS_HELD\" \"$CUTEAFD_HW_LOCKS_HELD\" \
+              \"${{PEERSWARM_SPARK_HOSTS:-UNSET}}\" \"${{PEERSWARM_GPU_DEVICES:-UNSET}}\" \"${{PEERSWARM_GPU_LOCKS:-UNSET}}\"'"
+    );
+    let out = Command::new(bin)
+        .args([
+            "--root",
+            root_str,
+            "resource",
+            "exec",
+            "--wait",
+            "30",
+            "--gate",
+            "--locks",
+            "gpu0,ostrich,dodo,build",
+            "--",
+            "bash",
+            "-c",
+            &script,
+        ])
+        .env("PATH", path_env)
+        .env_remove("PEERSWARM_LOCKS_HELD")
+        .env_remove("CUTEAFD_HW_LOCKS_HELD")
+        .env_remove("PEERSWARM_SPARK_HOSTS")
+        .env_remove("PEERSWARM_GPU_DEVICES")
+        .env_remove("PEERSWARM_GPU_LOCKS")
+        .env_remove("PEERSWARM_RESOURCE_TICKET")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        stdout.trim(),
+        "LOCKS=dodo,build\nCOMPAT=dodo,build\nSPARKS=dodo\nGPU_DEV=UNSET\nGPU_LOCKS=UNSET",
+        "stale dropped lock/pool env leaked into child exec:\n{stdout}"
+    );
+}
+
