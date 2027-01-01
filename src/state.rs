@@ -542,18 +542,197 @@ fn discover_direct_submodules(dir: &Path) -> Result<Vec<(String, Option<String>)
     Ok(subs.into_iter().collect())
 }
 
+const DISPOSABLE_SUBMODULE_TOOL_CACHE_DIRS: &[&str] = &[
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+];
+const MAX_DISPOSABLE_CACHE_SCAN_DEPTH: usize = 16;
+const MAX_DISPOSABLE_CACHE_SCAN_ENTRIES: usize = 10_000;
+
+fn is_python_bytecode_filename(name: &str) -> bool {
+    name.ends_with(".pyc") || name.ends_with(".pyo")
+}
+
+fn verify_disposable_cache_dir_recursive(
+    dir_path: &Path,
+    bytecode_only: bool,
+    remaining_depth: usize,
+    entries_seen: &mut usize,
+) -> bool {
+    if remaining_depth == 0 {
+        return false;
+    }
+    let Ok(read_dir) = std::fs::read_dir(dir_path) else {
+        return false;
+    };
+    for entry_res in read_dir {
+        let Ok(entry) = entry_res else {
+            return false;
+        };
+        *entries_seen += 1;
+        if *entries_seen > MAX_DISPOSABLE_CACHE_SCAN_ENTRIES {
+            return false;
+        }
+        let fname = entry.file_name();
+        let Some(name_str) = fname.to_str() else {
+            return false;
+        };
+        if name_str == ".git" {
+            return false;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return false;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            return false;
+        }
+        if ft.is_dir() {
+            if !verify_disposable_cache_dir_recursive(
+                &path,
+                bytecode_only,
+                remaining_depth - 1,
+                entries_seen,
+            ) {
+                return false;
+            }
+        } else if ft.is_file() {
+            if bytecode_only && !is_python_bytecode_filename(name_str) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Return true ONLY when an ignored (`!! `) porcelain entry in a submodule is a strictly
+/// disposable Python bytecode or lint/test/type tool cache (`__pycache__/` containing only
+/// `*.pyc`/`*.pyo`, standalone `*.pyc`/`*.pyo`, or `.pytest_cache/` / `.ruff_cache/` /
+/// `.mypy_cache/` with no symlinks or nested `.git`). Any real file, symlink, or scan error
+/// returns false (fail closed).
+fn is_disposable_submodule_cache_entry(repo_dir: &Path, raw_rel: &str) -> bool {
+    if raw_rel.is_empty() || raw_rel.starts_with('/') {
+        return false;
+    }
+    let has_trailing_slash = raw_rel.ends_with('/');
+    let rel_clean = raw_rel.trim_end_matches('/');
+    if rel_clean.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = rel_clean.split('/').collect();
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || *p == "." || *p == ".." || *p == ".git")
+    {
+        return false;
+    }
+
+    let mut cur = repo_dir.to_path_buf();
+    for (idx, part) in parts.iter().enumerate() {
+        cur.push(part);
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            return false;
+        }
+        let is_leaf = idx + 1 == parts.len();
+        if !is_leaf && !ft.is_dir() {
+            return false;
+        }
+        if is_leaf {
+            let in_tool_cache_dir = parts
+                .iter()
+                .any(|p| DISPOSABLE_SUBMODULE_TOOL_CACHE_DIRS.contains(p));
+            if ft.is_dir() {
+                let mut seen = 0usize;
+                if in_tool_cache_dir {
+                    return verify_disposable_cache_dir_recursive(
+                        &cur,
+                        false,
+                        MAX_DISPOSABLE_CACHE_SCAN_DEPTH,
+                        &mut seen,
+                    );
+                }
+                if *part == "__pycache__" {
+                    return verify_disposable_cache_dir_recursive(
+                        &cur,
+                        true,
+                        MAX_DISPOSABLE_CACHE_SCAN_DEPTH,
+                        &mut seen,
+                    );
+                }
+                return false;
+            }
+            if ft.is_file() && !has_trailing_slash {
+                return in_tool_cache_dir || is_python_bytecode_filename(part);
+            }
+            return false;
+        }
+    }
+    false
+}
+
+/// Filter strictly disposable ignored tool/bytecode cache entries out of `git status --porcelain=v1 -z`
+/// output for a submodule. Every modified, staged, untracked (`??`), renamed/copied, malformed, or
+/// non-cache ignored entry is preserved verbatim so removal fails closed.
+fn filter_non_disposable_submodule_porcelain(repo_dir: &Path, stdout: &[u8]) -> Vec<u8> {
+    let mut blocking = Vec::new();
+    let mut iter = stdout.split(|&b| b == 0);
+    while let Some(entry) = iter.next() {
+        if entry.is_empty() {
+            continue;
+        }
+        if entry.len() < 3 {
+            blocking.extend_from_slice(entry);
+            blocking.push(0);
+            continue;
+        }
+        let x = entry[0];
+        let y = entry[1];
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            blocking.extend_from_slice(entry);
+            blocking.push(0);
+            if let Some(orig) = iter.next() {
+                blocking.extend_from_slice(orig);
+                blocking.push(0);
+            }
+            continue;
+        }
+        if &entry[..3] == b"!! " {
+            if let Ok(rel_str) = std::str::from_utf8(&entry[3..]) {
+                if is_disposable_submodule_cache_entry(repo_dir, rel_str) {
+                    continue;
+                }
+            }
+        }
+        blocking.extend_from_slice(entry);
+        blocking.push(0);
+    }
+    blocking
+}
+
 fn summarize_porcelain_changes(stdout: &[u8]) -> String {
     let mut staged = 0usize;
     let mut modified = 0usize;
     let mut untracked = 0usize;
     let mut ignored = 0usize;
     let mut sample: Vec<String> = Vec::new();
-    for entry in stdout.split(|&b| b == 0) {
+    let mut iter = stdout.split(|&b| b == 0);
+    while let Some(entry) = iter.next() {
         if entry.len() < 3 {
             continue;
         }
         let x = entry[0] as char;
         let y = entry[1] as char;
+        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            let _ = iter.next();
+        }
         let path_part = String::from_utf8_lossy(&entry[3..]).to_string();
         if x == '?' && y == '?' {
             untracked += 1;
@@ -917,6 +1096,9 @@ fn verify_checkout_tree_recursive(
     // 2. Check modified, staged, untracked, AND ignored untracked files (fail-closed; NEVER
     //    ignores submodules, and includes `--ignored=matching` per Review #175 I1 because
     //    `git worktree remove --force` deletes ignored untracked files too!).
+    //    Strictly disposable ignored tool/Python bytecode caches (`__pycache__/`, `*.pyc`, `*.pyo`,
+    //    `.pytest_cache/`, `.ruff_cache/`, `.mypy_cache/`) are filtered out (#1777) while every
+    //    modified, staged, untracked, or non-cache ignored file still fails closed.
     let status_out = run_git_readonly(
         dir,
         &[
@@ -928,8 +1110,9 @@ fn verify_checkout_tree_recursive(
             "--ignore-submodules=none",
         ],
     )?;
-    if !status_out.stdout.is_empty() {
-        let summary = summarize_porcelain_changes(&status_out.stdout);
+    let blocking_status = filter_non_disposable_submodule_porcelain(dir, &status_out.stdout);
+    if !blocking_status.is_empty() {
+        let summary = summarize_porcelain_changes(&blocking_status);
         bail!(
             "refusing removal: {label} has uncommitted/untracked/ignored files: {summary} (commit/clean or pass --force)"
         );
@@ -1651,5 +1834,175 @@ mod tests {
             outcomes2.iter().all(|o| o.peer_id != "codex"),
             "already-current peer/main should be a silent no-op"
         );
+    }
+
+    #[test]
+    fn test_verify_submodules_ignores_disposable_pycache_and_tool_caches_but_blocks_real_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} in {} failed: {}",
+                args,
+                dir.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        // Create upstream bare submodule repo so remote-tracking retention succeeds.
+        let sub_origin = tmp.path().join("sub-origin.git");
+        let sub_seed = tmp.path().join("sub-seed");
+        std::fs::create_dir_all(&sub_origin).unwrap();
+        std::fs::create_dir_all(&sub_seed).unwrap();
+        git(&sub_origin, &["init", "--bare", "-b", "main"]);
+        git(&sub_seed, &["init", "-b", "main"]);
+        std::fs::write(
+            sub_seed.join(".gitignore"),
+            "__pycache__/\n*.pyc\n*.pyo\n.pytest_cache/\n.ruff_cache/\n.mypy_cache/\n.env\n*.bin\nnotes.txt\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(sub_seed.join("pkg")).unwrap();
+        std::fs::write(sub_seed.join("pkg/mod.py"), "VALUE = 1\n").unwrap();
+        git(&sub_seed, &["add", "."]);
+        git(&sub_seed, &["commit", "-m", "initial sub"]);
+        git(&sub_seed, &["remote", "add", "origin", sub_origin.to_str().unwrap()]);
+        git(&sub_seed, &["push", "-u", "origin", "main"]);
+
+        // Create superproject with the submodule and a linked worktree with initialized submodule.
+        let owner = tmp.path().join("owner");
+        std::fs::create_dir_all(&owner).unwrap();
+        git(&owner, &["init", "-b", "dev"]);
+        std::fs::write(owner.join("README.md"), "root\n").unwrap();
+        git(&owner, &["add", "README.md"]);
+        git(&owner, &["commit", "-m", "init root"]);
+        git(
+            &owner,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                sub_origin.to_str().unwrap(),
+                "third_party/sub",
+            ],
+        );
+        git(&owner, &["commit", "-m", "add submodule"]);
+
+        let wt = tmp.path().join("wt-task");
+        git(&owner, &["worktree", "add", "--detach", wt.to_str().unwrap(), "HEAD"]);
+        git(
+            &wt,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "--init",
+                "--recursive",
+            ],
+        );
+        let sub_dir = wt.join("third_party/sub");
+
+        // 1. Clean submodule passes.
+        verify_submodules(&wt, &owner).expect("clean submodule should pass");
+
+        // 2. Ignored __pycache__/foo.cpython-312.pyc + *.pyo + .pytest_cache + .ruff_cache + .mypy_cache -> CLEAN!
+        std::fs::create_dir_all(sub_dir.join("pkg/__pycache__")).unwrap();
+        std::fs::write(sub_dir.join("pkg/__pycache__/foo.cpython-312.pyc"), b"pyc").unwrap();
+        std::fs::write(sub_dir.join("pkg/bar.pyo"), b"pyo").unwrap();
+        std::fs::create_dir_all(sub_dir.join(".pytest_cache/v/cache")).unwrap();
+        std::fs::write(sub_dir.join(".pytest_cache/v/cache/nodeids"), b"[]").unwrap();
+        std::fs::create_dir_all(sub_dir.join(".ruff_cache/0.8.0")).unwrap();
+        std::fs::write(sub_dir.join(".ruff_cache/0.8.0/cache"), b"ruff").unwrap();
+        std::fs::create_dir_all(sub_dir.join(".mypy_cache/3.12")).unwrap();
+        std::fs::write(sub_dir.join(".mypy_cache/3.12/mod.meta.json"), b"{}").unwrap();
+        verify_submodules(&wt, &owner)
+            .expect("disposable ignored bytecode and pytest/ruff/mypy caches should be treated as clean");
+
+        // 3. Real non-cache ignored files (.env, weights.bin, notes.txt) MUST fail closed!
+        for real_ignored in [".env", "weights.bin", "notes.txt"] {
+            let p = sub_dir.join(real_ignored);
+            std::fs::write(&p, b"important data").unwrap();
+            let err = verify_submodules(&wt, &owner)
+                .expect_err(&format!("non-cache ignored file {real_ignored} must fail closed"));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(real_ignored) && !msg.contains("__pycache__"),
+                "error for {real_ignored} should report real file only: {msg}"
+            );
+            std::fs::remove_file(&p).unwrap();
+        }
+
+        // 4. Non-bytecode file hidden inside ignored __pycache__/ MUST fail closed!
+        let hidden = sub_dir.join("pkg/__pycache__/weights.bin");
+        std::fs::write(&hidden, b"secret").unwrap();
+        let err_hidden = verify_submodules(&wt, &owner)
+            .expect_err("non-bytecode file hidden inside __pycache__/ must fail closed");
+        assert!(format!("{err_hidden:#}").contains("__pycache__"));
+        std::fs::remove_file(&hidden).unwrap();
+
+        // 5. Symlink inside ignored __pycache__/ MUST fail closed!
+        #[cfg(unix)]
+        {
+            let sym = sub_dir.join("pkg/__pycache__/evil.pyc");
+            std::os::unix::fs::symlink(sub_dir.join("pkg/mod.py"), &sym).unwrap();
+            verify_submodules(&wt, &owner)
+                .expect_err("symlink inside __pycache__/ must fail closed");
+            std::fs::remove_file(&sym).unwrap();
+        }
+
+        // 6. Real untracked (non-ignored) file MUST fail closed!
+        let untracked = sub_dir.join("scratch_untracked.py");
+        std::fs::write(&untracked, b"print(1)\n").unwrap();
+        let err_u = verify_submodules(&wt, &owner)
+            .expect_err("real untracked file must fail closed");
+        assert!(format!("{err_u:#}").contains("scratch_untracked.py"));
+        std::fs::remove_file(&untracked).unwrap();
+
+        // 7. Modified tracked file MUST fail closed!
+        std::fs::write(sub_dir.join("pkg/mod.py"), "VALUE = 2\n").unwrap();
+        let err_m = verify_submodules(&wt, &owner)
+            .expect_err("modified tracked file must fail closed");
+        assert!(format!("{err_m:#}").contains("pkg/mod.py"));
+        std::fs::write(sub_dir.join("pkg/mod.py"), "VALUE = 1\n").unwrap();
+
+        // 8. Non-ignored (untracked `??`) *.pyc MUST STILL fail closed!
+        let untracked_pyc = b"?? pkg/__pycache__/foo.cpython-312.pyc\0";
+        assert_eq!(
+            filter_non_disposable_submodule_porcelain(&sub_dir, untracked_pyc),
+            untracked_pyc,
+            "untracked (non-ignored) bytecode must never be filtered out"
+        );
+        // 9. Nested `.git` hidden inside `.pytest_cache/` MUST fail closed!
+        std::fs::create_dir_all(sub_dir.join(".pytest_cache/.git")).unwrap();
+        verify_submodules(&wt, &owner)
+            .expect_err("nested .git inside .pytest_cache must fail closed");
+        std::fs::remove_dir(sub_dir.join(".pytest_cache/.git")).unwrap();
+        // 10. File-level ignored `!! pkg/__pycache__/foo.cpython-312.pyc` and rename preservation!
+        let file_level_pyc = b"!! pkg/__pycache__/foo.cpython-312.pyc\0!! .env\0";
+        assert_eq!(
+            filter_non_disposable_submodule_porcelain(&sub_dir, file_level_pyc),
+            b"!! .env\0",
+            "file-level ignored .pyc should be filtered while non-cache ignored entry stays"
+        );
+        let rename_rec = b"R  pkg/new.py\0pkg/mod.py\0!! pkg/__pycache__/foo.cpython-312.pyc\0";
+        assert_eq!(
+            filter_non_disposable_submodule_porcelain(&sub_dir, rename_rec),
+            b"R  pkg/new.py\0pkg/mod.py\0",
+            "rename porcelain pair must be preserved intact while filtering trailing disposable cache"
+        );
+        // Back to clean with only disposable caches -> passes again!
+        verify_submodules(&wt, &owner).expect("should pass again once only disposable caches remain");
     }
 }
