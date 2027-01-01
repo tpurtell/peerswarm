@@ -339,7 +339,7 @@ fn answer(
         if left() < MIN_CALL_TIME {
             return Err(Failure::timed_out());
         }
-        save_before_call(ws, conn, spent, &route, &hash, clock.now_ms / 1000)?;
+        save_before_call(conn, spent, &route, &hash, clock.now_ms / 1000)?;
         // Saving can wait for the database. Undoing it could wait again, so a call that isn't sent now stays counted,
         // and its usage stays unknown.
         if left() < MIN_CALL_TIME {
@@ -417,7 +417,6 @@ fn cleaner(ws: &Workspace) -> impl Fn(&str) -> String {
 
 /// Count the question once, then each call, before sending it. If that can't be saved, nothing is sent.
 fn save_before_call(
-    _ws: &Workspace,
     conn: &Connection,
     spent: &mut Spent,
     route: &SummaryRoute<'_>,
