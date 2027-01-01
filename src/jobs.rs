@@ -638,6 +638,10 @@ pub(crate) fn register_wip(
         Some(_) => bail!("WIP root must be absolute"),
         None => "",
     };
+    // Path::components normalizes away interior "." before we can reject it.
+    if root.contains(['\0', '\r', '\n']) || root.split('/').any(|part| matches!(part, "." | "..")) {
+        bail!("invalid WIP root path");
+    }
     let tx = ImmediateTx::begin(conn)?;
     let active: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND unit_name=?2
@@ -1456,7 +1460,6 @@ export PEERSWARM_STATE_DIR={state_dir}
 export PEERSWARM_CACHES={caches}
 export PEERSWARM_JOB_ID={job_id}
 export PEERSWARM_JOB_UNIT={unit_q}
-export PEERSWARM_WIP_REGISTRAR={ps_exe}
 {ephemeral_export}
 {peer_export}
 {item_export}
@@ -1546,9 +1549,9 @@ exit "$STATUS"
             // For a remote supervisor this local script only dispatches; the
             // actual worker environment is generated in build_remote_unit_command.
             ephemeral_export = if is_local && !is_colab {
-                format!("export PEERSWARM_JOB_GEN={}\nexport PEERSWARM_JOB_WORKSPACE={}",
-                    shell_quote(&job_generation), shell_quote(&crate::ephemeral::workspace_id(ws)))
-            } else { "unset PEERSWARM_JOB_GEN PEERSWARM_JOB_WORKSPACE".to_string() },
+                format!("export PEERSWARM_JOB_GEN={}\nexport PEERSWARM_JOB_WORKSPACE={}\nexport PEERSWARM_WIP_REGISTRAR={}",
+                    shell_quote(&job_generation), shell_quote(&crate::ephemeral::workspace_id(ws)), shell_quote(&ps_exe))
+            } else { "unset PEERSWARM_JOB_GEN PEERSWARM_JOB_WORKSPACE PEERSWARM_WIP_REGISTRAR".to_string() },
             host_q = shell_quote(&host),
             wd_q = shell_quote(&workdir),
             compat_start_tag_q = shell_quote(compat_start_tag),

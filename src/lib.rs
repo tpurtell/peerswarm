@@ -57,7 +57,7 @@ pub mod usage;
 pub mod watch;
 pub mod worker_compat;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use cli::*;
 use config::Workspace;
 use serde::Serialize;
@@ -4689,9 +4689,15 @@ pub fn run(cli: Cli) -> Result<i32> {
             let conn = db::open_workspace_db(&ws)?;
             match cmd {
                 JobCmd::RegisterWip { slots, root_path } => {
-                    let id = std::env::var("PEERSWARM_JOB_ID")?.parse::<i64>()?;
-                    let unit = std::env::var("PEERSWARM_JOB_UNIT")?;
+                    let id = std::env::var("PEERSWARM_JOB_ID")
+                        .context("missing PEERSWARM_JOB_ID")?
+                        .parse::<i64>().context("invalid PEERSWARM_JOB_ID")?;
+                    let unit = std::env::var("PEERSWARM_JOB_UNIT")
+                        .context("missing PEERSWARM_JOB_UNIT")?;
                     jobs::register_wip(&conn, id, &unit, &slots, root_path.as_deref())?;
+                    if json_mode {
+                        println!("{}", serde_json::json!({"ok": true, "job_id": id, "slots": slots}));
+                    }
                     Ok(0)
                 }
                 JobCmd::Run {

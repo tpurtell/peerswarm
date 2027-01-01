@@ -39648,27 +39648,34 @@ fn test_durable_job_runner_uses_validated_stable_executable_without_dispatching(
     std::fs::write(&not_executable, "not a program").unwrap();
     std::fs::set_permissions(&not_executable, std::fs::Permissions::from_mode(0o644)).unwrap();
     let capture = root.join("mock-launch-args");
-    let run = |override_path: &str| {
+    let run = |override_path: &str, slot: &str| {
         Command::new(&bin).current_dir(&root)
             .env("PATH", format!("{}:/usr/bin:/bin", mock.display()))
             .env("PEERSWARM_BIN", override_path)
             .env("MOCK_LAUNCH_ARGS", &capture)
             .args(["--root", root.to_str().unwrap(), "job", "run", "--name", "stable-exe-fixture",
                 "--peer", "agy", "--workdir", root.to_str().unwrap(), "--locks", "build",
-                "--wip-slot", "first", "--wip-slot", "inst/second", "--", "false"])
+                "--wip-slot", "first", "--wip-slot", slot, "--", "false"])
             .output().unwrap()
     };
     for invalid in ["./missing", "./not-executable"] {
-        let out = run(invalid);
+        let out = run(invalid, "inst/second");
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains("PeerSwarm executable"));
         assert!(!capture.exists(), "must refuse before dispatch");
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 0, "must refuse before registration");
     }
-    let out = run("./peer's warm");
+    let bad = run("./peer's warm", "../bad");
+    assert!(!bad.status.success());
+    assert!(!capture.exists());
+    for table in ["jobs", "job_wip_slots"] {
+        let count: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "invalid slot must roll back both inserts");
+    }
+    let out = run("./peer's warm", "inst/second");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let argv = std::fs::read_to_string(capture).unwrap();
+    let argv = std::fs::read_to_string(&capture).unwrap();
     let script_path = PathBuf::from(argv.lines().last().unwrap());
     let script = std::fs::read_to_string(script_path).unwrap();
     let stable = tmux::shell_quote(root.join("./peer's warm").to_str().unwrap());
@@ -39679,11 +39686,22 @@ fn test_durable_job_runner_uses_validated_stable_executable_without_dispatching(
     ).unwrap();
     let registered = Command::new(&bin).current_dir(&root)
         .env("PEERSWARM_JOB_ID", id.to_string())
-        .env("PEERSWARM_JOB_UNIT", unit)
-        .args(["--root", root.to_str().unwrap(), "job", "register-wip",
-            "--root-path", "/builds/wip-inst", "inst/third", "inst/third"])
+        .env("PEERSWARM_JOB_UNIT", &unit)
+        .args(["--root", root.to_str().unwrap(), "--json", "job", "register-wip",
+            "--root-path", "/builds/wip-inst", "--", "inst/third", "inst/third"])
         .output().unwrap();
     assert!(registered.status.success(), "{}", String::from_utf8_lossy(&registered.stderr));
+    let response: serde_json::Value = serde_json::from_slice(&registered.stdout).unwrap();
+    assert_eq!(response["job_id"], id);
+    assert_eq!(response["ok"], true);
+    for missing in ["PEERSWARM_JOB_ID", "PEERSWARM_JOB_UNIT"] {
+        let bad = Command::new(&bin).current_dir(&root)
+            .env("PEERSWARM_JOB_ID", id.to_string()).env("PEERSWARM_JOB_UNIT", &unit)
+            .env_remove(missing)
+            .args(["--root", root.to_str().unwrap(), "job", "register-wip", "extra"])
+            .output().unwrap();
+        assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains(missing));
+    }
     let slots: i64 = conn.query_row(
         "SELECT COUNT(*) FROM job_wip_slots WHERE job_id=?1 AND
          (instance,slot,root_path) IN (('','first',''), ('inst','second',''), ('inst','third','/builds/wip-inst'))",
@@ -39695,6 +39713,26 @@ fn test_durable_job_runner_uses_validated_stable_executable_without_dispatching(
     assert!(script.lines().filter(|l| l.contains("job _finish")).all(|l| l.trim_start().starts_with(&stable)));
     assert!(!script.contains(" (deleted)"));
     assert!(Command::new("bash").args(["-n", argv.lines().last().unwrap()]).status().unwrap().success());
+
+    // Remote dispatch commits the declaration locally. Never pass a registrar
+    // from the generated supervisor to a worker without coordinator DB access.
+    let (_, ssh_path) = setup_mock_ssh(&root, &bin, "seed-a");
+    let remote = Command::new(&bin).current_dir(&root)
+        .env("PATH", format!("{}:{ssh_path}", mock.display()))
+        .env("MOCK_LAUNCH_ARGS", &capture)
+        .args(["--root", root.to_str().unwrap(), "job", "run", "--name", "remote-wip",
+            "--host", "seed-a", "--locks", "seed-a", "--wip-slot", "remote/slot", "--", "false"])
+        .output().unwrap();
+    assert!(remote.status.success(), "{}", String::from_utf8_lossy(&remote.stderr));
+    let argv = std::fs::read_to_string(&capture).unwrap();
+    let script = std::fs::read_to_string(argv.lines().last().unwrap()).unwrap();
+    assert!(!script.contains("export PEERSWARM_WIP_REGISTRAR"));
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM jobs j JOIN job_wip_slots s ON j.id=s.job_id
+         WHERE j.host='seed-a' AND s.instance='remote' AND s.slot='slot'",
+        [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(count, 1);
 }
 
 #[test]

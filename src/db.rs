@@ -3181,7 +3181,14 @@ capacity = 1
         register("u.service", &["inst/new", "inst/new-abcdef01"]).unwrap();
         assert!(register("u.service", &["extra", "../bad"]).is_err());
         assert!(register("wrong.service", &["unrelated"]).is_err());
-        conn.execute("UPDATE jobs SET status='completed'", []).unwrap();
+        for bad in ["/a/../b", "/a/./b", "/bad\0", "/bad\r", "/bad\n", "relative"] {
+            assert!(crate::jobs::register_wip(
+                &conn, 1, "u.service", &["bad".into()], Some(Path::new(bad)),
+            ).is_err());
+        }
+        conn.execute("UPDATE jobs SET host='seed-a'", []).unwrap();
+        assert!(register("u.service", &["wrong-host"]).is_err());
+        conn.execute("UPDATE jobs SET status='completed', host='local'", []).unwrap();
         assert!(register("u.service", &["late"]).is_err());
         let count = |sql| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!(count("SELECT count(*) FROM job_wip_slots"), 3);
