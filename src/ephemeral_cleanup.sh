@@ -20,7 +20,7 @@ fi
 # An inspection failure (including concurrent --rm) is unknown until a later
 # successful inventory observes absence; do not parse localized error text.
 list_ids() { "${D[@]}" ps --no-trunc "${filters[@]}" --format '{{.ID}}'; }
-fmt='{{.Id}}|{{index .Config.Labels "io.peerswarm.managed"}}|{{index .Config.Labels "io.peerswarm.workspace"}}|{{index .Config.Labels "io.peerswarm.job_id"}}|{{index .Config.Labels "io.peerswarm.unit"}}|{{index .Config.Labels "io.peerswarm.generation"}}|{{.HostConfig.RestartPolicy.Name}}|{{.State.Running}}'
+fmt='{{.Id}}|{{with .Config.Labels}}{{with index . "io.peerswarm.managed"}}{{.}}{{end}}{{end}}|{{with .Config.Labels}}{{with index . "io.peerswarm.workspace"}}{{.}}{{end}}{{end}}|{{with .Config.Labels}}{{with index . "io.peerswarm.job_id"}}{{.}}{{end}}{{end}}|{{with .Config.Labels}}{{with index . "io.peerswarm.unit"}}{{.}}{{end}}{{end}}|{{with .Config.Labels}}{{with index . "io.peerswarm.generation"}}{{.}}{{end}}{{end}}|{{.HostConfig.RestartPolicy.Name}}|{{.State.Running}}'
 ids=$(list_ids) || { echo 'ephemeral cleanup pending: Docker inventory failed' >&2; exit 1; }
 while IFS= read -r id; do
   [[ -n "$id" ]] || continue

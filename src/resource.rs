@@ -9131,6 +9131,10 @@ fn stop_and_confirm_ephemeral_containers(
     )
 }
 
+const EPHEMERAL_INSPECT_FMT: &str = "{{.Id}}|{{with .Config.Labels}}{{with index . \"io.peerswarm.managed\"}}{{.}}{{end}}{{end}}|{{with .Config.Labels}}{{with index . \"io.peerswarm.workspace\"}}{{.}}{{end}}{{end}}|{{with .Config.Labels}}{{with index . \"io.peerswarm.job_id\"}}{{.}}{{end}}{{end}}|{{with .Config.Labels}}{{with index . \"io.peerswarm.unit\"}}{{.}}{{end}}{{end}}|{{with .Config.Labels}}{{with index . \"io.peerswarm.generation\"}}{{.}}{{end}}{{end}}|{{with .Config.Labels}}{{with index . \"io.peerswarm.ticket_seq\"}}{{.}}{{end}}{{end}}|{{.HostConfig.RestartPolicy.Name}}|{{.State.Running}}";
+const GPU_OWNER_INSPECT_FMT: &str = "{{.Name}}|{{.HostConfig.RestartPolicy.Name}}|{{with .Config.Labels}}{{with index . \"io.cuteafd.build-caches\"}}{{.}}{{end}}{{end}}|{{json .HostConfig.DeviceRequests}}";
+const EXPLICIT_CONTAINER_INSPECT_FMT: &str = "{{.Id}}|{{.State.Running}}|{{with .Config.Labels}}{{with index . \"io.peerswarm.workspace\"}}{{.}}{{end}}{{end}}|{{with .Config.Labels}}{{with index . \"io.peerswarm.ticket_seq\"}}{{.}}{{end}}{{end}}";
+
 fn stop_and_confirm_labelled_job_containers(
     ws_id: &str,
     job_identity: Option<&ResolvedJobIdentity>,
@@ -9275,7 +9279,7 @@ fn stop_and_confirm_labelled_job_containers(
         Ok(EphemeralListOutcome::Found(ids))
     };
 
-    let fmt = "{{.Id}}|{{index .Config.Labels \"io.peerswarm.managed\"}}|{{index .Config.Labels \"io.peerswarm.workspace\"}}|{{index .Config.Labels \"io.peerswarm.job_id\"}}|{{index .Config.Labels \"io.peerswarm.unit\"}}|{{index .Config.Labels \"io.peerswarm.generation\"}}|{{index .Config.Labels \"io.peerswarm.ticket_seq\"}}|{{.HostConfig.RestartPolicy.Name}}|{{.State.Running}}";
+    let fmt = EPHEMERAL_INSPECT_FMT;
     let inspect_container = |id: &str, dl: Instant| -> std::result::Result<EphemeralInspectOutcome, String> {
         if !ownership.is_still_held()? {
             return Ok(EphemeralInspectOutcome::OwnershipLost);
@@ -9672,7 +9676,7 @@ fn stop_and_confirm_local_gpus_clear(
             if unowned_cids.contains(&cid) || !stop_attempted.insert(cid.clone()) {
                 continue;
             }
-            let inspect_fmt = "{{.Name}}|{{.HostConfig.RestartPolicy.Name}}|{{index .Config.Labels \"io.cuteafd.build-caches\"}}|{{json .HostConfig.DeviceRequests}}";
+            let inspect_fmt = GPU_OWNER_INSPECT_FMT;
             let Ok(insp) = run_teardown_cmd_bounded(
                 &tools.docker_bin,
                 &[
@@ -11542,7 +11546,7 @@ fn stop_and_confirm_container(
     };
 
     let target_name = trimmed.trim_start_matches('/');
-    let inspect_fmt = "{{.Id}}|{{.State.Running}}|{{index .Config.Labels \"io.peerswarm.workspace\"}}|{{index .Config.Labels \"io.peerswarm.ticket_seq\"}}";
+    let inspect_fmt = EXPLICIT_CONTAINER_INSPECT_FMT;
 
     let check_ps_present = |match_target: &str, match_by_name: bool, dl: Instant| -> std::result::Result<bool, String> {
         match run_docker(&["ps", "--no-trunc", "--format", "{{.ID}}|{{.Names}}"], dl) {
@@ -18749,6 +18753,308 @@ esac
         let stops_plain = std::fs::read_to_string(&stop_log).unwrap();
         assert_eq!(stops_plain.trim(), cid_a);
         assert!(!stops_plain.contains(&cid_b));
+
+        manual_release(&mut conn, seq_a, true).unwrap();
+    }
+
+    #[test]
+    fn test_docker_inspect_label_templates_are_nil_safe_and_honor_absent_labels() {
+        let teardown_sh = include_str!("docker_teardown.sh");
+        let ephemeral_sh = include_str!("ephemeral_cleanup.sh");
+        let sh_fmt = "{{.Id}}|{{with .Config.Labels}}{{with index . \"io.peerswarm.managed\"}}{{.}}{{end}}{{end}}|{{with .Config.Labels}}{{with index . \"io.peerswarm.workspace\"}}{{.}}{{end}}{{end}}|{{with .Config.Labels}}{{with index . \"io.peerswarm.job_id\"}}{{.}}{{end}}{{end}}|{{with .Config.Labels}}{{with index . \"io.peerswarm.unit\"}}{{.}}{{end}}{{end}}|{{with .Config.Labels}}{{with index . \"io.peerswarm.generation\"}}{{.}}{{end}}{{end}}|{{.HostConfig.RestartPolicy.Name}}|{{.State.Running}}";
+
+        for (name, text) in [
+            ("EPHEMERAL_INSPECT_FMT", EPHEMERAL_INSPECT_FMT),
+            ("GPU_OWNER_INSPECT_FMT", GPU_OWNER_INSPECT_FMT),
+            ("EXPLICIT_CONTAINER_INSPECT_FMT", EXPLICIT_CONTAINER_INSPECT_FMT),
+            ("docker_teardown.sh", teardown_sh),
+            ("ephemeral_cleanup.sh", ephemeral_sh),
+        ] {
+            assert!(
+                !text.contains("index .Config.Labels"),
+                "{name} must not use raw `index .Config.Labels` (emits `<no value>` on Docker)"
+            );
+        }
+        assert_eq!(EPHEMERAL_INSPECT_FMT.matches('|').count(), 8);
+        assert_eq!(GPU_OWNER_INSPECT_FMT.matches('|').count(), 3);
+        assert_eq!(EXPLICIT_CONTAINER_INSPECT_FMT.matches('|').count(), 3);
+        assert!(
+            teardown_sh.contains(&format!("fmt='{sh_fmt}'")),
+            "docker_teardown.sh fmt mismatch"
+        );
+        assert!(
+            ephemeral_sh.contains(&format!("fmt='{sh_fmt}'")),
+            "ephemeral_cleanup.sh fmt mismatch"
+        );
+        assert_eq!(sh_fmt.matches('|').count(), 7);
+
+        let (_tmp, ws) = make_swarm626_workspace();
+        let mut conn = crate::db::open_workspace_db(&ws).unwrap();
+        let ws_id = crate::ephemeral::workspace_id(&ws);
+        let gen = "1234567890abcdef1234567890abcdef";
+        let unit = format!("job91-r1-{gen}.service");
+        let job_ident = (91i64, unit.clone(), gen.to_string());
+        let my_pid = std::process::id() as i64;
+        let my_ticks = crate::proc_util::read_proc_stat(my_pid)
+            .map(|s| s.start_ticks)
+            .unwrap_or(1);
+        let seq_a = insert_held_ticket_for_test(&conn, "gpu1", my_pid, my_ticks, Some(60), None);
+        let seq_foreign = seq_a + 777;
+        let own_a = TicketOwnership {
+            conn: &conn,
+            seq: seq_a,
+            expected_pid: my_pid,
+        };
+
+        let cid_unlabeled = "1".repeat(64);
+        let cid_match = "2".repeat(64);
+        let cid_foreign_ticket = "3".repeat(64);
+        let cid_foreign_ws = "4".repeat(64);
+        let cid_eph_absent = "5".repeat(64);
+        let cid_eph_foreign = "6".repeat(64);
+        let cid_gpu_plain = "7".repeat(64);
+        let cid_gpu_cached = "8".repeat(64);
+
+        let mock_dir = _tmp.path().join("mock-bin-novalue");
+        let state_dir = _tmp.path().join("mock-state-novalue");
+        let proc_root = _tmp.path().join("mock-proc-novalue");
+        std::fs::create_dir_all(&mock_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(proc_root.join("66661")).unwrap();
+        std::fs::create_dir_all(proc_root.join("66662")).unwrap();
+        std::fs::write(
+            proc_root.join("66661/cgroup"),
+            format!("0::/system.slice/docker-{cid_gpu_plain}.scope\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            proc_root.join("66662/cgroup"),
+            format!("0::/system.slice/docker-{cid_gpu_cached}.scope\n"),
+        )
+        .unwrap();
+        let stop_log = state_dir.join("stop.log");
+        let gpu_mode = state_dir.join("gpu_mode");
+        std::fs::write(&gpu_mode, "plain").unwrap();
+
+        write_mock_script(
+            &mock_dir.join("nvidia-smi"),
+            &format!(
+                r#"#!/usr/bin/env bash
+set -eu
+mode=$(cat {gpu_mode})
+case "${{1:-}}" in
+  --query-gpu=*)
+    echo "0, GPU-00000000-0000-0000-0000-000000000000"
+    echo "1, GPU-11111111-1111-1111-1111-111111111111"
+    ;;
+  --query-compute-apps=*)
+    if [ "$mode" = "plain" ] && [ ! -f {state_dir}/stopped_{cid_gpu_plain} ]; then
+      echo "GPU-11111111-1111-1111-1111-111111111111, 66661, 1024"
+    elif [ "$mode" = "cached" ] && [ ! -f {state_dir}/stopped_{cid_gpu_cached} ]; then
+      echo "GPU-11111111-1111-1111-1111-111111111111, 66662, 1024"
+    fi
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+                gpu_mode = crate::tmux::shell_quote(&gpu_mode.display().to_string()),
+                state_dir = crate::tmux::shell_quote(&state_dir.display().to_string()),
+                cid_gpu_plain = cid_gpu_plain,
+                cid_gpu_cached = cid_gpu_cached,
+            ),
+        );
+
+        write_mock_script(
+            &mock_dir.join("docker"),
+            &format!(
+                r#"#!/usr/bin/env bash
+set -eu
+if [ "${{1:-}}" = "--host" ]; then
+  shift 2
+fi
+sub="${{1:-}}"
+shift || true
+case "$sub" in
+  ps)
+    if [ ! -f "{state_dir}/stopped_{cid_eph_absent}" ]; then
+      echo "{cid_eph_absent}"
+    fi
+    echo "{cid_eph_foreign}"
+    ;;
+  inspect)
+    fmt=""
+    target=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --format) fmt="$2"; shift 2 ;;
+        --type) shift 2 ;;
+        *) target="$1"; shift ;;
+      esac
+    done
+    # Emulate real Docker text/template: raw `index .Config.Labels` emits `<no value>`.
+    if [[ "$fmt" == *"index .Config.Labels"* ]]; then
+      echo "bad-template|<no value>|<no value>|<no value>"
+      exit 0
+    fi
+    if [ "$fmt" = "{{{{.State.Running}}}}" ]; then
+      if [ -f "{state_dir}/stopped_$target" ]; then echo "false"; else echo "true"; fi
+      exit 0
+    fi
+    case "$target" in
+      unlabeled|{cid_unlabeled})
+        [ "$fmt" = {exp_fmt} ] || {{ echo "unexpected fmt: $fmt" >&2; exit 90; }}
+        running=true; [ -f "{state_dir}/stopped_{cid_unlabeled}" ] && running=false
+        echo "{cid_unlabeled}|$running||"
+        ;;
+      matched|{cid_match})
+        [ "$fmt" = {exp_fmt} ] || {{ echo "unexpected fmt: $fmt" >&2; exit 90; }}
+        running=true; [ -f "{state_dir}/stopped_{cid_match}" ] && running=false
+        echo "{cid_match}|$running|{ws_id}|{seq_a}"
+        ;;
+      foreign_ticket|{cid_foreign_ticket})
+        [ "$fmt" = {exp_fmt} ] || {{ echo "unexpected fmt: $fmt" >&2; exit 90; }}
+        echo "{cid_foreign_ticket}|true|{ws_id}|{seq_foreign}"
+        ;;
+      foreign_ws|{cid_foreign_ws})
+        [ "$fmt" = {exp_fmt} ] || {{ echo "unexpected fmt: $fmt" >&2; exit 90; }}
+        echo "{cid_foreign_ws}|true|other-workspace|{seq_a}"
+        ;;
+      {cid_eph_absent})
+        [ "$fmt" = {eph_fmt} ] || {{ echo "unexpected fmt: $fmt" >&2; exit 90; }}
+        running=true; [ -f "{state_dir}/stopped_{cid_eph_absent}" ] && running=false
+        echo "{cid_eph_absent}|ephemeral-job|{ws_id}|91|{unit}|{gen}||no|$running"
+        ;;
+      {cid_eph_foreign})
+        [ "$fmt" = {eph_fmt} ] || {{ echo "unexpected fmt: $fmt" >&2; exit 90; }}
+        echo "{cid_eph_foreign}|ephemeral-job|{ws_id}|91|{unit}|{gen}|{seq_foreign}|no|true"
+        ;;
+      {cid_gpu_plain})
+        [ "$fmt" = {gpu_fmt} ] || {{ echo "unexpected fmt: $fmt" >&2; exit 90; }}
+        echo '/cuteafd-serve-plain|no||[{{"Driver":"cdi","Count":0,"DeviceIDs":["nvidia.com/gpu=GPU-11111111-1111-1111-1111-111111111111"]}}]'
+        ;;
+      {cid_gpu_cached})
+        [ "$fmt" = {gpu_fmt} ] || {{ echo "unexpected fmt: $fmt" >&2; exit 90; }}
+        echo '/cuteafd-serve-cached|no|on:deadbeef|[{{"Driver":"cdi","Count":0,"DeviceIDs":["nvidia.com/gpu=GPU-11111111-1111-1111-1111-111111111111"]}}]'
+        ;;
+      *) exit 1 ;;
+    esac
+    ;;
+  stop)
+    target="${{@: -1}}"
+    echo "$target" >> {stop_log}
+    touch "{state_dir}/stopped_$target"
+    ;;
+  *) exit 0 ;;
+esac
+"#,
+                state_dir = crate::tmux::shell_quote(&state_dir.display().to_string()),
+                stop_log = crate::tmux::shell_quote(&stop_log.display().to_string()),
+                exp_fmt = crate::tmux::shell_quote(EXPLICIT_CONTAINER_INSPECT_FMT),
+                eph_fmt = crate::tmux::shell_quote(EPHEMERAL_INSPECT_FMT),
+                gpu_fmt = crate::tmux::shell_quote(GPU_OWNER_INSPECT_FMT),
+                ws_id = ws_id,
+                seq_a = seq_a,
+                seq_foreign = seq_foreign,
+                unit = unit,
+                gen = gen,
+                cid_unlabeled = cid_unlabeled,
+                cid_match = cid_match,
+                cid_foreign_ticket = cid_foreign_ticket,
+                cid_foreign_ws = cid_foreign_ws,
+                cid_eph_absent = cid_eph_absent,
+                cid_eph_foreign = cid_eph_foreign,
+                cid_gpu_plain = cid_gpu_plain,
+                cid_gpu_cached = cid_gpu_cached,
+            ),
+        );
+
+        let tools = TeardownTools::with_mock_dir(&mock_dir, proc_root);
+
+        // 1. Explicit container teardown: unlabeled and matching stop by immutable ID; foreign refuses.
+        stop_and_confirm_container(
+            "unlabeled",
+            None,
+            Some(&ws_id),
+            Instant::now() + Duration::from_secs(2),
+            Some(own_a),
+            &tools,
+        )
+        .unwrap();
+        stop_and_confirm_container(
+            "matched",
+            None,
+            Some(&ws_id),
+            Instant::now() + Duration::from_secs(2),
+            Some(own_a),
+            &tools,
+        )
+        .unwrap();
+        let err_t = stop_and_confirm_container(
+            "foreign_ticket",
+            None,
+            Some(&ws_id),
+            Instant::now() + Duration::from_secs(2),
+            Some(own_a),
+            &tools,
+        )
+        .unwrap_err();
+        assert!(err_t.contains("labeled for ticket"), "got: {err_t}");
+        let err_w = stop_and_confirm_container(
+            "foreign_ws",
+            None,
+            Some(&ws_id),
+            Instant::now() + Duration::from_secs(2),
+            Some(own_a),
+            &tools,
+        )
+        .unwrap_err();
+        assert!(err_w.contains("labeled for workspace"), "got: {err_w}");
+
+        let stops = std::fs::read_to_string(&stop_log).unwrap();
+        assert!(stops.contains(&cid_unlabeled), "expected unlabeled container stopped: {stops}");
+        assert!(stops.contains(&cid_match), "expected matched container stopped: {stops}");
+        assert!(!stops.contains(&cid_foreign_ticket), "must refuse foreign ticket: {stops}");
+        assert!(!stops.contains(&cid_foreign_ws), "must refuse foreign workspace: {stops}");
+
+        // 2. Ephemeral teardown: absent ticket_seq stops; foreign ticket_seq skipped.
+        let _ = std::fs::remove_file(&stop_log);
+        stop_and_confirm_ephemeral_containers(
+            &ws_id,
+            Some(&job_ident),
+            seq_a,
+            Instant::now() + Duration::from_secs(2),
+            true,
+            own_a,
+            &tools,
+        )
+        .unwrap();
+        let eph_stops = std::fs::read_to_string(&stop_log).unwrap();
+        assert_eq!(eph_stops.trim(), cid_eph_absent);
+        assert!(!eph_stops.contains(&cid_eph_foreign));
+
+        // 3. GPU-owner teardown: absent build-caches stops; present build-caches refuses.
+        let _ = std::fs::remove_file(&stop_log);
+        std::fs::write(&gpu_mode, "plain").unwrap();
+        stop_and_confirm_local_gpus_clear(
+            &[1],
+            Instant::now() + Duration::from_secs(2),
+            own_a,
+            &tools,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&stop_log).unwrap().trim(), cid_gpu_plain);
+
+        let _ = std::fs::remove_file(&stop_log);
+        std::fs::write(&gpu_mode, "cached").unwrap();
+        let err_cached = stop_and_confirm_local_gpus_clear(
+            &[1],
+            Instant::now() + Duration::from_millis(250),
+            own_a,
+            &tools,
+        )
+        .unwrap_err();
+        assert!(err_cached.contains("66662"), "unexpected error: {err_cached}");
+        assert!(!stop_log.exists(), "must never stop container labeled with io.cuteafd.build-caches");
 
         manual_release(&mut conn, seq_a, true).unwrap();
     }

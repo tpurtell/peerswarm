@@ -811,4 +811,71 @@ esac
             "expected Unknown on daemon error, got: {check_err:?}"
         );
     }
+
+    #[test]
+    fn test_missing_workspace_on_ephemeral_container_fails_closed_not_foreign() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        let state = tmp.path().join("state");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let stop_log = state.join("stop.log");
+        let fmt_log = state.join("fmt.log");
+
+        write_exec(
+            &bin.join("docker"),
+            &format!(
+                r#"#!/bin/bash
+set -eu
+shift 2
+sub="$1"; shift
+case "$sub" in
+  ps) echo "{cid1}" ;;
+  inspect)
+    fmt=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --format) fmt="$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    printf '%s\n' "$fmt" >> {fmt_log}
+    if [[ "$fmt" == *"index .Config.Labels"* ]]; then
+      echo "{cid1}|ephemeral-job|<no value>|101|{unit}|{gen}|no|true"
+    else
+      echo "{cid1}|ephemeral-job||101|{unit}|{gen}|no|true"
+    fi
+    ;;
+  stop|kill)
+    echo "$sub $*" >> {stop_log}
+    ;;
+  *) exit 99 ;;
+esac
+"#,
+                cid1 = CID_1,
+                unit = unit_a(),
+                gen = GEN_A,
+                fmt_log = shell_quote(&fmt_log.display().to_string()),
+                stop_log = shell_quote(&stop_log.display().to_string()),
+            ),
+        );
+
+        let check = stop_and_verify_local_job_containers_with_path(
+            Some(WS_A),
+            Some(101),
+            Some(&unit_a()),
+            Instant::now() + Duration::from_secs(10),
+            Some(bin.as_os_str()),
+        );
+        let fmt_used = fs::read_to_string(&fmt_log).unwrap();
+        assert!(
+            fmt_used.contains("with .Config.Labels") && !fmt_used.contains("index .Config.Labels"),
+            "unexpected docker inspect format: {fmt_used}"
+        );
+        assert!(
+            matches!(check, DockerTeardownCheck::Unknown { ref reason } if reason.contains("missing workspace label")),
+            "absent workspace on ephemeral container must fail closed, got: {check:?}"
+        );
+        assert!(!stop_log.exists(), "must never stop ephemeral container missing workspace label");
+    }
 }
