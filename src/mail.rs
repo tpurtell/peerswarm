@@ -125,6 +125,29 @@ pub fn send_mail_with_attachments_and_context(
     attachment_ids: &[i64],
     context_refs: &[ContextRef],
 ) -> Result<SendMailResult> {
+    send_mail_with_attachments_context_and_drain(
+        ws,
+        conn,
+        input,
+        reply_to,
+        client_id,
+        attachment_ids,
+        context_refs,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn send_mail_with_attachments_context_and_drain(
+    ws: &Workspace,
+    conn: &Connection,
+    input: SendMailInput<'_>,
+    reply_to: Option<i64>,
+    client_id: Option<&str>,
+    attachment_ids: &[i64],
+    context_refs: &[ContextRef],
+    allow_draining: bool,
+) -> Result<SendMailResult> {
     if !VALID_MAIL_KINDS.contains(&input.kind) {
         bail!(
             "invalid mail kind '{}' (expected one of: {})",
@@ -143,14 +166,41 @@ pub fn send_mail_with_attachments_and_context(
     let mut warnings = Vec::new();
     let mut routed_body_prefix: Option<String> = None;
 
+    let sender_bypasses_drain = allow_draining
+        || matches!(input.from_peer, "operator" | "system" | "watchdog")
+        || matches!(input.kind, "reply" | "status");
+
+    let peer_drain_state = |peer_id: &str| -> Option<(String, Option<String>)> {
+        conn.query_row(
+            "SELECT schedule_state, schedule_note FROM peers WHERE id = ?1",
+            params![peer_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .filter(|(st, _)| matches!(st.as_str(), "draining" | "paused"))
+    };
+
     let recipients: Vec<String> = match input.to_target {
-        "all" => ws
-            .config
-            .peers
-            .keys()
-            .filter(|k| k.as_str() != input.from_peer)
-            .cloned()
-            .collect(),
+        "all" => {
+            let mut out = Vec::new();
+            for k in ws.config.peers.keys() {
+                if k.as_str() == input.from_peer {
+                    continue;
+                }
+                if !sender_bypasses_drain {
+                    if let Some((st, _)) = peer_drain_state(k) {
+                        warnings.push(format!(
+                            "NOTE: skipped {st} peer '{k}' from `--to all` broadcast (pass --allow-draining if urgent)."
+                        ));
+                        continue;
+                    }
+                }
+                out.push(k.clone());
+            }
+            out
+        }
         "steward" => {
             let choice = crate::schedule::select_duty_steward(ws, conn, &[input.from_peer])?;
             warnings.push(format!(
@@ -212,6 +262,22 @@ pub fn send_mail_with_attachments_and_context(
         }
         if recipient == "operator" && input.kind != "chat" {
             bail!("{}", operator_mail_refusal(input.kind));
+        }
+        if !sender_bypasses_drain {
+            if let Some((st, note)) = peer_drain_state(recipient) {
+                let reason_suffix = note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!(" ({s})"))
+                    .unwrap_or_default();
+                bail!(
+                    "peer '{}' is {}{} — do not send new work. If this is urgent, time-limited wind-down/handoff coordination on existing work, re-run with `--allow-draining` (or use `--kind reply` on an existing thread).",
+                    recipient,
+                    st,
+                    reason_suffix
+                );
+            }
         }
     }
 
@@ -1100,7 +1166,7 @@ model = "gemini-4-neon-xhigh"
 "#,
         )
         .unwrap();
-        let ws = Workspace::load_from_root(repo).unwrap();
+        let ws = Workspace::load_from_root(repo.to_path_buf()).unwrap();
         let mut locker = crate::db::open_workspace_db(&ws).unwrap();
 
         // Hold BEGIN IMMEDIATE longer than the waiter's 25ms busy_timeout while wait_for_events
@@ -1158,7 +1224,7 @@ model = "gemini-4-neon-xhigh"
                 peer(extra)
             );
             std::fs::write(repo.join("peerswarm.toml"), toml).unwrap();
-            let ws = Workspace::load_from_root(repo).unwrap();
+            let ws = Workspace::load_from_root(repo.to_path_buf()).unwrap();
             let conn = crate::db::open_workspace_db(&ws).unwrap();
             (tmp, ws, conn)
         };
@@ -1232,7 +1298,7 @@ model = "gpt-6.2-sol"
 "#,
         )
         .unwrap();
-        let ws = Workspace::load_from_root(repo).unwrap();
+        let ws = Workspace::load_from_root(repo.to_path_buf()).unwrap();
         let conn = crate::db::open_workspace_db(&ws).unwrap();
 
         let make_input = || SendMailInput {
@@ -1351,7 +1417,7 @@ model = "gpt-6.3-astra"
 "#,
         )
         .unwrap();
-        let ws = Workspace::load_from_root(repo).unwrap();
+        let ws = Workspace::load_from_root(repo.to_path_buf()).unwrap();
         let make_msg = |from: &str, to: &str, kind: &str| MailMessage {
             id: 1,
             thread_id: "thr-test".to_string(),
@@ -1397,5 +1463,157 @@ model = "gpt-6.3-astra"
         assert!(footer.contains("peerswarm ask create --from codex"), "{footer}");
         assert!(footer.contains("request_user_input*"), "{footer}");
         assert!(!footer.contains('\n'), "footer must be single-line: {footer}");
+    }
+
+    #[test]
+    fn test_send_mail_drain_guard_and_allow_draining() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        std::fs::write(
+            repo.join("peerswarm.toml"),
+            r#"
+[project]
+name = "drain-mail-test"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.3-astra"
+
+[peers.grok]
+cli = "grok"
+vendor = "xai"
+model = "grok-4.7"
+"#,
+        )
+        .unwrap();
+        let ws = Workspace::load_from_root(repo.to_path_buf()).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+        crate::schedule::set_schedule_state(&ws, &conn, "grok", "draining", Some("paid billing"))
+            .unwrap();
+
+        // 1. Peer-initiated request to a draining peer is refused unless --allow-draining.
+        let blocked = send_mail(
+            &ws,
+            &conn,
+            SendMailInput {
+                from_peer: "agy",
+                to_target: "grok",
+                kind: "request",
+                priority: "normal",
+                subject: "Take #999",
+                body: "Please implement #999",
+                item_id: None,
+                tier_hint: None,
+                thread_id: None,
+                artifact_path: None,
+                allow_nudge: false,
+            },
+        );
+        let err = blocked.unwrap_err().to_string();
+        assert!(err.contains("is draining (paid billing)"), "{err}");
+        assert!(err.contains("--allow-draining"), "{err}");
+
+        // 2. Explicit allow_draining = true succeeds.
+        let allowed = send_mail_with_attachments_context_and_drain(
+            &ws,
+            &conn,
+            SendMailInput {
+                from_peer: "agy",
+                to_target: "grok",
+                kind: "request",
+                priority: "high",
+                subject: "Urgent handoff SHA",
+                body: "Need SHA before you stop",
+                item_id: None,
+                tier_hint: None,
+                thread_id: None,
+                artifact_path: None,
+                allow_nudge: false,
+            },
+            None,
+            None,
+            &[],
+            &[],
+            true,
+        )
+        .unwrap();
+        assert_eq!(allowed.messages.len(), 1);
+        assert_eq!(allowed.messages[0].to_peer, "grok");
+
+        // 3. Thread reply and status mail bypass drain guard without allow_draining.
+        let reply_ok = send_mail(
+            &ws,
+            &conn,
+            SendMailInput {
+                from_peer: "agy",
+                to_target: "grok",
+                kind: "reply",
+                priority: "normal",
+                subject: "Re: handoff",
+                body: "Got it, thanks",
+                item_id: None,
+                tier_hint: None,
+                thread_id: Some(&allowed.messages[0].thread_id),
+                artifact_path: None,
+                allow_nudge: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(reply_ok.messages.len(), 1);
+
+        // 4. Operator/system mail bypasses drain guard.
+        let op_ok = send_mail(
+            &ws,
+            &conn,
+            SendMailInput {
+                from_peer: "operator",
+                to_target: "grok",
+                kind: "request",
+                priority: "high",
+                subject: "Wind down",
+                body: "Please wrap up",
+                item_id: None,
+                tier_hint: None,
+                thread_id: None,
+                artifact_path: None,
+                allow_nudge: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(op_ok.messages.len(), 1);
+
+        // 5. Peer-sent `--to all` skips draining peer with a warning, still delivering to active peers.
+        let bcast = send_mail(
+            &ws,
+            &conn,
+            SendMailInput {
+                from_peer: "agy",
+                to_target: "all",
+                kind: "request",
+                priority: "normal",
+                subject: "Broadcast",
+                body: "Heads up",
+                item_id: None,
+                tier_hint: None,
+                thread_id: None,
+                artifact_path: None,
+                allow_nudge: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(bcast.messages.len(), 1);
+        assert_eq!(bcast.messages[0].to_peer, "codex");
+        assert!(
+            bcast.warnings.iter().any(|w| w.contains("skipped draining peer 'grok'")),
+            "{:?}",
+            bcast.warnings
+        );
     }
 }

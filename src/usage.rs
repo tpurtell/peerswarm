@@ -7956,28 +7956,70 @@ pub fn sync_grok_pane_subagents(conn: &Connection, peer_id: &str, plain_pane: &s
     let now = now_iso();
     let mut matched_ids: Vec<String> = Vec::new();
     for (title, model) in &active_rows {
-        let slug: String = title
-            .to_ascii_lowercase()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect();
-        let id = format!("grok:pane:{}", slug.trim_matches('-'));
-        let _ = upsert_subagent(
-            conn,
-            &id,
-            peer_id,
-            "live-pane",
-            title,
-            "subagent",
-            if model.is_empty() { "unknown" } else { model.as_str() },
-            None,
-            None,
-            "running",
-            &now,
-            0,
-            None,
-        );
-        matched_ids.push(id);
+        let lower_title = title.to_ascii_lowercase();
+        let trimmed_prefix = if lower_title.ends_with("...") || lower_title.ends_with('…') {
+            let p = lower_title.trim_end_matches(['.', '…']).trim_end();
+            if p.chars().count() >= 10 { p } else { "" }
+        } else {
+            ""
+        };
+        // Match existing running `grok:pane:*` row by exact name or 80-col truncated prefix so
+        // growing elapsed-time width (`9m59s` -> `10m00s`) updates in place instead of duplicating.
+        let mut qstmt = conn.prepare(
+            "SELECT id FROM subagents
+             WHERE peer_id = ?1
+               AND status = 'running'
+               AND (
+                 LOWER(name) = ?2
+                 OR (?3 != '' AND SUBSTR(LOWER(name), 1, LENGTH(?3)) = ?3)
+                 OR (LENGTH(RTRIM(LOWER(name), '.… ')) >= 10
+                     AND SUBSTR(?2, 1, LENGTH(RTRIM(LOWER(name), '.… '))) = RTRIM(LOWER(name), '.… '))
+               )
+             ORDER BY started_at DESC
+             LIMIT 8",
+        )?;
+        let existing_id: Option<String> = qstmt
+            .query_map(params![peer_id, lower_title, trimmed_prefix], |r| {
+                r.get::<_, String>(0)
+            })?
+            .filter_map(|r| r.ok())
+            .find(|id| !matched_ids.contains(id));
+
+        if let Some(id) = existing_id {
+            let _ = conn.execute(
+                "UPDATE subagents
+                 SET status = 'running',
+                     last_seen_at = ?1,
+                     ended_at = NULL,
+                     name = ?2,
+                     model = CASE WHEN ?3 != '' THEN ?3 ELSE model END
+                 WHERE id = ?4",
+                params![now, title, model, id],
+            );
+            matched_ids.push(id);
+        } else {
+            let slug: String = lower_title
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect();
+            let id = format!("grok:pane:{}", slug.trim_matches('-'));
+            let _ = upsert_subagent(
+                conn,
+                &id,
+                peer_id,
+                "live-pane",
+                title,
+                "subagent",
+                if model.is_empty() { "unknown" } else { model.as_str() },
+                None,
+                None,
+                "running",
+                &now,
+                0,
+                None,
+            );
+            matched_ids.push(id);
+        }
     }
 
     let collapsed = active_rows.is_empty() && header_count.unwrap_or(0) > 0;
@@ -19203,6 +19245,44 @@ env = {{ GROK_HOME = "{}" }}
         let again = dedup_token_deltas(&conn, &owners, false).unwrap();
         assert_eq!(again.duplicate_rows, 0);
         assert_eq!(again.agy_reattributed_rows, 0);
+    }
+
+    #[test]
+    fn test_sync_grok_pane_subagents_prefix_dedup() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open_db(&dir.path().join("test.db")).unwrap();
+
+        let pane_9m = "\
+   ▾ Subagents 1
+   ⁙ Subagent Draft #1769 OnlineStepDriver wir… Gemini Helium Extra High 9m59s
+  Shift+Tab:mode  │  Ctrl+c:cancel  │  Ctrl+x:shortcuts              [unified]
+";
+        sync_grok_pane_subagents(&conn, "grok", pane_9m).unwrap();
+
+        // Elapsed widens from `9m59s` -> `10m00s`, shortening the truncated title by 1 char.
+        let pane_10m = "\
+   ▾ Subagents 1
+   ⁙ Subagent Draft #1769 OnlineStepDriver wi… Gemini Helium Extra High 10m00s
+  Shift+Tab:mode  │  Ctrl+c:cancel  │  Ctrl+x:shortcuts              [unified]
+";
+        sync_grok_pane_subagents(&conn, "grok", pane_10m).unwrap();
+
+        let running_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM subagents WHERE peer_id = 'grok' AND status = 'running'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let total_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM subagents WHERE peer_id = 'grok'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(running_count, 1, "must keep exactly 1 running subagent row");
+        assert_eq!(total_count, 1, "must update existing row in place rather than inserting duplicate");
     }
 }
 

@@ -640,6 +640,7 @@ fn collect_pass(
             db::append_swarm_log(ws, "WARN", "storage", &format!("Storage check failed: {err}"));
         }
         let _ = schedule::evaluate_pacing_poke(ws, conn);
+        let _ = schedule::evaluate_drain_winddown_pokes(ws, conn);
         let _ = crate::audit::evaluate_board_audit_poke(ws, conn);
         if let Ok(eval) = crate::watch::evaluate_watches(ws, conn) {
             log_watch_held_change(ws, &eval, last_watch_held);
@@ -1581,6 +1582,7 @@ fn handle_request(
                     | "/api/operator/openrouter-refresh"
                     | "/api/operator/budget-override"
                     | "/api/operator/budget-burst"
+                    | "/api/operator/peer-schedule"
                     | "/api/operator/ocr"
                     | "/api/operator/prompt/alerts"
                     | "/api/operator/prompt/seen"
@@ -4035,6 +4037,7 @@ fn build_snapshot_variant(ws: &Workspace, variant: snapshot_hub::Variant) -> Res
         "budget.execution_bias",
         "lease.holder",
         "peer.health_dismiss",
+        "peer.schedule",
         "job.retry_chain",
         "host.detail",
         "host.telemetry_status",
@@ -4824,6 +4827,51 @@ fn handle_operator_post(
                 }
                 Err(e) => write_json_error(stream, 500, &e.to_string()),
             }
+        }
+        "/api/operator/peer-schedule" => {
+            let Some(peer_id) = v.get("peer_id").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+                return write_json_error(stream, 400, "missing or invalid peer_id");
+            };
+            let Some(state) = v.get("state").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+                return write_json_error(stream, 400, "missing or invalid state");
+            };
+            if !ws.config.peers.contains_key(peer_id) {
+                return write_json_error(stream, 404, "unknown peer");
+            }
+            if !crate::schedule::VALID_SCHEDULE_STATES.contains(&state) {
+                return write_json_error(stream, 400, "invalid state (expected active, draining, or paused)");
+            }
+            let reason = v
+                .get("reason")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Err(e) = crate::schedule::set_schedule_state(ws, &conn, peer_id, state, reason) {
+                return write_json_error(stream, 500, &e.to_string());
+            }
+            let drain_status = if state == "draining" {
+                crate::schedule::send_drain_winddown_poke(ws, &conn, peer_id, reason, true).ok()
+            } else {
+                crate::schedule::compute_peer_drain_status(&conn, peer_id).ok()
+            };
+            version.fetch_add(1, Ordering::Relaxed);
+            let body = serde_json::json!({
+                "ok": true,
+                "peer_id": peer_id,
+                "schedule_state": state,
+                "reason": reason,
+                "drain_status": drain_status,
+            })
+            .to_string();
+            write_response_with_opt_cookie(
+                stream,
+                200,
+                "OK",
+                "application/json",
+                body.as_bytes(),
+                accept_gzip,
+                renew_cookie,
+            )
         }
         "/api/operator/budget-burst" => {
             let Some(peer_id) = v.get("peer_id").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
@@ -6415,6 +6463,7 @@ fn cached_peer_health(ws: &Workspace, conn: &Connection) -> Result<Vec<tmux::Pee
             role: r.role,
             cli: cfg.cli.clone(),
             model: cfg.model.clone(),
+            supported_tiers: cfg.effective_supported_tiers(),
             active_account_id: r.active_account_id,
             desired_state: r.desired_state,
             schedule_state: r.schedule_state,

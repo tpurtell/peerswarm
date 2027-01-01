@@ -10,6 +10,410 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
 pub const VALID_SCHEDULE_STATES: &[&str] = &["active", "draining", "paused"];
+const DRAIN_POKE_IDLE_COOLDOWN_MINS: i64 = 25;
+const DRAIN_POKE_BUSY_COOLDOWN_MINS: i64 = 60;
+
+fn drain_poke_last_sent_key(peer_id: &str) -> String {
+    format!("drain.poke_at.{peer_id}")
+}
+
+fn drain_completed_notified_key(peer_id: &str) -> String {
+    format!("drain.completed_notified.{peer_id}")
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DrainItemRef {
+    pub id: i64,
+    pub status: String,
+    pub priority: String,
+    pub title: String,
+    pub branch: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PeerDrainStatus {
+    pub peer_id: String,
+    pub schedule_state: String,
+    pub schedule_note: Option<String>,
+    pub owned_active_items: Vec<DrainItemRef>,
+    pub open_merges: Vec<i64>,
+    pub running_jobs: Vec<i64>,
+    pub running_subagents: usize,
+    pub is_drained: bool,
+}
+
+/// Inspect remaining owned items, open merges, running durable jobs, and running subagents for
+/// `peer_id` so drain mode knows whether the peer has finished winding down.
+pub fn compute_peer_drain_status(conn: &Connection, peer_id: &str) -> Result<PeerDrainStatus> {
+    let (schedule_state, schedule_note): (String, Option<String>) = conn
+        .query_row(
+            "SELECT schedule_state, schedule_note FROM peers WHERE id = ?1",
+            params![peer_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .unwrap_or_else(|| ("active".to_string(), None));
+
+    let mut istmt = conn.prepare(
+        "SELECT id, status, priority, title, branch
+         FROM items
+         WHERE owner_peer = ?1
+           AND status IN ('open', 'in_progress', 'review', 'blocked')
+         ORDER BY CASE status
+             WHEN 'in_progress' THEN 0
+             WHEN 'review' THEN 1
+             WHEN 'blocked' THEN 2
+             ELSE 3
+         END, id ASC",
+    )?;
+    let owned_active_items: Vec<DrainItemRef> = istmt
+        .query_map(params![peer_id], |r| {
+            Ok(DrainItemRef {
+                id: r.get(0)?,
+                status: r.get(1)?,
+                priority: r.get(2)?,
+                title: r.get(3)?,
+                branch: r.get(4)?,
+            })
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+
+    let mut mstmt = conn.prepare(
+        "SELECT id FROM merges
+         WHERE (claimed_by = ?1 AND status IN ('pending', 'testing', 'approved'))
+            OR (submitted_by = ?1 AND status IN ('pending', 'testing'))
+         ORDER BY id ASC",
+    )?;
+    let open_merges: Vec<i64> = mstmt
+        .query_map(params![peer_id], |r| r.get(0))?
+        .filter_map(|r| r.ok())
+        .collect();
+
+    let mut jstmt = conn.prepare(
+        "SELECT id FROM jobs
+         WHERE peer_id = ?1 AND status = 'running'
+         ORDER BY id ASC",
+    )?;
+    let running_jobs: Vec<i64> = jstmt
+        .query_map(params![peer_id], |r| r.get(0))?
+        .filter_map(|r| r.ok())
+        .collect();
+
+    let running_subagents: usize = conn
+        .query_row(
+            "SELECT COUNT(*) FROM subagents WHERE peer_id = ?1 AND status = 'running'",
+            params![peer_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as usize;
+
+    let is_drained = owned_active_items.is_empty()
+        && open_merges.is_empty()
+        && running_jobs.is_empty()
+        && running_subagents == 0;
+
+    Ok(PeerDrainStatus {
+        peer_id: peer_id.to_string(),
+        schedule_state,
+        schedule_note,
+        owned_active_items,
+        open_merges,
+        running_jobs,
+        running_subagents,
+        is_drained,
+    })
+}
+
+fn has_unread_drain_poke_for_peer(conn: &Connection, peer_id: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM messages
+         WHERE to_peer = ?1
+           AND acked_at IS NULL
+           AND from_peer = ?2
+           AND subject LIKE 'DRAIN %'
+         LIMIT 1",
+        params![peer_id, crate::mail::SYSTEM_SENDER],
+        |_| Ok(()),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+fn maybe_notify_peer_drained_at(
+    ws: &Workspace,
+    conn: &Connection,
+    status: &PeerDrainStatus,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    if !status.is_drained {
+        return Ok(false);
+    }
+    let key = drain_completed_notified_key(&status.peer_id);
+    if get_meta(conn, &key).is_some() {
+        return Ok(false);
+    }
+    let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    set_meta(conn, &key, &now_s)?;
+    let reason_line = status
+        .schedule_note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("\nDrain reason: {s}"))
+        .unwrap_or_default();
+    let _ = mail::send_mail(
+        ws,
+        conn,
+        SendMailInput {
+            from_peer: &status.peer_id,
+            to_target: "operator",
+            kind: "chat",
+            priority: "high",
+            subject: &format!("{} is fully drained", status.peer_id),
+            body: &format!(
+                "{} has finished draining (0 owned active items, 0 open merges, 0 running jobs, 0 running subagents).{} You can now reconfigure, restart, pause, or resume it (`peerswarm peer resume {}`).",
+                status.peer_id, reason_line, status.peer_id
+            ),
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+    );
+    let _ = log_event(
+        conn,
+        "peer.drained",
+        &status.peer_id,
+        &format!(
+            "Peer '{}' is fully drained (0 owned active items, 0 open merges, 0 running jobs, 0 running subagents)",
+            status.peer_id
+        ),
+        Some(&serde_json::json!({
+            "peer_id": status.peer_id,
+            "schedule_note": status.schedule_note,
+        })),
+    );
+    append_swarm_log(
+        ws,
+        "INFO",
+        "drain",
+        &format!("Peer '{}' is fully drained", status.peer_id),
+    );
+    Ok(true)
+}
+
+/// Send an immediate wind-down reminder to a `draining` peer (or emit the one-time `peer.drained`
+/// operator notice if it already has zero remaining active items, merges, jobs, and subagents).
+pub fn send_drain_winddown_poke(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    reason: Option<&str>,
+    initial: bool,
+) -> Result<PeerDrainStatus> {
+    send_drain_winddown_poke_at(ws, conn, peer_id, reason, initial, Utc::now())
+}
+
+pub fn send_drain_winddown_poke_at(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    reason: Option<&str>,
+    initial: bool,
+    now: DateTime<Utc>,
+) -> Result<PeerDrainStatus> {
+    let status = compute_peer_drain_status(conn, peer_id)?;
+    if status.is_drained {
+        let _ = maybe_notify_peer_drained_at(ws, conn, &status, now);
+        return Ok(status);
+    }
+
+    let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let eff_reason = reason
+        .or(status.schedule_note.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let subject = format!(
+        "DRAIN {}: wind down active work ({} item(s), {} subagent(s), {} job(s), {} merge(s))",
+        peer_id,
+        status.owned_active_items.len(),
+        status.running_subagents,
+        status.running_jobs.len(),
+        status.open_merges.len()
+    );
+
+    let mut body = String::new();
+    body.push_str(&format!(
+        "Your coordinator (`{peer_id}`) is in **DRAIN MODE** (`schedule_state=draining`).\n"
+    ));
+    if let Some(r) = eff_reason {
+        body.push_str(&format!("**Reason:** {r}\n"));
+    }
+    body.push_str("\n### Wind-Down Instructions\n");
+    body.push_str("1. **Do NOT claim or start any new work items** or spawn new subagents for new tickets.\n");
+    body.push_str("2. **Bring in-flight work to a clean checkpoint:** let running subagents/jobs finish cleanly (or wrap up at the next safe boundary), commit & push every dirty branch to `origin`, and enqueue any ready merges.\n");
+    body.push_str("3. **Leave continuation notes & release unfinished items:** on every remaining item you will not finish, post a concise comment (`peerswarm item comment <ID> --body \"...\"`) with branch name, commit SHA, completed work, and exact next steps, then release ownership (`peerswarm item update <ID> --status open --owner none`) so an active coordinator can pick it up.\n");
+    body.push_str(&format!(
+        "4. **Once drained** (0 owned active items, 0 running jobs/subagents), send a brief status chat to the operator (`peerswarm mail send --from {peer_id} --to operator --kind chat ...`).\n"
+    ));
+
+    if !status.owned_active_items.is_empty() {
+        body.push_str("\n### Remaining Owned Items\n");
+        for it in &status.owned_active_items {
+            let br = it
+                .branch
+                .as_deref()
+                .filter(|b| !b.is_empty())
+                .map(|b| format!(" branch={b}"))
+                .unwrap_or_default();
+            body.push_str(&format!(
+                "- #{} [{}|{}{}] {}\n",
+                it.id, it.status, it.priority, br, it.title
+            ));
+        }
+    }
+    if !status.open_merges.is_empty() {
+        body.push_str(&format!(
+            "\n### Open Merges: {}\n",
+            status
+                .open_merges
+                .iter()
+                .map(|id| format!("#{id}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !status.running_jobs.is_empty() {
+        body.push_str(&format!(
+            "\n### Running Durable Jobs: {}\n",
+            status
+                .running_jobs
+                .iter()
+                .map(|id| format!("#{id}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if status.running_subagents > 0 {
+        body.push_str(&format!(
+            "\n### Running Subagents: {}\n",
+            status.running_subagents
+        ));
+    }
+
+    let _ = mail::send_mail(
+        ws,
+        conn,
+        SendMailInput {
+            from_peer: crate::mail::SYSTEM_SENDER,
+            to_target: peer_id,
+            kind: "alert",
+            priority: if initial { "high" } else { "normal" },
+            subject: &subject,
+            body: &body,
+            item_id: status.owned_active_items.first().map(|i| i.id),
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: true,
+        },
+    );
+    set_meta(conn, &drain_poke_last_sent_key(peer_id), &now_s)?;
+    let _ = log_event(
+        conn,
+        "peer.drain_poke",
+        peer_id,
+        &format!("Sent drain wind-down reminder to {peer_id}: {subject}"),
+        Some(&serde_json::json!({
+            "peer_id": peer_id,
+            "initial": initial,
+            "owned_items": status.owned_active_items.len(),
+            "open_merges": status.open_merges.len(),
+            "running_jobs": status.running_jobs.len(),
+            "running_subagents": status.running_subagents,
+        })),
+    );
+    append_swarm_log(
+        ws,
+        "INFO",
+        "drain",
+        &format!("Wind-down poke -> {peer_id} (initial={initial}): {subject}"),
+    );
+    Ok(status)
+}
+
+/// Periodic drain monitor run by the dashboard collector loop:
+/// - For any peer in `schedule_state = 'draining'` that now has 0 owned active items, 0 open
+///   merges, 0 running jobs, and 0 running subagents: emits a one-time `peer.drained` event and
+///   operator chat notification.
+/// - For any peer in `draining` with remaining work, sends periodic wind-down reminder pokes
+///   (every 25m when no subagents/jobs are running; every 60m when idle with running background
+///   work) as long as no unread drain poke is already pending.
+pub fn evaluate_drain_winddown_pokes(ws: &Workspace, conn: &Connection) -> Result<usize> {
+    evaluate_drain_winddown_pokes_at(ws, conn, Utc::now())
+}
+
+pub fn evaluate_drain_winddown_pokes_at(
+    ws: &Workspace,
+    conn: &Connection,
+    now: DateTime<Utc>,
+) -> Result<usize> {
+    let mut actions = 0usize;
+    for peer_id in ws.config.peers.keys() {
+        let Ok(rec) = tmux::get_peer_record(conn, peer_id) else {
+            continue;
+        };
+        if rec.schedule_state != "draining" {
+            continue;
+        }
+        let status = compute_peer_drain_status(conn, peer_id)?;
+        if status.is_drained {
+            if maybe_notify_peer_drained_at(ws, conn, &status, now)? {
+                actions += 1;
+            }
+            continue;
+        }
+        if rec.desired_state == "stopped" || matches!(rec.status.as_str(), "dead" | "stopped") {
+            continue;
+        }
+        if has_unread_drain_poke_for_peer(conn, peer_id) {
+            continue;
+        }
+        let has_live_bg = status.running_subagents > 0 || !status.running_jobs.is_empty();
+        // When subagents/jobs are actively running, only send periodic check-ins if the coordinator
+        // pane itself is idle and a longer cooldown has passed.
+        if has_live_bg && rec.status != "idle" {
+            continue;
+        }
+        let cooldown_mins = if has_live_bg {
+            DRAIN_POKE_BUSY_COOLDOWN_MINS
+        } else {
+            DRAIN_POKE_IDLE_COOLDOWN_MINS
+        };
+        if let Some(last_s) = get_meta(conn, &drain_poke_last_sent_key(peer_id)) {
+            if let Ok(dt) = DateTime::parse_from_rfc3339(&last_s) {
+                if (now - dt.with_timezone(&Utc)).num_minutes() < cooldown_mins {
+                    continue;
+                }
+            }
+        }
+        let _ = send_drain_winddown_poke_at(
+            ws,
+            conn,
+            peer_id,
+            status.schedule_note.as_deref(),
+            false,
+            now,
+        )?;
+        actions += 1;
+    }
+    Ok(actions)
+}
 
 /// Budget-only contribution to an otherwise eligible candidate's execution
 /// score. Higher is more favorable; 50 is neutral. Task, tier, workload,
@@ -126,6 +530,10 @@ pub fn set_schedule_state(
         "UPDATE peers SET schedule_state = ?1, schedule_note = ?2 WHERE id = ?3",
         params![state, note, peer_id],
     )?;
+    if matches!(state, "draining" | "active") {
+        let _ = delete_meta(conn, &drain_completed_notified_key(peer_id));
+        let _ = delete_meta(conn, &drain_poke_last_sent_key(peer_id));
+    }
     log_event(
         conn,
         "peer.schedule_state",
@@ -223,10 +631,12 @@ pub fn select_duty_steward(
             .and_then(|p| p.projected_excess_above_reserve_pct);
         let wip = *budget.cluster.active_wip_by_peer.get(peer_id).unwrap_or(&0);
 
+        let peer_cfg = ws.config.peers.get(peer_id);
         let ineligible = rec.schedule_state != "active"
             || rec.breaker_state == "open"
             || matches!(rec.status.as_str(), "dead" | "quota_exhausted")
-            || routing_status == "EXHAUSTED";
+            || routing_status == "EXHAUSTED"
+            || peer_cfg.is_some_and(|c| !c.supports_tier("standard"));
         let at_hard_floor = !throttle_override
             && weekly_rem.is_some_and(|w| w <= conserve_below)
             && standby_ready == 0;
@@ -391,28 +801,40 @@ pub fn recommend_peer_with_excludes(
             .unwrap_or(0)
             .max(0) as usize;
 
-        let tier_model = match tier {
-            "fast" => peer_cfg
-                .tiers
-                .fast
-                .clone()
-                .unwrap_or_else(|| peer_cfg.model.clone()),
-            "premium" => peer_cfg
-                .tiers
-                .premium
-                .clone()
-                .unwrap_or_else(|| peer_cfg.model.clone()),
-            _ => peer_cfg
-                .tiers
-                .standard
-                .clone()
-                .unwrap_or_else(|| peer_cfg.model.clone()),
+        let tier_supported = peer_cfg.supports_tier(tier);
+        let tier_model = if !tier_supported {
+            "-".to_string()
+        } else {
+            match tier {
+                "fast" => peer_cfg
+                    .tiers
+                    .fast
+                    .clone()
+                    .unwrap_or_else(|| peer_cfg.model.clone()),
+                "premium" => peer_cfg
+                    .tiers
+                    .premium
+                    .clone()
+                    .unwrap_or_else(|| peer_cfg.model.clone()),
+                _ => peer_cfg
+                    .tiers
+                    .standard
+                    .clone()
+                    .unwrap_or_else(|| peer_cfg.model.clone()),
+            }
         };
 
         let mut eligible = true;
         let mut reasons = Vec::new();
 
         // Hard exclusions
+        if !tier_supported {
+            eligible = false;
+            reasons.push(format!(
+                "UNSUPPORTED TIER '{tier}' (supports: {})",
+                peer_cfg.effective_supported_tiers().join(", ")
+            ));
+        }
         if exclude_peers.iter().any(|e| e == peer_id) {
             eligible = false;
             reasons.push("EXCLUDED (author/excluded peer)".to_string());
@@ -1341,6 +1763,8 @@ pub struct PokeStalledItem {
     pub id: i64,
     pub priority: String,
     pub kind: String,
+    #[serde(default)]
+    pub tier: String,
     pub owner_peer: Option<String>,
     pub milestone_title: Option<String>,
     pub is_active_milestone: bool,
@@ -2037,11 +2461,22 @@ pub fn check_cross_claim_eligibility(
 }
 
 /// Per-peer eligibility for an `open` candidate:
+/// - enforces peer `supported_tiers` capability restriction;
 /// - respects explicit `pin:<peer|vendor>` labels;
 /// - excludes items where another peer currently has an active worktree checked out;
 /// - allows unowned, own, donor-owned, AND unstarted other-peer items (`cross_claimable`,
 ///   untouched >= 30m with 0 live jobs/subagents/worktrees).
-fn candidate_eligible_for_peer(c: &PokeCandidateItem, target_peer: &str, target_vendor: &str) -> bool {
+fn candidate_eligible_for_peer(
+    ws: &Workspace,
+    c: &PokeCandidateItem,
+    target_peer: &str,
+    target_vendor: &str,
+) -> bool {
+    if let Some(pcfg) = ws.config.peers.get(target_peer) {
+        if !pcfg.supports_tier(&c.tier) {
+            return false;
+        }
+    }
     if let Some(ref pin) = c.pinned_target {
         if !item_matches_peer_pin(pin, target_peer, target_vendor) {
             return false;
@@ -2057,14 +2492,27 @@ fn candidate_eligible_for_peer(c: &PokeCandidateItem, target_peer: &str, target_
 }
 
 /// Per-peer eligibility for a stalled `in_progress` item:
-/// - own / unowned items appear if `own_stalled`;
-/// - another peer's idle `in_progress` item appears if `cross_claimable` (0 live work/worktrees,
-///   idle >= 60m or >= 30m for donor) and not pinned away from `target_peer`.
-fn stalled_eligible_for_peer(s: &PokeStalledItem, target_peer: &str, target_vendor: &str) -> bool {
-    if s.owner_peer.is_none() || s.owner_peer.as_deref() == Some(target_peer) {
+/// - own items appear if `own_stalled` (even if config later changed tiers so owned work isn't lost);
+/// - unowned / other-peer cross-claimable items must match `supported_tiers` and not be pinned away.
+fn stalled_eligible_for_peer(
+    ws: &Workspace,
+    s: &PokeStalledItem,
+    target_peer: &str,
+    target_vendor: &str,
+) -> bool {
+    let tier_ok = s.tier.is_empty()
+        || ws
+            .config
+            .peers
+            .get(target_peer)
+            .is_none_or(|p| p.supports_tier(&s.tier));
+    if s.owner_peer.as_deref() == Some(target_peer) {
         return s.own_stalled;
     }
-    if !s.cross_claimable {
+    if s.owner_peer.is_none() {
+        return s.own_stalled && tier_ok;
+    }
+    if !s.cross_claimable || !tier_ok {
         return false;
     }
     if let Some(ref pin) = s.pinned_target {
@@ -2085,15 +2533,16 @@ pub fn list_claimable_items_for_peer(
     now: DateTime<Utc>,
     milestone_filter: Option<&str>,
 ) -> Result<Vec<ClaimableWorkItem>> {
+    if let Ok(rec) = tmux::get_peer_record(conn, peer_id) {
+        if rec.schedule_state != "active" {
+            return Ok(Vec::new());
+        }
+    }
     let budget = usage::compute_budget_report(ws, conn)?;
     let conserve_below = ws.config.budget.conserve_below_pct;
     let hw_avail = live_hardware_availability(ws, conn);
-    let peer_vendor = ws
-        .config
-        .peers
-        .get(peer_id)
-        .map(|p| p.vendor.as_str())
-        .unwrap_or("");
+    let peer_cfg = ws.config.peers.get(peer_id);
+    let peer_vendor = peer_cfg.map(|p| p.vendor.as_str()).unwrap_or("");
 
     let mut donor_peers: std::collections::HashSet<String> = std::collections::HashSet::new();
     for pb in &budget.peers {
@@ -2173,6 +2622,9 @@ pub fn list_claimable_items_for_peer(
     let mut out = Vec::new();
     for (id, status, priority, kind, tier, owner_peer, labels, title, milestone_id, updated_at, worktree_path) in rows {
         if item_is_held(&labels) || item_has_live_work(conn, id) {
+            continue;
+        }
+        if peer_cfg.is_some_and(|p| !p.supports_tier(&tier)) {
             continue;
         }
         let milestone_title = milestone_id
@@ -2885,9 +3337,15 @@ fn build_scheduling_poke_plan_inner(
     let mut peers = Vec::new();
     for b in peer_bases {
         let watched_items = crate::watch::armed_watched_item_ids_for_peer_at(conn, &b.peer_id, now);
+        let peer_cfg = ws.config.peers.get(&b.peer_id);
+        let tier_restricted = peer_cfg.is_some_and(|p| p.is_tier_restricted());
+        let eligible_open_count = raw_candidates
+            .iter()
+            .filter(|c| candidate_eligible_for_peer(ws, c, &b.peer_id, &b.vendor))
+            .count();
         let unwatched_ready_count = raw_candidates
             .iter()
-            .filter(|c| candidate_eligible_for_peer(c, &b.peer_id, &b.vendor))
+            .filter(|c| candidate_eligible_for_peer(ws, c, &b.peer_id, &b.vendor))
             .filter(|c| !watched_items.contains(&c.id))
             .count();
 
@@ -2906,9 +3364,13 @@ fn build_scheduling_poke_plan_inner(
             && b.routing_status == "FULL"
             && !watch_covered;
 
+        let tier_backlog_empty =
+            tier_restricted && eligible_open_count == 0 && b.in_progress_items == 0;
+
         let is_surplus = b.ineligible_reason.is_none()
             && !b.is_donor
             && !watch_covered
+            && !tier_backlog_empty
             && b.live_exec < b.eff_max_wip
             && (b.will_outlast_reset
                 || b.override_burn_down
@@ -3159,7 +3621,7 @@ fn build_scheduling_poke_plan_inner(
     let mut stale_landed_items = Vec::new();
     {
         let mut sstmt = conn.prepare(
-            "SELECT i.id, i.priority, i.kind, i.owner_peer, i.labels, i.title, i.body, i.milestone_id, i.updated_at, i.worktree_path
+            "SELECT i.id, i.priority, i.kind, i.tier, i.owner_peer, i.labels, i.title, i.body, i.milestone_id, i.updated_at, i.worktree_path
              FROM items i
              LEFT JOIN milestones m ON m.id = i.milestone_id
              WHERE i.status = 'in_progress'
@@ -3172,19 +3634,20 @@ fn build_scheduling_poke_plan_inner(
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
                     r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?,
-                    r.get::<_, Option<i64>>(7)?,
-                    r.get::<_, String>(8)?,
-                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, Option<String>>(10)?,
                 ))
             })?
             .filter_map(|r| r.ok())
             .collect::<Vec<_>>();
 
-        for (id, priority, item_kind, owner_peer, labels, title, body, milestone_id, updated_at, worktree_path) in srows {
+        for (id, priority, item_kind, item_tier, owner_peer, labels, title, body, milestone_id, updated_at, worktree_path) in srows {
             if item_is_held(&labels) || item_has_live_work(conn, id) {
                 continue;
             }
@@ -3285,6 +3748,7 @@ fn build_scheduling_poke_plan_inner(
                 id,
                 priority,
                 kind: item_kind,
+                tier: item_tier,
                 owner_peer,
                 milestone_title,
                 is_active_milestone,
@@ -3558,7 +4022,7 @@ fn render_compact_work_shortlist(
         .iter()
         .filter(|s| !watched_items.contains(&s.id))
         .filter(|s| match target_peer {
-            Some(tp) => stalled_eligible_for_peer(s, tp, target_vendor),
+            Some(tp) => stalled_eligible_for_peer(ws, s, tp, target_vendor),
             None => s.own_stalled || s.cross_claimable,
         })
         .collect();
@@ -3678,7 +4142,7 @@ fn render_compact_work_shortlist(
         .candidates
         .iter()
         .filter(|c| match target_peer {
-            Some(tp) => candidate_eligible_for_peer(c, tp, target_vendor),
+            Some(tp) => candidate_eligible_for_peer(ws, c, tp, target_vendor),
             None => true,
         })
         .collect();
@@ -4194,6 +4658,19 @@ fn render_scheduling_poke_text(
                         ));
                     }
                     body.push_str("- **Launch 1–3 fresh end-to-end engineering workers:** pick independent, mergeable work from the highlights below **or consult the full issue list** (`peerswarm item list --claimable` / `--status open`) — don't stop at the 4 lines below.\n");
+                    if ws
+                        .config
+                        .peers
+                        .get(&p.peer_id)
+                        .is_some_and(|cfg| cfg.is_tier_restricted())
+                    {
+                        let tiers = ws.config.peers[&p.peer_id]
+                            .effective_supported_tiers()
+                            .join(", ");
+                        body.push_str(&format!(
+                            "- **TIER-RESTRICTED (`[{tiers}]` only):** ONLY claim or spawn work on `tier={tiers}` items. Never claim `standard` or `premium` tickets.\n"
+                        ));
+                    }
                     body.push_str("- **Cross-claim unstarted items freely:** claim unpinned idle `open` (>=30m or donor) or idle `in_progress` (>=60m, 0 live jobs/subagents/worktrees) via `peerswarm item claim <ID>` (guarded automatically; notifies prior owner).\n");
                     body.push_str("- **Idle + watch only if the open backlog is blocked:** **It is 100% okay to launch 0 new workers** *only* when no clean unblocked work exists across the open issue list — register `peerswarm watch add --on <trigger> [--item ID] --reason \"...\"` instead of parking blocked tickets while ready work is open.\n");
                 }
@@ -4445,7 +4922,7 @@ fn build_soft_pacing_hint_inner(
     let mut stalled_src: Vec<&PokeStalledItem> = plan
         .stalled_in_progress
         .iter()
-        .filter(|s| !watched_items.contains(&s.id) && stalled_eligible_for_peer(s, peer_id, &peer_cfg.vendor))
+        .filter(|s| !watched_items.contains(&s.id) && stalled_eligible_for_peer(ws, s, peer_id, &peer_cfg.vendor))
         .collect();
     stalled_src.sort_by(|a, b| {
         let a_passed = item_recently_passed(&history, a.id, &a.activity_fp);
@@ -4491,7 +4968,7 @@ fn build_soft_pacing_hint_inner(
     let all_cand_src: Vec<&PokeCandidateItem> = plan
         .candidates
         .iter()
-        .filter(|c| candidate_eligible_for_peer(c, peer_id, &peer_cfg.vendor))
+        .filter(|c| candidate_eligible_for_peer(ws, c, peer_id, &peer_cfg.vendor))
         .collect();
     let unwatched_cand_src: Vec<&PokeCandidateItem> = all_cand_src
         .iter()
@@ -4588,7 +5065,7 @@ fn build_soft_pacing_hint_inner(
 
     let wip_saturated_idle =
         peer_snap.in_progress_items >= peer_snap.max_wip && peer_snap.live_exec < peer_snap.max_wip;
-    let guidance = if wip_saturated_idle {
+    let mut guidance = if wip_saturated_idle {
         format!(
             "WIP slots are full ({}/{}) with only {} live worker(s)/job(s) — park paused/watch-waiting/slice-landed `in_progress` items back to `open` (`peerswarm item update <ID> --status open`, keeps owner/watches) to free slots, then launch 1–3 clean single-ticket workers from picks below or `peerswarm item list --claimable` (no synthetic CPU/SEAL busywork).",
             peer_snap.in_progress_items, peer_snap.max_wip, peer_snap.live_exec
@@ -4598,6 +5075,12 @@ fn build_soft_pacing_hint_inner(
     } else {
         "Launch 1–3 clean, single-ticket workers from picks below or `peerswarm item list --claimable` (cross-claiming unstarted/idle items is allowed; park watch-waiting `in_progress` items back to `open` to keep WIP slots free) — only stay idle + register `peerswarm watch add` if no clean unblocked work exists across the open backlog (no synthetic CPU/SEAL busywork).".to_string()
     };
+    if peer_cfg.is_tier_restricted() {
+        guidance.push_str(&format!(
+            " TIER-RESTRICTED ([{}] only): ONLY claim items matching your supported tiers.",
+            peer_cfg.effective_supported_tiers().join(", ")
+        ));
+    }
 
     Ok(Some(SoftPacingHint {
         peer_id: peer_id.to_string(),
@@ -5424,6 +5907,14 @@ fn maybe_send_master_backlog_starved_alert(
     if !strong_surplus || peer_snap.running_subagents > 0 {
         return Ok(false);
     }
+    if ws
+        .config
+        .peers
+        .get(starved_peer)
+        .is_some_and(|p| p.is_tier_restricted())
+    {
+        return Ok(false);
+    }
     let peer_vendor = ws
         .config
         .peers
@@ -5434,7 +5925,7 @@ fn maybe_send_master_backlog_starved_alert(
         .candidates
         .iter()
         .filter(|c| {
-            candidate_eligible_for_peer(c, starved_peer, peer_vendor)
+            candidate_eligible_for_peer(ws, c, starved_peer, peer_vendor)
                 && item_recently_passed(pre_dispatch_history, c.id, &c.activity_fp).is_none()
         })
         .count();
@@ -7532,6 +8023,7 @@ plan_usd = 500
             role: "coordinator".to_string(),
             cli: cli.to_string(),
             model: if cli == "codex" { "gpt-6.2-sol" } else { "opus" }.to_string(),
+            supported_tiers: vec!["fast".to_string(), "standard".to_string(), "premium".to_string()],
             active_account_id: Some("default".to_string()),
             desired_state: "running".to_string(),
             schedule_state: "active".to_string(),
@@ -9973,5 +10465,310 @@ plan_usd = 200
 
             crate::usage::invalidate_budget_cache();
         });
+    }
+
+    #[test]
+    fn test_supported_tiers_gating_across_schedule_steward_claimable_and_pokes() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        std::fs::write(
+            repo.join("peerswarm.toml"),
+            r#"
+[project]
+name = "tier-gate-test"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[peers.agy.tiers]
+fast = "gemini-4-helium-high"
+standard = "gemini-4-neon-xhigh"
+premium = "gemini-4-hydrogen-tiered-xhigh"
+
+[peers.grok]
+cli = "grok"
+vendor = "xai"
+model = "grok-4.7"
+effort = "xhigh"
+supported_tiers = ["fast"]
+
+[peers.grok.tiers]
+fast = "grok-4.7 (xhigh)"
+"#,
+        )
+        .unwrap();
+        let ws = Workspace::load_from_root(repo.to_path_buf()).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let t0 = DateTime::parse_from_rfc3339("2026-12-22T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let now_s = t0.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset_s = (t0 + chrono::Duration::hours(100))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute(
+            "UPDATE peers SET desired_state='running', schedule_state='active', status='idle', breaker_state='closed'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO accounts (peer_id, account_id, is_active, weekly_remaining_pct, weekly_resets_at, last_checked_at)
+             VALUES ('agy', 'default', 1, 20.0, ?1, ?2), ('grok', 'default', 1, 95.0, ?1, ?2)",
+            params![reset_s, now_s],
+        )
+        .unwrap();
+
+        // 1. `recommend_peer_with_excludes` excludes fast-only grok on standard/premium, includes on fast.
+        let std_adv = recommend_peer_with_excludes(&ws, &conn, "task", "standard", None, true, &[]).unwrap();
+        let grok_std = std_adv.candidates.iter().find(|c| c.peer_id == "grok").unwrap();
+        assert!(!grok_std.eligible, "grok must be ineligible for standard tier");
+        assert_eq!(grok_std.tier_model, "-");
+        assert!(grok_std.reasons.iter().any(|r| r.contains("UNSUPPORTED TIER 'standard'")));
+        assert_eq!(std_adv.recommended_peer.as_deref(), Some("agy"));
+
+        let prem_adv = recommend_peer_with_excludes(&ws, &conn, "task", "premium", None, true, &[]).unwrap();
+        assert!(!prem_adv.candidates.iter().find(|c| c.peer_id == "grok").unwrap().eligible);
+
+        let fast_adv = recommend_peer_with_excludes(&ws, &conn, "task", "fast", None, true, &[]).unwrap();
+        let grok_fast = fast_adv.candidates.iter().find(|c| c.peer_id == "grok").unwrap();
+        assert!(grok_fast.eligible, "grok must be eligible for fast tier");
+        assert_eq!(grok_fast.tier_model, "grok-4.7 (xhigh)");
+
+        // 2. Duty steward skips fast-only grok even when agy is excluded.
+        let steward = select_duty_steward(&ws, &conn, &["agy"]).unwrap();
+        assert_eq!(steward.peer_id, "agy", "fast-only peer must not become duty steward");
+
+        // 3. `list_claimable_items_for_peer` and pacing pokes respect supported_tiers.
+        let std_item = crate::pm::create_item(
+            &conn,
+            crate::pm::CreateItemInput {
+                title: "Standard feature",
+                body: "",
+                kind: "feature",
+                priority: "p1",
+                tier: "standard",
+                milestone: None,
+                parent_id: None,
+                owner_peer: None,
+                created_by: "operator",
+                branch: None,
+                labels: "",
+                gh_issue_number: None,
+                gh_pr_number: None,
+            },
+        )
+        .unwrap();
+
+        let claimable_before = list_claimable_items_for_peer(&ws, &conn, "grok", t0, None).unwrap();
+        assert!(claimable_before.is_empty(), "grok must see 0 claimable items when only standard items exist");
+
+        let plan_no_fast =
+            build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, t0, None)
+                .unwrap();
+        assert!(
+            !plan_no_fast.surplus_peers.iter().any(|p| p == "grok"),
+            "fast-only grok must not be treated as surplus when 0 fast items exist"
+        );
+
+        let fast_item = crate::pm::create_item(
+            &conn,
+            crate::pm::CreateItemInput {
+                title: "Fast doc cleanup",
+                body: "",
+                kind: "task",
+                priority: "p2",
+                tier: "fast",
+                milestone: None,
+                parent_id: None,
+                owner_peer: None,
+                created_by: "operator",
+                branch: None,
+                labels: "",
+                gh_issue_number: None,
+                gh_pr_number: None,
+            },
+        )
+        .unwrap();
+
+        let claimable_after = list_claimable_items_for_peer(&ws, &conn, "grok", t0, None).unwrap();
+        assert_eq!(claimable_after.len(), 1);
+        assert_eq!(claimable_after[0].id, fast_item.id);
+        assert_ne!(claimable_after[0].id, std_item.id);
+
+        let plan_with_fast =
+            build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, t0, None)
+                .unwrap();
+        assert_eq!(plan_with_fast.selector_peer.as_deref(), Some("grok"));
+        assert!(plan_with_fast.body.contains("TIER-RESTRICTED"), "{}", plan_with_fast.body);
+        assert!(plan_with_fast.body.contains(&format!("#{}", fast_item.id)), "{}", plan_with_fast.body);
+        assert!(!plan_with_fast.body.contains(&format!("#{}", std_item.id)), "{}", plan_with_fast.body);
+    }
+
+    #[test]
+    fn test_drain_status_winddown_poke_and_completion_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        std::fs::write(
+            repo.join("peerswarm.toml"),
+            r#"
+[project]
+name = "drain-test"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[peers.grok]
+cli = "grok"
+vendor = "xai"
+model = "grok-4.7"
+"#,
+        )
+        .unwrap();
+        let ws = Workspace::load_from_root(repo.to_path_buf()).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let t0 = DateTime::parse_from_rfc3339("2026-12-22T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let now_s = t0.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute(
+            "UPDATE peers SET desired_state='running', schedule_state='active', status='idle', breaker_state='closed'",
+            [],
+        )
+        .unwrap();
+
+        let owned = crate::pm::create_item(
+            &conn,
+            crate::pm::CreateItemInput {
+                title: "In-flight ticket",
+                body: "",
+                kind: "task",
+                priority: "p1",
+                tier: "fast",
+                milestone: None,
+                parent_id: None,
+                owner_peer: Some("grok"),
+                created_by: "operator",
+                branch: Some("work/grok/inflight"),
+                labels: "",
+                gh_issue_number: None,
+                gh_pr_number: None,
+            },
+        )
+        .unwrap();
+        crate::pm::claim_item(&conn, owned.id, "grok").unwrap();
+
+        let unowned = crate::pm::create_item(
+            &conn,
+            crate::pm::CreateItemInput {
+                title: "New ticket",
+                body: "",
+                kind: "task",
+                priority: "p2",
+                tier: "fast",
+                milestone: None,
+                parent_id: None,
+                owner_peer: None,
+                created_by: "operator",
+                branch: None,
+                labels: "",
+                gh_issue_number: None,
+                gh_pr_number: None,
+            },
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO subagents (id, peer_id, parent_session_id, name, role, model, brief, status, started_at, last_seen_at)
+             VALUES ('grok:pane:inflight', 'grok', 'live-pane', 'In-flight worker', 'subagent', 'gemini-helium', '', 'running', ?1, ?1)",
+            params![now_s],
+        )
+        .unwrap();
+
+        set_schedule_state(&ws, &conn, "grok", "draining", Some("switching to fast-only")).unwrap();
+
+        // 1. Draining peer cannot claim new items without --force, and sees 0 claimable items.
+        assert!(crate::pm::claim_item(&conn, unowned.id, "grok").is_err());
+        assert!(list_claimable_items_for_peer(&ws, &conn, "grok", t0, None)
+            .unwrap()
+            .is_empty());
+
+        // 2. Initial wind-down poke reports active owned item + running subagent and sends DRAIN mail.
+        let st = send_drain_winddown_poke_at(
+            &ws,
+            &conn,
+            "grok",
+            Some("switching to fast-only"),
+            true,
+            t0,
+        )
+        .unwrap();
+        assert!(!st.is_drained);
+        assert_eq!(st.owned_active_items.len(), 1);
+        assert_eq!(st.running_subagents, 1);
+
+        let drain_mail_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE to_peer = 'grok' AND subject LIKE 'DRAIN %'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(drain_mail_count, 1);
+
+        // 3. Periodic evaluator does NOT stack duplicate unread DRAIN pokes.
+        let actions_dup = evaluate_drain_winddown_pokes_at(&ws, &conn, t0 + chrono::Duration::hours(2)).unwrap();
+        assert_eq!(actions_dup, 0);
+
+        // 4. Once owned item is released and subagent finishes, evaluator emits one-time peer.drained + operator chat.
+        crate::pm::update_item(
+            &conn,
+            owned.id,
+            crate::pm::UpdateItemInput {
+                status: Some("open"),
+                owner_peer: Some("none"),
+                actor: "grok",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE subagents SET status = 'completed', ended_at = ?1 WHERE id = 'grok:pane:inflight'",
+            params![now_s],
+        )
+        .unwrap();
+
+        // An approved merge submitted by grok (waiting on master to land) must NOT block drain,
+        // whereas a pending merge submitted by grok DOES block drain until approved/merged.
+        conn.execute(
+            "INSERT INTO merges (item_id, branch, base_branch, submitted_by, status, review_tier, summary, created_at, updated_at)
+             VALUES (?1, 'work/grok/approved', 'dev', 'grok', 'approved', 'standard', 'approved merge', ?2, ?2)",
+            params![owned.id, now_s],
+        )
+        .unwrap();
+
+        let st_clear = compute_peer_drain_status(&conn, "grok").unwrap();
+        assert!(st_clear.is_drained, "approved merge waiting on master must not block drain");
+        assert!(st_clear.open_merges.is_empty());
+
+        let actions_done = evaluate_drain_winddown_pokes_at(&ws, &conn, t0 + chrono::Duration::minutes(30)).unwrap();
+        assert_eq!(actions_done, 1);
+        let actions_done_again = evaluate_drain_winddown_pokes_at(&ws, &conn, t0 + chrono::Duration::minutes(60)).unwrap();
+        assert_eq!(actions_done_again, 0, "peer.drained notice must fire only once per drain cycle");
+
+        let op_chat_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE from_peer = 'grok' AND to_peer = 'operator' AND kind = 'chat' AND subject LIKE '%fully drained%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(op_chat_count, 1);
     }
 }

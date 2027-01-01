@@ -3751,6 +3751,11 @@ function segbarFit(bar, name, chosen) { // bring the chosen segment into view on
   if (!bar._more) { bar._more = true; bar.addEventListener('scroll', more, { passive: true }); }
   more();
 }
+function tierTag(p) {
+  const t = Array.isArray(p?.supported_tiers) ? p.supported_tiers : [];
+  if (!t.length || t.length >= 3) return '';
+  return tag(`${t.join('/')} only`, 'info');
+}
 function peerRow(p) {
   const d = peerData(p.id), a = peerActivity(p.id), b = d.budget;
   const rem = b?.aggregate_remaining_pct;
@@ -3762,7 +3767,7 @@ function peerRow(p) {
   if (p.unacked_count) bits.push(`${p.unacked_count} unread`);
   return `<div class="xp-h" role="button" tabindex="0" data-act="peer" data-id="${esc(p.id)}" style="box-shadow:inset 4px 0 0 ${pvar(p.id)}">
     <div class="xp-main">
-      <div class="meta nowrap"><b class="t1" style="letter-spacing:.03em">${esc(p.id.toUpperCase())}</b>${p.role === 'master' ? tag('master', 'info') : ''}${statusPill(p)}
+      <div class="meta nowrap"><b class="t1" style="letter-spacing:.03em">${esc(p.id.toUpperCase())}</b>${p.role === 'master' ? tag('master', 'info') : ''}${tierTag(p)}${statusPill(p)}
         <span class="spacer"></span>${rem != null ? `<span class="num" style="color:var(--tx2);font-weight:650">${pct(rem)} left</span>` : ''}</div>
       <div class="t2 clamp2">${a.html || mdLine(a.text, C1)} ${a.sm ? aiTag(a.sm) : ''}</div>
       <div class="t3 dots">${bits.join(' · ')}</div>
@@ -6001,6 +6006,29 @@ async function budgetRefresh(peer, accountId = '') {
 }
 let BURST_PEER = '';
 const BUDGET_OV_BUSY = Object.create(null);
+const PEER_SCHED_BUSY = Object.create(null);
+async function peerSetSchedule(peer, state) {
+  if (!peer || !state || PEER_SCHED_BUSY[peer]) return;
+  PEER_SCHED_BUSY[peer] = true;
+  if (PEER_OPEN === peer) renderPeer();
+  try {
+    const reason = state === 'active' ? '' : (state === 'draining' ? 'Drained from dashboard' : 'Paused from dashboard');
+    const out = await operatorPost('/api/operator/peer-schedule', { peer_id: peer, state, reason });
+    if (state === 'draining') {
+      const ds = out && out.drain_status;
+      if (ds && ds.is_drained) toast(`${peer} is draining (already clear of owned work)`);
+      else if (ds) toast(`Draining ${peer} — wind-down sent (${(ds.owned_active_items || []).length} item, ${ds.running_subagents || 0} subagent, ${(ds.running_jobs || []).length} job)`);
+      else toast(`Draining ${peer}`);
+    } else if (state === 'paused') {
+      toast(`Paused scheduling for ${peer}`);
+    } else {
+      toast(`Resumed scheduling for ${peer}`);
+    }
+    if (typeof refreshSnapshot === 'function') refreshSnapshot().catch(() => {});
+  } catch {}
+  PEER_SCHED_BUSY[peer] = false;
+  if (PEER_OPEN === peer) renderPeer();
+}
 async function budgetSetOverride(peer, on) {
   if (!peer || BUDGET_OV_BUSY[peer]) return;
   BUDGET_OV_BUSY[peer] = true; budgetDraw();
@@ -6461,11 +6489,30 @@ function renderPeer() {
   const peerBarHtml = bar.multi
     ? meterStacked(bar.activePct, bar.standbyPct, peerBarCol, bar.idealPct, true, bar.tip)
     : meter(bar.totalPct, peerBarCol, bar.idealPct, true);
+  const schedState = p.schedule_state || 'active';
+  const schedBusy = !!PEER_SCHED_BUSY[id];
+  const schedBtns = cap('peer.schedule') ? (
+    schedState === 'active'
+      ? `<button class="btn ghost" data-act="peer-schedule" data-id="${esc(id)}" data-state="draining"${schedBusy ? ' disabled' : ''}>Drain</button><button class="btn ghost" data-act="peer-schedule" data-id="${esc(id)}" data-state="paused"${schedBusy ? ' disabled' : ''}>Pause</button>`
+      : schedState === 'draining'
+        ? `<button class="btn" style="border-color:var(--good);color:var(--good)" data-act="peer-schedule" data-id="${esc(id)}" data-state="active"${schedBusy ? ' disabled' : ''}>Resume</button><button class="btn ghost" data-act="peer-schedule" data-id="${esc(id)}" data-state="paused"${schedBusy ? ' disabled' : ''}>Pause</button>`
+        : `<button class="btn" style="border-color:var(--good);color:var(--good)" data-act="peer-schedule" data-id="${esc(id)}" data-state="active"${schedBusy ? ' disabled' : ''}>Resume</button><button class="btn ghost" data-act="peer-schedule" data-id="${esc(id)}" data-state="draining"${schedBusy ? ' disabled' : ''}>Drain</button>`
+  ) : '';
+  const drainSummary = schedState === 'draining'
+    ? (() => {
+        const remItems = (SNAP.items || []).filter(i => i.owner_peer === id && !['done', 'cancelled'].includes(i.status)).length;
+        const remSubs = d.subsRunning.length, remJobs = d.jobsRunning.length;
+        const remMerges = d.merges.filter(m => m.claimed_by === id || (m.submitted_by === id && m.status !== 'approved')).length;
+        const clear = remItems === 0 && remSubs === 0 && remJobs === 0 && remMerges === 0;
+        const note = p.schedule_note ? ` · ${esc(p.schedule_note)}` : '';
+        return `<div class="t3" style="margin-top:6px;color:var(--warn)">${clear ? 'Drained — 0 owned items, 0 subagents, 0 jobs, 0 merges' : `Draining: ${remItems} item${remItems === 1 ? '' : 's'}, ${remSubs} subagent${remSubs === 1 ? '' : 's'}, ${remJobs} job${remJobs === 1 ? '' : 's'}, ${remMerges} merge${remMerges === 1 ? '' : 's'} remaining`}${note}</div>`;
+      })()
+    : '';
   put('peerHead', `<section class="card hero" style="--pc:${col}">
-    <div class="hero-top"><h3><i></i>${esc(id.toUpperCase())}</h3>${statusPill(p)}${p.role === 'master' ? tag('master', 'info') : ''}<span class="spacer"></span><span class="t3">heartbeat ${agoWords(p.last_heartbeat_at)}</span></div>
-    <div class="meta nowrap"><span class="clamp1" style="min-width:0">${esc(p.model)}${b && b.accounts && b.accounts.length > 1 ? ' · ' + esc(b.active_account_id) : ''}</span><span style="flex:1;min-width:40px">${peerBarHtml}</span><b class="num" style="color:var(--tx);flex:none">${bar.said}</b></div>
+    <div class="hero-top"><h3><i></i>${esc(id.toUpperCase())}</h3>${statusPill(p)}${p.role === 'master' ? tag('master', 'info') : ''}${tierTag(p)}<span class="spacer"></span><span class="t3">heartbeat ${agoWords(p.last_heartbeat_at)}</span></div>
+    <div class="meta nowrap"><span class="clamp1" style="min-width:0">${esc(p.model)}${b && b.accounts && b.accounts.length > 1 ? ' · ' + esc(b.active_account_id) : ''}</span><span style="flex:1;min-width:40px">${peerBarHtml}</span><b class="num" style="color:var(--tx);flex:none">${bar.said}</b></div>${drainSummary}
     <div class="acts"><button class="btn primary" data-act="chat" data-id="${esc(id)}"><svg class="ic"><use href="#i-mail"/></svg>Message${unread ? ` (${unread})` : ''}</button>
-      <button class="btn" data-act="peer-console" data-id="${esc(id)}">Console</button></div>
+      <button class="btn" data-act="peer-console" data-id="${esc(id)}">Console</button>${schedBtns}</div>
   </section>`);
   $('peerHead').hidden = sess; $('peerOverview').hidden = sess; $('peerSession').hidden = !sess;
   const sk = sess ? sessKey(id) : '';
@@ -6508,6 +6555,7 @@ function peerPane(seg, id, p, d, a, b, rem) {
       <dt>Restarts</dt><dd>${p.restart_count}${p.last_restart_at ? ' · last ' + agoWords(p.last_restart_at) : ''}</dd>
       <dt>Nudges</dt><dd>${p.nudge_count}${p.last_nudge_at ? ' · last ' + agoWords(p.last_nudge_at) : ''}</dd>
       <dt>Schedule</dt><dd>${esc(p.schedule_state || 'active')}${p.schedule_note ? ' · ' + esc(p.schedule_note) : ''}</dd>
+      ${Array.isArray(p.supported_tiers) && p.supported_tiers.length ? `<dt>Tiers</dt><dd>${esc(p.supported_tiers.join(', '))}</dd>` : ''}
       <dt>Breaker</dt><dd>${esc(p.breaker_state || 'closed')}${p.breaker_reason ? ' · ' + esc(p.breaker_reason) : ''}</dd></dl></div></section>`;
 }
 // Swipe left or right in the coordinator view to move between coordinators.
@@ -13318,6 +13366,7 @@ const ACT = {
   'openrouter-refresh'() { refreshOpenRouterUsage(); },
   'budget-refresh'(d) { budgetRefresh(d.id, d.acct || ''); },
   'budget-override'(d) { budgetSetOverride(d.id, d.on === '1'); },
+  'peer-schedule'(d) { peerSetSchedule(d.id, d.state); },
   'budget-burst'(d) { openBurstDialog(d.id); },
   'burst-confirm'() { confirmBurst(); },
   'burn-unit'() { UI.burnUnit = (UI.burnUnit || 'usd') === 'tok' ? 'usd' : 'tok'; saveUI(); renderChrome(); renderBudget(); if (PEER_OPEN && PEER_MODE === 'overview') renderPeer(); if (SHEETS.includes('statusSheet')) renderStatus(); },

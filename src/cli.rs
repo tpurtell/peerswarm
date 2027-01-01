@@ -654,6 +654,9 @@ pub enum MailCmd {
         /// Do not auto-nudge an idle recipient via tmux
         #[arg(long)]
         no_nudge: bool,
+        /// Explicitly allow sending non-reply mail to a draining or paused peer (for urgent, time-limited wind-down/handoff coordination)
+        #[arg(long)]
+        allow_draining: bool,
     },
     /// Show incoming messages for a peer
     Inbox {
@@ -754,6 +757,9 @@ pub enum ItemCmd {
         body_file: Option<PathBuf>,
         #[arg(long)]
         gh_issue: Option<i64>,
+        /// Override draining/paused or unsupported-tier assignment guard on `--owner`
+        #[arg(long)]
+        force: bool,
     },
     /// List work items (defaults to open/active items)
     List {
@@ -812,6 +818,9 @@ pub enum ItemCmd {
         gh_pr: Option<i64>,
         #[arg(long)]
         actor: Option<String>,
+        /// Override draining/paused or unsupported-tier assignment guard when changing `--owner`
+        #[arg(long)]
+        force: bool,
     },
     /// Claim an item for a peer (sets owner & status=in_progress; guards live other-peer work unless --force)
     Claim {

@@ -496,12 +496,34 @@ pub fn run(cli: Cli) -> Result<i32> {
                 );
                 println!("Your worktree: {}", snap.worktree);
                 println!("Shared caches: {}", snap.caches_dir);
+                let fast_label = if peer_cfg.supports_tier("fast") {
+                    peer_cfg.tiers.fast.as_deref().unwrap_or(&peer_cfg.model)
+                } else {
+                    "-"
+                };
+                let std_label = if peer_cfg.supports_tier("standard") {
+                    peer_cfg.tiers.standard.as_deref().unwrap_or(&peer_cfg.model)
+                } else {
+                    "-"
+                };
+                let prem_label = if peer_cfg.supports_tier("premium") {
+                    peer_cfg.tiers.premium.as_deref().unwrap_or(&peer_cfg.model)
+                } else {
+                    "-"
+                };
                 println!(
                     "Your subagent tiers: fast={} | standard={} | premium={} (pick purely by task fit — NEVER downgrade model tier based on remaining quota)",
-                    peer_cfg.tiers.fast.as_deref().unwrap_or("-"),
-                    peer_cfg.tiers.standard.as_deref().unwrap_or(&peer_cfg.model),
-                    peer_cfg.tiers.premium.as_deref().unwrap_or(&peer_cfg.model),
+                    fast_label,
+                    std_label,
+                    prem_label,
                 );
+                if peer_cfg.is_tier_restricted() {
+                    let allowed = peer_cfg.effective_supported_tiers().join(", ");
+                    println!(
+                        "  TIER CAPABILITY RESTRICTION: You are configured ONLY for tier(s): [{}]. Do NOT claim or take standard/premium work outside your supported tiers.",
+                        allowed
+                    );
+                }
                 if peer_cfg.cli == "agy" {
                     println!(
                         "  Agy invoke_subagent mapping: Model=\"inherit\" (default) -> {} | Model=\"pro\" -> gemini-4-hydrogen-tiered-xhigh",
@@ -725,6 +747,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                             role: r.role,
                             cli: cfg.cli.clone(),
                             model: cfg.model.clone(),
+                            supported_tiers: cfg.effective_supported_tiers(),
                             active_account_id: r.active_account_id,
                             desired_state: r.desired_state,
                             schedule_state: r.schedule_state,
@@ -1075,10 +1098,36 @@ pub fn run(cli: Cli) -> Result<i32> {
                 }
                 PeerCmd::Drain { peer, reason } => {
                     schedule::set_schedule_state(&ws, &conn, &peer, "draining", reason.as_deref())?;
+                    let drain_status = schedule::send_drain_winddown_poke(
+                        &ws,
+                        &conn,
+                        &peer,
+                        reason.as_deref(),
+                        true,
+                    )?;
                     if json_mode {
-                        println!("{}", serde_json::json!({"ok": true, "peer": peer, "schedule_state": "draining", "reason": reason}));
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "ok": true,
+                                "peer": peer,
+                                "schedule_state": "draining",
+                                "reason": reason,
+                                "drain_status": drain_status,
+                            })
+                        );
+                    } else if drain_status.is_drained {
+                        println!(
+                            "Draining {peer}: already clear (0 owned active items, 0 open merges, 0 running jobs, 0 running subagents)."
+                        );
                     } else {
-                        println!("Draining {peer}: existing work continues, no new tasks will be scheduled to it.");
+                        println!(
+                            "Draining {peer}: wind-down notice sent ({} owned item(s), {} open merge(s), {} running job(s), {} running subagent(s)); no new tasks will be scheduled to it.",
+                            drain_status.owned_active_items.len(),
+                            drain_status.open_merges.len(),
+                            drain_status.running_jobs.len(),
+                            drain_status.running_subagents,
+                        );
                     }
                 }
                 PeerCmd::Pause { peer, reason } => {
@@ -1149,6 +1198,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                     reply_to,
                     context: context_args,
                     no_nudge,
+                    allow_draining,
                 } => {
                     let from_peer = from
                         .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
@@ -1197,7 +1247,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                         }
                     }
 
-                    let res = mail::send_mail_with_attachments_and_context(
+                    let res = mail::send_mail_with_attachments_context_and_drain(
                         &ws,
                         &conn,
                         mail::SendMailInput {
@@ -1217,6 +1267,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                         None,
                         &[],
                         &canonical_ctx,
+                        allow_draining,
                     )?;
                     if json_mode {
                         println!("{}", serde_json::to_string_pretty(&res)?);
@@ -1514,11 +1565,27 @@ pub fn run(cli: Cli) -> Result<i32> {
                     body,
                     body_file,
                     gh_issue,
+                    force,
                 } => {
                     let body_text = read_text_arg(body, body_file.as_deref())?.unwrap_or_default();
                     let creator = created_by
                         .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
                         .unwrap_or_else(|| "operator".to_string());
+                    if let Some(ref o) = owner {
+                        if !o.is_empty() && o != "none" && o != "-" {
+                            pm::ensure_peer_accepts_new_item(&conn, o, force)?;
+                            if !force {
+                                if let Some(pcfg) = ws.config.peers.get(o.as_str()) {
+                                    if !pcfg.supports_tier(&tier) {
+                                        anyhow::bail!(
+                                            "refusing to assign tier='{tier}' item to '{o}': peer only supports tiers [{}] (pass --force to override)",
+                                            pcfg.effective_supported_tiers().join(", ")
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let it = pm::create_item(
                         &conn,
                         pm::CreateItemInput {
@@ -1733,6 +1800,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                     gh_issue,
                     gh_pr,
                     actor,
+                    force,
                 } => {
                     let body_text = read_text_arg(body, body_file.as_deref())?;
                     let actor_s = actor
@@ -1740,6 +1808,30 @@ pub fn run(cli: Cli) -> Result<i32> {
                         .unwrap_or_else(|| "operator".to_string());
                     let prev_item = pm::get_item(&conn, id).ok();
                     let prev_status = prev_item.as_ref().map(|i| i.status.clone());
+                    if let Some(ref new_owner) = owner {
+                        let clearing = new_owner.is_empty() || new_owner == "none" || new_owner == "-";
+                        let unchanged = prev_item
+                            .as_ref()
+                            .and_then(|p| p.owner_peer.as_deref())
+                            == Some(new_owner.as_str());
+                        if !clearing && !unchanged {
+                            pm::ensure_peer_accepts_new_item(&conn, new_owner, force)?;
+                            if !force {
+                                let eff_tier = tier
+                                    .as_deref()
+                                    .or_else(|| prev_item.as_ref().map(|p| p.tier.as_str()))
+                                    .unwrap_or("standard");
+                                if let Some(pcfg) = ws.config.peers.get(new_owner.as_str()) {
+                                    if !pcfg.supports_tier(eff_tier) {
+                                        anyhow::bail!(
+                                            "refusing to assign item #{id} (tier='{eff_tier}') to '{new_owner}': peer only supports tiers [{}] (pass --force to override)",
+                                            pcfg.effective_supported_tiers().join(", ")
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let it = pm::update_item(
                         &conn,
                         id,
@@ -1795,11 +1887,22 @@ pub fn run(cli: Cli) -> Result<i32> {
                         chrono::Utc::now(),
                     )?;
                     if !force {
+                        if let Some(pcfg) = ws.config.peers.get(p.as_str()) {
+                            let already_in_progress = prev.owner_peer.as_deref() == Some(p.as_str())
+                                && prev.status == "in_progress";
+                            if !already_in_progress && !pcfg.supports_tier(&prev.tier) {
+                                anyhow::bail!(
+                                    "cannot claim item #{id} (tier='{}') for '{p}': peer only supports tiers [{}] (pass --force to override)",
+                                    prev.tier,
+                                    pcfg.effective_supported_tiers().join(", ")
+                                );
+                            }
+                        }
                         if let schedule::CrossClaimDecision::Blocked { ref reason } = decision {
                             anyhow::bail!("cannot claim item #{id} for '{p}': {reason}");
                         }
                     }
-                    let it = pm::claim_item(&conn, id, &p)?;
+                    let it = pm::claim_item_with_force(&conn, id, &p, force)?;
                     let cross_claimed_from = prev
                         .owner_peer
                         .as_deref()

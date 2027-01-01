@@ -1525,6 +1525,10 @@ pub struct PeerConfig {
     /// Subagent tier mapping hints (fast / standard / premium)
     #[serde(default)]
     pub tiers: TierModels,
+    /// Optional explicit list of tiers this peer is allowed to handle (e.g. `["fast"]` for a
+    /// fast-tier-only coordinator). Empty/omitted means all tiers (`["fast", "standard", "premium"]`).
+    #[serde(default)]
+    pub supported_tiers: Vec<String>,
     /// Monthly subscription cost in USD (used when `accounts` is empty)
     #[serde(default)]
     pub plan_usd: Option<f64>,
@@ -1541,6 +1545,47 @@ pub struct PeerConfig {
     /// Optional multi-account pool (e.g. multiple Claude subscriptions with distinct credential dirs)
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
+}
+
+impl PeerConfig {
+    /// Returns true if this peer is permitted to accept work of `tier` (`fast` / `standard` / `premium`).
+    /// An empty `supported_tiers` list defaults to supporting all tiers.
+    pub fn supports_tier(&self, tier: &str) -> bool {
+        if self.supported_tiers.is_empty() {
+            return true;
+        }
+        let wanted = tier.trim();
+        self.supported_tiers
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case(wanted))
+    }
+
+    /// Canonical normalized list of supported tiers for this peer.
+    pub fn effective_supported_tiers(&self) -> Vec<String> {
+        if self.supported_tiers.is_empty() {
+            return vec![
+                "fast".to_string(),
+                "standard".to_string(),
+                "premium".to_string(),
+            ];
+        }
+        let mut out = Vec::new();
+        for t in &self.supported_tiers {
+            let norm = t.trim().to_ascii_lowercase();
+            if !norm.is_empty() && !out.contains(&norm) {
+                out.push(norm);
+            }
+        }
+        out
+    }
+
+    /// True when this peer is restricted to a proper subset of tiers (e.g. `["fast"]`).
+    pub fn is_tier_restricted(&self) -> bool {
+        !self.supported_tiers.is_empty()
+            && !(self.supports_tier("fast")
+                && self.supports_tier("standard")
+                && self.supports_tier("premium"))
+    }
 }
 
 fn default_pace_multiplier() -> f64 {
@@ -2622,6 +2667,16 @@ fn validate_config(cfg: &Config) -> Result<()> {
                 peer.cli
             );
         }
+        for tier in &peer.supported_tiers {
+            let norm = tier.trim().to_ascii_lowercase();
+            if !matches!(norm.as_str(), "fast" | "standard" | "premium") {
+                bail!(
+                    "peer '{}' has unsupported supported_tiers entry '{}' (expected fast, standard, or premium)",
+                    id,
+                    tier
+                );
+            }
+        }
     }
     if cfg.colab.absent_recheck_delay_secs < MIN_COLAB_ABSENT_RECHECK_DELAY_SECS {
         bail!(
@@ -3397,5 +3452,61 @@ model = "gemini-4-neon-high"
         )
         .unwrap();
         assert_eq!(r_no_exempt, HostRole::Worker);
+    }
+
+    #[test]
+    fn test_peer_supported_tiers_defaults_and_validation() {
+        let valid_toml = r#"
+[project]
+name = "tier-test"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[peers.grok]
+cli = "grok"
+vendor = "xai"
+model = "grok-4.7"
+effort = "xhigh"
+supported_tiers = ["fast"]
+
+[peers.grok.tiers]
+fast = "grok-4.7 (xhigh)"
+"#;
+        let cfg: Config = toml::from_str(valid_toml).unwrap();
+        validate_config(&cfg).unwrap();
+
+        let agy = &cfg.peers["agy"];
+        assert!(agy.supports_tier("fast"));
+        assert!(agy.supports_tier("standard"));
+        assert!(agy.supports_tier("premium"));
+        assert!(!agy.is_tier_restricted());
+        assert_eq!(agy.effective_supported_tiers(), vec!["fast", "standard", "premium"]);
+
+        let grok = &cfg.peers["grok"];
+        assert!(grok.supports_tier("fast"));
+        assert!(grok.supports_tier("FAST"));
+        assert!(!grok.supports_tier("standard"));
+        assert!(!grok.supports_tier("premium"));
+        assert!(grok.is_tier_restricted());
+        assert_eq!(grok.effective_supported_tiers(), vec!["fast"]);
+
+        let bad_toml = r#"
+[project]
+name = "tier-bad"
+master = "grok"
+
+[peers.grok]
+cli = "grok"
+vendor = "xai"
+model = "grok-4.7"
+supported_tiers = ["fast", "ultra"]
+"#;
+        let bad_cfg: Config = toml::from_str(bad_toml).unwrap();
+        let err = validate_config(&bad_cfg).unwrap_err().to_string();
+        assert!(err.contains("unsupported supported_tiers entry 'ultra'"), "{err}");
     }
 }

@@ -416,7 +416,55 @@ pub fn update_item(conn: &Connection, id: i64, upd: UpdateItemInput<'_>) -> Resu
     get_item(conn, id)
 }
 
+/// Refuse assigning or claiming new work onto a peer whose `schedule_state` is `draining` or
+/// `paused`, unless `force` is explicitly set. Updating/releasing an item already owned by that
+/// peer is always permitted.
+pub fn ensure_peer_accepts_new_item(conn: &Connection, peer_id: &str, force: bool) -> Result<()> {
+    if force {
+        return Ok(());
+    }
+    let state_row: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT schedule_state, schedule_note FROM peers WHERE id = ?1",
+            params![peer_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((state, note)) = state_row {
+        if matches!(state.as_str(), "draining" | "paused") {
+            let reason_suffix = note
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" ({s})"))
+                .unwrap_or_default();
+            bail!(
+                "refusing to assign/claim item for '{}' while schedule_state='{}'{} — pick an active peer or pass --force to override",
+                peer_id,
+                state,
+                reason_suffix
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn claim_item(conn: &Connection, id: i64, peer: &str) -> Result<WorkItem> {
+    claim_item_with_force(conn, id, peer, false)
+}
+
+pub fn claim_item_with_force(
+    conn: &Connection,
+    id: i64,
+    peer: &str,
+    force: bool,
+) -> Result<WorkItem> {
+    let existing = get_item(conn, id)?;
+    let already_in_progress_by_peer =
+        existing.owner_peer.as_deref() == Some(peer) && existing.status == "in_progress";
+    if !already_in_progress_by_peer {
+        ensure_peer_accepts_new_item(conn, peer, force)?;
+    }
     update_item(
         conn,
         id,
