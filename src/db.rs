@@ -299,7 +299,7 @@ pub fn sleep_poll_loop_sqlite_busy(
 // Forward-only schema rule: every schema or column change (including any ensure_column) MUST bump SCHEMA_VERSION.
 // Keep migrations strictly additive while pre-guard v23 binaries may still open the DB: pre-guard v23 runs
 // CREATE/ALTER in autocommit before writing schema_meta.version, so destructive drops require retiring pre-guard binaries first.
-pub const SCHEMA_VERSION: &str = "32";
+pub const SCHEMA_VERSION: &str = "33";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -492,6 +492,15 @@ CREATE TABLE IF NOT EXISTS resource_allocations (
 );
 
 CREATE INDEX IF NOT EXISTS idx_resource_alloc_ticket ON resource_allocations(ticket_seq);
+
+CREATE TABLE IF NOT EXISTS resource_partial_releases (
+    ticket_seq INTEGER PRIMARY KEY REFERENCES resource_tickets(seq) ON DELETE CASCADE,
+    token TEXT NOT NULL,
+    dropping_resources_json TEXT NOT NULL,
+    caller_pid INTEGER NOT NULL,
+    caller_pid_start_ticks INTEGER NOT NULL,
+    started_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS resource_drains (
     resource TEXT PRIMARY KEY,
@@ -3083,6 +3092,54 @@ capacity = 1
         drop(conn);
 
         // Subsequent same-version open must pass verify_same_version_schema cleanly.
+        let reopened = open_db(&path).unwrap();
+        assert_eq!(get_meta(&reopened, "version").as_deref(), Some(SCHEMA_VERSION));
+    }
+
+    #[test]
+    fn v32_to_v33_migration_adds_resource_partial_releases() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("v32.db");
+        {
+            let conn = open_db(&path).unwrap();
+            conn.execute_batch(
+                "DROP TRIGGER trg_schema_meta_no_downgrade_insert;
+                 DROP TRIGGER trg_schema_meta_no_downgrade_update;
+                 DROP TABLE resource_partial_releases;
+                 INSERT INTO resource_tickets (resources_json, granted_resources_json, state, pid, pid_start_ticks, owner, command, created_at)
+                 VALUES ('[\"build\",\"ostrich\"]', '[\"build\",\"ostrich\"]', 'held', 42, 100, 'grok', 'test', '2026-12-31T00:00:00Z');
+                 INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (1, 'build', 0), (1, 'ostrich', 0);
+                 UPDATE schema_meta SET value = '32' WHERE key = 'version';",
+            )
+            .unwrap();
+            conn.execute_batch(VERSION_GUARD_TRIGGERS_SQL).unwrap();
+            assert_eq!(get_meta(&conn, "version").as_deref(), Some("32"));
+        }
+
+        let conn = open_db(&path).unwrap();
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some(SCHEMA_VERSION));
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'resource_partial_releases')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(exists, "v33 migration must create table 'resource_partial_releases'");
+        let allocs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM resource_allocations WHERE ticket_seq = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(allocs, 2, "existing v32 allocations must survive v33 migration");
+        drop(conn);
+
+        assert!(
+            open_db_for_version(&path, "32").is_err(),
+            "v32 binary must refuse v33 database"
+        );
         let reopened = open_db(&path).unwrap();
         assert_eq!(get_meta(&reopened, "version").as_deref(), Some(SCHEMA_VERSION));
     }

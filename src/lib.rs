@@ -179,6 +179,10 @@ fn run_worker(ws: &Workspace, json_mode: bool, command: Commands) -> Result<i32>
                 ws.ensure_coordinator("resource release")?;
                 unreachable!()
             }
+            ResourceCmd::Drop { .. } => {
+                ws.ensure_coordinator("resource drop")?;
+                unreachable!()
+            }
             ResourceCmd::PoolMode { .. } => {
                 ws.ensure_coordinator("resource pool-mode")?;
                 unreachable!()
@@ -3049,6 +3053,37 @@ pub fn run(cli: Cli) -> Result<i32> {
                         println!("{}", serde_json::json!({"released": seq}));
                     } else {
                         println!("Released resource ticket #{seq}");
+                    }
+                    Ok(0)
+                }
+                ResourceCmd::Drop {
+                    seq,
+                    locks,
+                    ready_file,
+                    container,
+                    force,
+                } => {
+                    let res = resource::drop_ticket_locks(
+                        &ws,
+                        &mut conn,
+                        resource::DropOptions {
+                            seq,
+                            locks,
+                            ready_file: ready_file.as_deref(),
+                            container: container.as_deref(),
+                            force,
+                            verify_budget: resource::DROP_TEARDOWN_VERIFY_DEFAULT_WAIT,
+                        },
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!(
+                            "Dropped [{}] from resource ticket #{} (remaining: [{}])",
+                            res.dropped_locks.join(", "),
+                            res.ticket_seq,
+                            res.remaining_locks.join(", ")
+                        );
                     }
                     Ok(0)
                 }

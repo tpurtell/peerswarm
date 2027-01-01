@@ -1156,6 +1156,23 @@ pub enum ResourceCmd {
         #[arg(long)]
         force: bool,
     },
+    /// Atomically drop a subset of locks from a held ticket while keeping at least one lock held
+    Drop {
+        /// Sequence number of the held resource ticket
+        seq: i64,
+        /// Comma-separated concrete lock names to release
+        #[arg(long, value_delimiter = ',', required = true)]
+        locks: Vec<String>,
+        /// Path to the ready-file written by `peerswarm resource hold --ready-file` matching <seq>
+        #[arg(long)]
+        ready_file: Option<PathBuf>,
+        /// Stop and verify absence of this Docker container on the dropped host(s) before freeing
+        #[arg(long)]
+        container: Option<String>,
+        /// Force operator recovery (bypass holder/descendant/ready-file auth or stale dead-caller reservation)
+        #[arg(long)]
+        force: bool,
+    },
     /// Atomically enable or disable unified count-based resource pool mode (`schema_meta['pools_active']`)
     PoolMode {
         #[command(subcommand)]

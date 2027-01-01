@@ -811,6 +811,7 @@ pub struct HoldOptions<'a> {
     pub allow_drained: bool,
 }
 
+pub const DROP_TEARDOWN_VERIFY_DEFAULT_WAIT: Duration = Duration::from_secs(30);
 const TEARDOWN_IN_PROGRESS_FENCE: &str = "teardown in progress";
 const SUPERVISOR_DIED_DURING_TEARDOWN_FENCE: &str = "supervisor died during teardown";
 
@@ -2073,7 +2074,7 @@ pub(crate) fn check_ticket_feasibility(
             }
         }
         if let Some((pool_name, pool)) = ws.pool_for_member(res) {
-            if pool_counts.contains_key(pool_name) {
+            if pool_counts.contains_key(pool_name) || exclusive {
                 if let Some(comps) = pool.member_companions.get(res) {
                     for c in comps {
                         if dead_fenced.get(c).copied().unwrap_or(0) > 0 {
@@ -2366,20 +2367,29 @@ fn load_ticket_resources_in_tx(
     tx: &rusqlite::Transaction<'_>,
     seq: i64,
     resources_json: &str,
+    granted_resources_json: Option<&str>,
 ) -> Result<Vec<String>> {
-    let mut resources: Vec<String> =
-        serde_json::from_str::<Vec<String>>(resources_json).unwrap_or_default();
+    let mut alloc_resources: Vec<String> = Vec::new();
     let mut stmt = tx.prepare(
         "SELECT DISTINCT resource FROM resource_allocations WHERE ticket_seq = ?1 ORDER BY resource",
     )?;
     let alloc_rows = stmt.query_map(params![seq], |r| r.get::<_, String>(0))?;
     for row in alloc_rows {
         let res = row?;
-        if !resources.contains(&res) {
-            resources.push(res);
+        if !alloc_resources.contains(&res) {
+            alloc_resources.push(res);
         }
     }
-    Ok(resources)
+    if !alloc_resources.is_empty() {
+        return Ok(alloc_resources);
+    }
+    if let Some(granted_raw) = granted_resources_json {
+        let granted: Vec<String> = serde_json::from_str::<Vec<String>>(granted_raw).unwrap_or_default();
+        if !granted.is_empty() {
+            return Ok(granted);
+        }
+    }
+    Ok(serde_json::from_str::<Vec<String>>(resources_json).unwrap_or_default())
 }
 
 fn reap_dead_in_tx(ws: &Workspace, tx: &rusqlite::Transaction<'_>) -> Result<ReapTxOutcome> {
@@ -2393,11 +2403,16 @@ fn reap_dead_in_tx(ws: &Workspace, tx: &rusqlite::Transaction<'_>) -> Result<Rea
         Option<i64>,
         String,
         String,
+        Option<String>,
+        Option<String>,
     )> = {
         let mut stmt = tx.prepare(
-            "SELECT seq, pid, pid_start_ticks, state, fenced_job_id, fence_reason, job_id, owner, resources_json
-               FROM resource_tickets
-              WHERE state IN ('queued', 'held')",
+            "SELECT t.seq, t.pid, t.pid_start_ticks, t.state, t.fenced_job_id, t.fence_reason,
+                    t.job_id, t.owner, t.resources_json, t.granted_resources_json,
+                    pr.dropping_resources_json
+               FROM resource_tickets t
+               LEFT JOIN resource_partial_releases pr ON pr.ticket_seq = t.seq
+              WHERE t.state IN ('queued', 'held')",
         )?;
         let mapped = stmt.query_map([], |r| {
             Ok((
@@ -2410,6 +2425,8 @@ fn reap_dead_in_tx(ws: &Workspace, tx: &rusqlite::Transaction<'_>) -> Result<Rea
                 r.get(6)?,
                 r.get(7)?,
                 r.get(8)?,
+                r.get(9)?,
+                r.get(10)?,
             ))
         })?;
         mapped.collect::<rusqlite::Result<Vec<_>>>()?
@@ -2417,16 +2434,71 @@ fn reap_dead_in_tx(ws: &Workspace, tx: &rusqlite::Transaction<'_>) -> Result<Rea
     let now = now_iso();
     let db_fail_closed = load_db_fail_closed_policy(tx);
     let mut outcome = ReapTxOutcome::default();
-    for (seq, pid, ticks, state, fenced_job_id, fence_reason, job_id, owner, resources_json) in
-        live_rows
+    for (
+        seq,
+        pid,
+        ticks,
+        state,
+        fenced_job_id,
+        fence_reason,
+        job_id,
+        owner,
+        resources_json,
+        granted_resources_json,
+        partial_dropping_json,
+    ) in live_rows
     {
         if !is_process_alive(pid, ticks) {
-            if state == "held" && is_provisional_teardown_fence(fenced_job_id, fence_reason.as_deref()) {
-                let resources = load_ticket_resources_in_tx(tx, seq, &resources_json)?;
-                if resources
-                    .iter()
-                    .any(|r| resource_requires_fail_closed_teardown_with_policy(ws, &db_fail_closed, r))
+            let has_partial_release = partial_dropping_json.is_some();
+            if state == "held"
+                && (is_provisional_teardown_fence(fenced_job_id, fence_reason.as_deref())
+                    || has_partial_release)
+            {
+                let mut resources = load_ticket_resources_in_tx(
+                    tx,
+                    seq,
+                    &resources_json,
+                    granted_resources_json.as_deref(),
+                )?;
+                let mut corrupt_partial_json = false;
+                if let Some(ref drop_raw) = partial_dropping_json {
+                    match serde_json::from_str::<Vec<String>>(drop_raw) {
+                        Ok(dropping) => {
+                            for d in dropping {
+                                if !resources.contains(&d) {
+                                    resources.push(d);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            corrupt_partial_json = true;
+                        }
+                    }
+                }
+                if corrupt_partial_json
+                    || resources.iter().any(|r| {
+                        resource_requires_fail_closed_teardown_with_policy(ws, &db_fail_closed, r)
+                    })
                 {
+                    let already_hard_fenced =
+                        is_ticket_fenced(fenced_job_id, fence_reason.as_deref())
+                            && !is_provisional_teardown_fence(
+                                fenced_job_id,
+                                fence_reason.as_deref(),
+                            );
+                    if already_hard_fenced {
+                        tx.execute(
+                            "UPDATE resource_tickets SET release_by_epoch = NULL WHERE seq = ?1 AND release_by_epoch IS NOT NULL",
+                            params![seq],
+                        )?;
+                        if has_partial_release {
+                            tx.execute(
+                                "DELETE FROM resource_partial_releases WHERE ticket_seq = ?1",
+                                params![seq],
+                            )?;
+                        }
+                        continue;
+                    }
                     let changed = tx.execute(
                         "UPDATE resource_tickets
                             SET fenced_job_id = COALESCE(fenced_job_id, ?1),
@@ -2435,7 +2507,7 @@ fn reap_dead_in_tx(ws: &Workspace, tx: &rusqlite::Transaction<'_>) -> Result<Rea
                           WHERE seq = ?3
                             AND state = 'held'
                             AND fenced_job_id IS NULL
-                            AND TRIM(COALESCE(fence_reason, '')) = ?4",
+                            AND (TRIM(COALESCE(fence_reason, '')) = '' OR TRIM(COALESCE(fence_reason, '')) = ?4)",
                         params![
                             job_id,
                             SUPERVISOR_DIED_DURING_TEARDOWN_FENCE,
@@ -2443,6 +2515,12 @@ fn reap_dead_in_tx(ws: &Workspace, tx: &rusqlite::Transaction<'_>) -> Result<Rea
                             TEARDOWN_IN_PROGRESS_FENCE,
                         ],
                     )?;
+                    if has_partial_release {
+                        tx.execute(
+                            "DELETE FROM resource_partial_releases WHERE ticket_seq = ?1",
+                            params![seq],
+                        )?;
+                    }
                     if changed > 0 {
                         log_cleanup_pending_event(
                             tx,
@@ -2462,8 +2540,9 @@ fn reap_dead_in_tx(ws: &Workspace, tx: &rusqlite::Transaction<'_>) -> Result<Rea
                     }
                     continue;
                 }
-                // CPU-only lock with a dead teardown supervisor: fall through and release cleanly
-                // (clearing `fence_reason` and allocations) so cancellations never wedge CPU pools.
+                // CPU-only lock with a dead teardown/drop supervisor: fall through and release
+                // cleanly (clearing reservation, `fence_reason`, and allocations) so cancellations
+                // never wedge CPU pools.
             } else if state == "held" && is_ticket_fenced(fenced_job_id, fence_reason.as_deref()) {
                 // Durably fenced ticket: NEVER reap allocations solely because the local
                 // owner PID died. Clear `release_by_epoch` so bounded backfill never assumes
@@ -2473,6 +2552,12 @@ fn reap_dead_in_tx(ws: &Workspace, tx: &rusqlite::Transaction<'_>) -> Result<Rea
                     params![seq],
                 )?;
                 continue;
+            }
+            if has_partial_release {
+                tx.execute(
+                    "DELETE FROM resource_partial_releases WHERE ticket_seq = ?1",
+                    params![seq],
+                )?;
             }
             tx.execute("DELETE FROM resource_allocations WHERE ticket_seq = ?1", params![seq])?;
             tx.execute(
@@ -3205,6 +3290,88 @@ fn outer_ticket_concrete_resources(
     out
 }
 
+fn resolve_backing_allocations<'a>(
+    t: &ResourceTicket,
+    held_tickets: &[ResourceTicket],
+    allocs: &'a HashMap<i64, HashMap<String, Vec<i64>>>,
+) -> Option<&'a HashMap<String, Vec<i64>>> {
+    let mut cur_seq = t.seq;
+    let mut cur_gate = t.enclosing_gate_seq;
+    let mut visited = HashSet::new();
+    loop {
+        if !visited.insert(cur_seq) {
+            return None;
+        }
+        if let Some(m) = allocs.get(&cur_seq).filter(|m| !m.is_empty()) {
+            return Some(m);
+        }
+        let next_seq = cur_gate?;
+        let next_t = held_tickets.iter().find(|h| h.seq == next_seq)?;
+        cur_seq = next_t.seq;
+        cur_gate = next_t.enclosing_gate_seq;
+    }
+}
+
+/// Narrow `release-build`-only distribution allowance (RFC #1719 §2.2, §6 Codex [IMPORTANT 1]):
+/// When an enclosing ticket holds ONLY `["release-build"]` (zero hardware/build/export locks held),
+/// allow an inner single-Spark `resource exec --locks <host>` (strictly 1 Spark target at a time)
+/// to acquire its own lock through the normal FIFO queue, requiring full member capacity and all
+/// `member_companions` at full capacity (`exclusive = true` for `cap > 1` or companion-bearing hosts).
+fn is_release_build_single_spark_dist_request(
+    ws: &Workspace,
+    outer_concrete: &[String],
+    backing_allocs: Option<&HashMap<String, Vec<i64>>>,
+    parsed: &ParsedResourceRequest,
+    exclusive: bool,
+) -> bool {
+    if outer_concrete.len() != 1 || outer_concrete[0] != "release-build" {
+        return false;
+    }
+    let Some(backing) = backing_allocs else {
+        return false;
+    };
+    if backing.len() != 1 || !backing.contains_key("release-build") {
+        return false;
+    }
+    if parsed.has_pool_counts()
+        || parsed.legacy_bare_aliases.iter().any(|a| a == "sparks")
+        || parsed.concrete.is_empty()
+    {
+        return false;
+    }
+    let Some(pool) = ws.allocatable_pool("sparks") else {
+        return false;
+    };
+    let mut target_members: BTreeSet<&str> = BTreeSet::new();
+    for r in &parsed.concrete {
+        match ws.pool_owning_resource(r) {
+            Some(("sparks", _, member)) => {
+                target_members.insert(member);
+            }
+            _ => return false,
+        }
+    }
+    if target_members.len() != 1 {
+        return false;
+    }
+    let target = *target_members.iter().next().expect("len == 1");
+    // Require the Spark host member itself (reject companion-only e.g. `kakapo-gpu`).
+    if !parsed.concrete.iter().any(|r| r == target) {
+        return false;
+    }
+    let cap = ws.resource_capacity(target);
+    let has_companions = pool
+        .member_companions
+        .get(target)
+        .is_some_and(|cs| !cs.is_empty());
+    // When `cap > 1` or companions exist, require `exclusive = true` so the allocator acquires
+    // all `0..cap` slots AND all `member_companions` at full capacity atomically.
+    if (cap > 1 || has_companions) && !exclusive {
+        return false;
+    }
+    true
+}
+
 fn check_nesting_in_tx(
     ws: &Workspace,
     tx: &rusqlite::Transaction<'_>,
@@ -3222,7 +3389,29 @@ fn check_nesting_in_tx(
         if !ancestors.contains(&(t.pid, t.pid_start_ticks)) {
             continue;
         }
-        let outer_concrete = outer_ticket_concrete_resources(t, &allocs);
+        let backing_allocs = resolve_backing_allocations(t, &held_tickets, &allocs);
+        let mut outer_concrete = outer_ticket_concrete_resources(t, &allocs);
+        // For nested pass-through tickets (no allocations of their own), intersect with the
+        // backing owning ticket's live allocations so dropped locks can never be smuggled.
+        if t.enclosing_gate_seq.is_some()
+            && allocs.get(&t.seq).is_none_or(HashMap::is_empty)
+        {
+            match backing_allocs {
+                Some(b) => {
+                    outer_concrete.retain(|r| b.contains_key(r.as_str()));
+                }
+                None => outer_concrete.clear(),
+            }
+        }
+        if is_release_build_single_spark_dist_request(
+            ws,
+            &outer_concrete,
+            backing_allocs,
+            parsed,
+            exclusive,
+        ) {
+            continue;
+        }
         let outer_set: HashSet<&str> = outer_concrete.iter().map(String::as_str).collect();
         let outer_has_legacy_sparks = outer_set.contains("sparks");
         let legacy_spark_members: Vec<&str> = ws
@@ -3281,11 +3470,10 @@ fn check_nesting_in_tx(
             )));
         }
 
-        // Check nested `<pool>:<k>` requests (`claude #8`):
-        // - Refuse if inner asks for MORE than outer holds.
-        // - Refuse if inner asks for FEWER (`k < outer_granted_count`, or `inner_pins + k < outer_granted_count`)
-        //   because nested sub-allocation from an outer pool lease is ambiguous and can cause sibling
-        //   sub-commands to collide on the same GPU/Spark.
+        // Check nested `<pool>:<k>` requests (`claude #8`, RFC #1719 §2.2):
+        // - Refuse if inner asks for MORE or FEWER than outer holds.
+        // - If `pool.exclusive_members == true`, require full capacity `0..cap` on every member.
+        // - Require every `member_companion` to be present in `outer_set` at full capacity.
         for (pool_name, &k) in &parsed.pool_counts {
             let Some(pool) = ws.allocatable_pool(pool_name) else {
                 return Ok(NestCheck::Refused(format!(
@@ -3315,12 +3503,45 @@ fn check_nesting_in_tx(
                 )));
             }
             for m in &outer_pool_members {
+                let covered_by_legacy_sparks = pool_name == "sparks"
+                    && outer_has_legacy_sparks
+                    && legacy_spark_members.iter().any(|lm| *lm == m.as_str())
+                    && !backing_allocs.is_some_and(|b| b.contains_key(m.as_str()));
+                if pool.exclusive_members && !covered_by_legacy_sparks {
+                    let cap = ws.resource_capacity(m);
+                    let held_len = backing_allocs
+                        .and_then(|b| b.get(m.as_str()))
+                        .map(Vec::len)
+                        .unwrap_or(0);
+                    if held_len != cap {
+                        return Ok(NestCheck::Refused(format!(
+                            "refusing nested pool request '{pool_name}:{k}' inside {holder}{bf_note}: outer lease holds only {held_len}/{cap} slot(s) of exclusive pool member '{m}' (full member capacity required)"
+                        )));
+                    }
+                }
                 if !inherited.contains(m) {
                     inherited.push(m.clone());
                 }
                 if let Some(comps) = pool.member_companions.get(m) {
                     for c in comps {
-                        if outer_set.contains(c.as_str()) && !inherited.contains(c) {
+                        if !outer_set.contains(c.as_str()) {
+                            return Ok(NestCheck::Refused(format!(
+                                "refusing nested pool request '{pool_name}:{k}' inside {holder}{bf_note}: outer lease is missing required companion '{c}' for pool member '{m}'"
+                            )));
+                        }
+                        if !covered_by_legacy_sparks {
+                            let c_cap = ws.resource_capacity(c);
+                            let c_held = backing_allocs
+                                .and_then(|b| b.get(c.as_str()))
+                                .map(Vec::len)
+                                .unwrap_or(0);
+                            if c_held != c_cap {
+                                return Ok(NestCheck::Refused(format!(
+                                    "refusing nested pool request '{pool_name}:{k}' inside {holder}{bf_note}: outer lease holds only {c_held}/{c_cap} slot(s) of required companion '{c}' for pool member '{m}'"
+                                )));
+                            }
+                        }
+                        if !inherited.contains(c) {
                             inherited.push(c.clone());
                         }
                     }
@@ -3601,7 +3822,7 @@ pub fn acquire_ticket_with_options_deadline(
                                     );
                                 }
                                 if let Some((pool_name, pool)) = active_ws.pool_for_member(res) {
-                                    if parsed.pool_counts.contains_key(pool_name) {
+                                    if parsed.pool_counts.contains_key(pool_name) || exclusive {
                                         if let Some(comps) = pool.member_companions.get(res) {
                                             for c in comps {
                                                 if let Some(d) = drains.get(c) {
@@ -4841,19 +5062,25 @@ fn evaluate_grant_eligibility_core(
 
     // 1a. Allocate explicit concrete locks (including mixed pin + count pins).
     for res in &k_concrete {
+        if chosen_slots.contains_key(res) {
+            continue;
+        }
         let cap = ws.resource_capacity(res);
         let used = used_slots_by_res.get(res.as_str());
         let used_len = used.map(HashSet::len).unwrap_or(0);
         let free_count = cap.saturating_sub(used_len);
 
-        // If `res` is a member of pool P and K ALSO requests a count on P (mixed `pin + count`),
-        // honor pool member exclusivity & companions for `res` as well.
+        // If `res` is a member of pool P and K EITHER requests a count on P (mixed `pin + count`)
+        // OR requests `--exclusive` on `res` (RFC #1719 §6 Codex [IMPORTANT 1]), honor full pool
+        // member exclusivity & all `member_companions` atomically. Standalone non-exclusive
+        // `--locks kakapo` (1/3 build slot) and `--locks kakapo,kakapo-gpu` (light GPU run beside
+        // builds) remain unaffected.
         if let Some((pool_name, pool)) = ws.pool_for_member(res) {
-            if k_pool_counts.contains_key(pool_name) {
+            if k_pool_counts.contains_key(pool_name) || exclusive {
                 if !pool_member_is_completely_free(ws, res, pool, &used_count_by_res) {
                     return None;
                 }
-                if pool.exclusive_members || cap == 1 {
+                if exclusive || pool.exclusive_members || cap == 1 {
                     chosen_slots.insert(res.clone(), (0..cap as i64).collect());
                 } else {
                     let free = (0..cap as i64)
@@ -4863,6 +5090,9 @@ fn evaluate_grant_eligibility_core(
                 free_by_res.insert(res.clone(), free_count);
                 if let Some(comps) = pool.member_companions.get(res) {
                     for comp in comps {
+                        if chosen_slots.contains_key(comp) {
+                            continue;
+                        }
                         let c_cap = ws.resource_capacity(comp);
                         let c_used = used_count_by_res.get(comp.as_str()).copied().unwrap_or(0);
                         if c_used > 0 {
@@ -5026,7 +5256,17 @@ fn evaluate_grant_eligibility_core(
             .copied()
             .filter(|t| {
                 let (o_concrete, _) = ws.parse_ticket_tokens(&t.resources);
-                o_concrete.iter().any(|r| r == res)
+                if o_concrete.iter().any(|r| r == res) {
+                    return true;
+                }
+                t.exclusive
+                    && o_concrete.iter().any(|r| {
+                        ws.pool_for_member(r).is_some_and(|(_, pool)| {
+                            pool.member_companions
+                                .get(r)
+                                .is_some_and(|comps| comps.iter().any(|c| c == res))
+                        })
+                    })
             })
             .collect();
         if older_on_res.is_empty() {
@@ -6530,6 +6770,13 @@ fn release_ticket_once_inner(
     }
     let is_provisional_teardown =
         fence_reason.as_deref().map(str::trim) == Some(TEARDOWN_IN_PROGRESS_FENCE);
+    let has_partial_release: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM resource_partial_releases WHERE ticket_seq = ?1)",
+            params![seq],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
     if let Some(expected_pid) = clear_teardown_fence_for_pid {
         if state != "held" || pid != expected_pid {
             // Ownership no longer matches this supervisor (e.g. force-released or reassigned).
@@ -6558,6 +6805,10 @@ fn release_ticket_once_inner(
         }
         if is_provisional_teardown || fence_reason.as_deref().is_none_or(|r| r.trim().is_empty()) {
             tx.execute(
+                "DELETE FROM resource_partial_releases WHERE ticket_seq = ?1",
+                params![seq],
+            )?;
+            tx.execute(
                 "DELETE FROM resource_allocations WHERE ticket_seq = ?1",
                 params![seq],
             )?;
@@ -6585,6 +6836,19 @@ fn release_ticket_once_inner(
         if state != "held" || pid != expected_pid {
             tx.commit()?;
             return Ok(OrdinaryReleaseOutcome::ReleasedOrPreserved);
+        }
+        if has_partial_release {
+            // An in-flight partial release is verifying teardown out of lock; escalate normal
+            // exit into full teardown so locks are never freed underneath a running container.
+            tx.execute(
+                "UPDATE resource_tickets
+                    SET release_by_epoch = NULL,
+                        fence_reason = COALESCE(NULLIF(TRIM(fence_reason), ''), ?1)
+                  WHERE seq = ?2 AND state = 'held' AND pid = ?3",
+                params![TEARDOWN_IN_PROGRESS_FENCE, seq, expected_pid],
+            )?;
+            tx.commit()?;
+            return Ok(OrdinaryReleaseOutcome::CancelledRequiresTeardown);
         }
         if let Some(jid) = job_id.or(fenced_job_id) {
             let local_job_cancelled = tx
@@ -6620,10 +6884,10 @@ fn release_ticket_once_inner(
             }
         }
     }
-    if is_ticket_fenced(fenced_job_id, fence_reason.as_deref()) {
-        // Durably fenced ticket (including provisional `'teardown in progress'` on non-confirmed
-        // exit): local process exit MUST NOT release the allocation. Clear any bounded release
-        // deadline so backfill cannot assume a bogus completion time.
+    if is_ticket_fenced(fenced_job_id, fence_reason.as_deref()) || has_partial_release {
+        // Durably fenced ticket (including provisional `'teardown in progress'` or an active
+        // partial release reservation): ordinary release MUST NOT drop the allocation. Clear any
+        // bounded release deadline so backfill cannot assume a bogus completion time.
         tx.execute(
             "UPDATE resource_tickets SET release_by_epoch = NULL WHERE seq = ?1",
             params![seq],
@@ -6730,6 +6994,10 @@ pub fn unfence_and_release_ticket_raw(conn: &Connection, seq: i64, job_id: i64) 
             );
         }
     }
+    conn.execute(
+        "DELETE FROM resource_partial_releases WHERE ticket_seq = ?1",
+        params![seq],
+    )?;
     conn.execute(
         "DELETE FROM resource_allocations WHERE ticket_seq = ?1",
         params![seq],
@@ -9980,11 +10248,29 @@ pub fn manual_release(conn: &mut Connection, seq: i64, force: bool) -> Result<()
                     "ticket #{seq} is durably fenced{job_part}{reason_part}; verify cleanup before authorizing a forced release"
                 );
             }
+            let partial_row: Option<(String, i64, String)> = tx
+                .query_row(
+                    "SELECT token, caller_pid, started_at FROM resource_partial_releases WHERE ticket_seq = ?1",
+                    params![seq],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if let Some((_, caller_pid, started_at)) = &partial_row {
+                if !force {
+                    bail!(
+                        "ticket #{seq} has an active partial release in progress (caller PID {caller_pid}, started {started_at}); wait for it to finish or verify cleanup before passing --force"
+                    );
+                }
+            }
             if is_process_alive(pid, ticks) && !force {
                 bail!(
                     "ticket #{seq} is still owned by live PID {pid}; pass --force to forcibly release"
                 );
             }
+            tx.execute(
+                "DELETE FROM resource_partial_releases WHERE ticket_seq = ?1",
+                params![seq],
+            )?;
             tx.execute("DELETE FROM resource_allocations WHERE ticket_seq = ?1", params![seq])?;
             tx.execute(
                 "UPDATE resource_tickets SET fenced_job_id = NULL, fence_reason = NULL, state = 'released', released_at = ?1, release_by_epoch = NULL WHERE seq = ?2",
@@ -10000,6 +10286,7 @@ pub fn manual_release(conn: &mut Connection, seq: i64, force: bool) -> Result<()
                     "forced": force,
                     "fenced_job_id": fenced_job_id,
                     "fence_reason": fence_reason,
+                    "partial_release_token": partial_row.as_ref().map(|(tok, _, _)| tok.as_str()),
                     "resources": serde_json::from_str::<serde_json::Value>(&resources_json)
                         .unwrap_or(serde_json::Value::String(resources_json)),
                     "cleanup_verified_by_peerswarm": false,
@@ -10009,6 +10296,889 @@ pub fn manual_release(conn: &mut Connection, seq: i64, force: bool) -> Result<()
             Ok(())
         },
     )
+}
+
+/// Options for [`drop_ticket_locks`] (`peerswarm resource drop`).
+#[derive(Debug)]
+pub struct DropOptions<'a> {
+    pub seq: i64,
+    pub locks: Vec<String>,
+    pub ready_file: Option<&'a Path>,
+    pub container: Option<&'a str>,
+    pub force: bool,
+    pub verify_budget: Duration,
+}
+
+/// Result of an atomic partial release (`peerswarm resource drop`).
+#[derive(Debug, Clone, Serialize)]
+pub struct DropResult {
+    pub ticket_seq: i64,
+    pub dropped_locks: Vec<String>,
+    pub remaining_locks: Vec<String>,
+    pub authorized_by: String,
+    pub teardown_checked: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DropTeardownContext<'a> {
+    pub ticket_seq: i64,
+    pub owner_pid: i64,
+    pub dropped_resources: &'a [String],
+    pub dropped_slots: &'a BTreeMap<String, Vec<i64>>,
+    pub remaining_resources: &'a [String],
+    pub container: Option<&'a str>,
+    pub remote_container_hosts: &'a [String],
+    pub remote_fail_closed_hosts: &'a [String],
+    pub local_has_container_target: bool,
+    pub local_fail_closed: bool,
+    pub local_fail_closed_remains: bool,
+    pub local_gpu_indices: &'a [u32],
+    pub ws_id: &'a str,
+    pub job_identity: Option<&'a ResolvedJobIdentity>,
+    pub verify_deadline: Instant,
+}
+
+fn verify_drop_workload_teardown(
+    ws: &Workspace,
+    conn: &Connection,
+    ctx: &DropTeardownContext<'_>,
+) -> std::result::Result<(), String> {
+    verify_drop_workload_teardown_with_tools(ws, conn, ctx, &TeardownTools::system())
+}
+
+fn verify_drop_workload_teardown_with_tools(
+    ws: &Workspace,
+    conn: &Connection,
+    ctx: &DropTeardownContext<'_>,
+    tools: &TeardownTools,
+) -> std::result::Result<(), String> {
+    let ownership = TicketOwnership {
+        conn,
+        seq: ctx.ticket_seq,
+        expected_pid: ctx.owner_pid,
+    };
+    if !ownership.is_still_held()? {
+        return Ok(());
+    }
+
+    let mut errors: Vec<String> = Vec::new();
+    if let Some(container) = ctx.container {
+        for host in ctx.remote_container_hosts {
+            if let Err(err) = stop_and_confirm_container(
+                container,
+                Some(host.as_str()),
+                ctx.verify_deadline,
+                Some(ownership),
+                tools,
+            ) {
+                errors.push(format!("{host}: {err}"));
+            }
+            if !ownership.is_still_held()? {
+                return Ok(());
+            }
+        }
+        if ctx.local_has_container_target {
+            if let Err(err) = stop_and_confirm_container(
+                container,
+                None,
+                ctx.verify_deadline,
+                Some(ownership),
+                tools,
+            ) {
+                errors.push(err);
+            }
+            if !ownership.is_still_held()? {
+                return Ok(());
+            }
+        }
+    }
+
+    // Never probe the host's live Docker socket, SSH remotes, or live GPUs during isolated unit
+    // tests unless explicitly wired to mock tools.
+    if !tools.skip_host_probe_isolation_guard
+        && (crate::config::is_test_env_isolation_active()
+            || crate::tmux::is_test_tmux_isolation_active())
+    {
+        return if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        };
+    }
+
+    if let Some(ident) = ctx.job_identity {
+        if ident.job_id.is_some() || ident.unit_name.is_some() {
+            for host in ctx.remote_fail_closed_hosts {
+                if !ownership.is_still_held()? {
+                    return Ok(());
+                }
+                match crate::docker_teardown::stop_and_verify_remote_job_containers(
+                    ws,
+                    host,
+                    ident.job_id.unwrap_or(0),
+                    ident.unit_name.as_deref().unwrap_or(""),
+                    ctx.verify_deadline,
+                ) {
+                    crate::docker_teardown::DockerTeardownCheck::ConfirmedClear { .. } => {}
+                    crate::docker_teardown::DockerTeardownCheck::StillRunning { reason } => {
+                        errors.push(format!("{host}: {reason}"));
+                    }
+                    crate::docker_teardown::DockerTeardownCheck::Unknown { reason } => {
+                        errors.push(format!("{host}: {reason}"));
+                    }
+                }
+            }
+        }
+    }
+    if !ownership.is_still_held()? {
+        return Ok(());
+    }
+
+    if !ctx.local_gpu_indices.is_empty() {
+        if let Err(err) = stop_and_confirm_local_gpus_clear(
+            ctx.local_gpu_indices,
+            ctx.verify_deadline,
+            ownership,
+            tools,
+        ) {
+            errors.push(err);
+        }
+        if !ownership.is_still_held()? {
+            return Ok(());
+        }
+    }
+
+    // Only check local labelled job containers when no other local fail-closed resource remains
+    // held on the ticket, avoiding stopping containers owned by a retained local resource (e.g.
+    // holding `gpu0,gpu1` and dropping `gpu0`, or holding `gpu0,export-mem` and dropping `export-mem`).
+    if ctx.local_fail_closed && !ctx.local_fail_closed_remains {
+        if let Err(err) = stop_and_confirm_labelled_job_containers(
+            ctx.ws_id,
+            ctx.job_identity,
+            ctx.ticket_seq,
+            ctx.verify_deadline,
+            true,
+            ownership,
+            tools,
+        ) {
+            errors.push(err);
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+fn verify_drop_ready_file(ready_file: &Path, seq: i64, expected_pid: i64) -> Result<()> {
+    let raw = std::fs::read_to_string(ready_file).with_context(|| {
+        format!(
+            "failed reading --ready-file {} for ticket #{seq}",
+            ready_file.display()
+        )
+    })?;
+    let val: serde_json::Value = serde_json::from_str(&raw).with_context(|| {
+        format!(
+            "invalid JSON in --ready-file {} for ticket #{seq}",
+            ready_file.display()
+        )
+    })?;
+    let file_seq = val.get("ticket_seq").and_then(serde_json::Value::as_i64);
+    let file_pid = val.get("pid").and_then(serde_json::Value::as_i64);
+    if file_seq != Some(seq) {
+        bail!(
+            "--ready-file {} matches ticket_seq {:?}, not ticket #{seq}",
+            ready_file.display(),
+            file_seq
+        );
+    }
+    if file_pid != Some(expected_pid) {
+        bail!(
+            "--ready-file {} matches holder PID {:?}, not current holder PID {expected_pid} of ticket #{seq}",
+            ready_file.display(),
+            file_pid
+        );
+    }
+    Ok(())
+}
+
+fn authorize_drop_caller(
+    seq: i64,
+    holder_pid: i64,
+    holder_ticks: i64,
+    ready_file: Option<&Path>,
+    force: bool,
+) -> Result<&'static str> {
+    if let Some(rf) = ready_file {
+        match verify_drop_ready_file(rf, seq, holder_pid) {
+            Ok(()) => return Ok("ready_file"),
+            Err(err) if !force => return Err(err),
+            Err(_) => return Ok("force"),
+        }
+    }
+    let (my_pid, my_ticks) = current_pid_and_ticks();
+    if my_pid == holder_pid && my_ticks == holder_ticks {
+        return Ok("holder_pid");
+    }
+    if ancestor_pids(my_pid)
+        .into_iter()
+        .any(|(p, t)| p == holder_pid && t == holder_ticks)
+    {
+        return Ok("ancestor_pid");
+    }
+    if force {
+        return Ok("force");
+    }
+    bail!(
+        "unauthorized partial release on ticket #{seq} (held by PID {holder_pid}): caller PID {my_pid} is not the holder or descendant; pass --ready-file matching ticket #{seq} or --force for operator recovery"
+    );
+}
+
+fn load_ticket_allocations_map_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    seq: i64,
+) -> Result<BTreeMap<String, Vec<i64>>> {
+    let mut stmt = tx.prepare(
+        "SELECT resource, slot_index FROM resource_allocations
+          WHERE ticket_seq = ?1
+          ORDER BY resource ASC, slot_index ASC",
+    )?;
+    let mut out: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    for row in stmt.query_map(params![seq], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })? {
+        let (res, slot) = row?;
+        out.entry(res).or_default().push(slot);
+    }
+    Ok(out)
+}
+
+fn clear_partial_release_reservation(
+    conn: &mut Connection,
+    seq: i64,
+    token: &str,
+) -> Result<()> {
+    let deadline = Instant::now() + RELEASE_BUSY_MAX_WAIT;
+    crate::db::retry_sqlite_busy_bounded_with_sleep(
+        RELEASE_BUSY_MAX_RETRIES,
+        RELEASE_BUSY_MAX_WAIT,
+        crate::db::SQLITE_BUSY_RETRY_BASE,
+        crate::db::SQLITE_BUSY_RETRY_MAX,
+        make_resource_retry_sleep(),
+        || {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let mut guard = crate::db::BusyTimeoutGuard::clamp(conn, remaining);
+            let tx = guard
+                .conn()
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "DELETE FROM resource_partial_releases WHERE ticket_seq = ?1 AND token = ?2",
+                params![seq, token],
+            )?;
+            tx.commit()?;
+            Ok(())
+        },
+    )
+}
+
+fn commit_partial_release_tx(
+    ws: &Workspace,
+    tx: &rusqlite::Transaction<'_>,
+    seq: i64,
+    dropped_locks: &[String],
+    remaining_locks: &[String],
+    reservation_token: Option<&str>,
+    owner: &str,
+    authorized_by: &str,
+    force: bool,
+    container: Option<&str>,
+    teardown_checked: bool,
+) -> Result<()> {
+    for res in dropped_locks {
+        tx.execute(
+            "DELETE FROM resource_allocations WHERE ticket_seq = ?1 AND resource = ?2",
+            params![seq, res],
+        )?;
+    }
+    let granted_json = serde_json::to_string(remaining_locks)?;
+    let updated = tx.execute(
+        "UPDATE resource_tickets
+            SET granted_resources_json = ?1
+          WHERE seq = ?2 AND state = 'held'",
+        params![granted_json, seq],
+    )?;
+    if updated != 1 {
+        bail!("ticket #{seq} changed state before partial release commit");
+    }
+    if let Some(tok) = reservation_token {
+        tx.execute(
+            "DELETE FROM resource_partial_releases WHERE ticket_seq = ?1 AND token = ?2",
+            params![seq, tok],
+        )?;
+    }
+    let actor = std::env::var("PEERSWARM_PEER")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if force {
+                "operator".to_string()
+            } else if !owner.trim().is_empty() {
+                owner.to_string()
+            } else {
+                "operator".to_string()
+            }
+        });
+    let summary = format!(
+        "Partially released [{}] from ticket #{seq} (remaining: [{}])",
+        dropped_locks.join(", "),
+        remaining_locks.join(", ")
+    );
+    log_event(
+        tx,
+        "resource.partial_release",
+        &actor,
+        &summary,
+        Some(&serde_json::json!({
+            "ticket_seq": seq,
+            "dropped_resources": dropped_locks,
+            "remaining_resources": remaining_locks,
+            "authorized_by": authorized_by,
+            "forced": force,
+            "container": container,
+            "teardown_checked": teardown_checked,
+        })),
+    )?;
+    let _ = ws;
+    Ok(())
+}
+
+/// Atomically release a subset of locks from a held ticket (`peerswarm resource drop`).
+///
+/// Enforces RFC #1719 §2.1 & §6 Codex [BLOCKER 2]:
+/// 1. Validates ticket state (`held`), non-fenced status (`!is_ticket_fenced`), authorization
+///    (holder PID, ancestor PID, matching `--ready-file`, or `--force`), member+companion closure
+///    (refusing partial-slot and companion-only drops), and non-empty remainder inside an
+///    `IMMEDIATE` transaction, writing a guarded reservation in `resource_partial_releases`.
+/// 2. Releases the SQLite writer lock before running fail-closed container/GPU teardown checks
+///    for any dropped resource with `fail_closed_teardown = true` (or `--container`).
+/// 3. Re-enters an `IMMEDIATE` transaction to revalidate ownership, `state = 'held'`, non-fenced
+///    status, reservation token, and exact still-held allocations before deleting the dropped
+///    allocations, updating `granted_resources_json`, clearing the reservation, and logging
+///    `resource.partial_release`.
+pub fn drop_ticket_locks(
+    ws: &Workspace,
+    conn: &mut Connection,
+    opts: DropOptions<'_>,
+) -> Result<DropResult> {
+    drop_ticket_locks_with_teardown(ws, conn, opts, |ws, conn, ctx| {
+        verify_drop_workload_teardown(ws, conn, ctx)
+    })
+}
+
+pub(crate) fn drop_ticket_locks_with_teardown<F>(
+    ws: &Workspace,
+    conn: &mut Connection,
+    opts: DropOptions<'_>,
+    mut verify_teardown: F,
+) -> Result<DropResult>
+where
+    F: FnMut(&Workspace, &Connection, &DropTeardownContext<'_>) -> std::result::Result<(), String>,
+{
+    let seq = opts.seq;
+    let mut requested: Vec<String> = Vec::new();
+    let mut seen_raw: HashSet<String> = HashSet::new();
+    for raw in &opts.locks {
+        let trimmed = raw.trim().trim_end_matches(".lock");
+        if trimmed.is_empty() {
+            bail!("invalid empty lock name in resource drop request");
+        }
+        if trimmed.contains(':') {
+            bail!(
+                "counted pool token '{trimmed}' is not valid for resource drop; specify concrete lock name(s)"
+            );
+        }
+        if !seen_raw.insert(trimmed.to_string()) {
+            bail!("duplicate lock '{trimmed}' in resource drop request for ticket #{seq}");
+        }
+        requested.push(trimmed.to_string());
+    }
+    if requested.is_empty() {
+        bail!("at least one lock must be specified for resource drop");
+    }
+    let requested_set: HashSet<&str> = requested.iter().map(String::as_str).collect();
+
+    struct Phase1Snapshot {
+        pid: i64,
+        pid_start_ticks: i64,
+        owner: String,
+        authorized_by: String,
+        token: Option<String>,
+        snap_allocs: BTreeMap<String, Vec<i64>>,
+        dropped_locks: Vec<String>,
+        dropped_slots: BTreeMap<String, Vec<i64>>,
+        remaining_locks: Vec<String>,
+        remote_container_hosts: Vec<String>,
+        remote_fail_closed_hosts: Vec<String>,
+        local_has_container_target: bool,
+        local_fail_closed: bool,
+        local_fail_closed_remains: bool,
+        local_gpu_indices: Vec<u32>,
+        job_identity: Option<ResolvedJobIdentity>,
+        needs_teardown_check: bool,
+    }
+
+    let phase1_deadline = Instant::now() + RELEASE_BUSY_MAX_WAIT;
+    let snap: Phase1Snapshot = crate::db::retry_sqlite_busy_bounded_with_sleep(
+        RELEASE_BUSY_MAX_RETRIES,
+        RELEASE_BUSY_MAX_WAIT,
+        crate::db::SQLITE_BUSY_RETRY_BASE,
+        crate::db::SQLITE_BUSY_RETRY_MAX,
+        make_resource_retry_sleep(),
+        || {
+            let remaining = phase1_deadline.saturating_duration_since(Instant::now());
+            let mut guard = crate::db::BusyTimeoutGuard::clamp(conn, remaining);
+            let tx = guard
+                .conn()
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let row: Option<(
+                String,
+                i64,
+                i64,
+                Option<i64>,
+                Option<String>,
+                Option<i64>,
+                String,
+                String,
+                Option<String>,
+            )> = tx
+                .query_row(
+                    "SELECT state, pid, pid_start_ticks, fenced_job_id, fence_reason,
+                            enclosing_gate_seq, owner, resources_json, granted_resources_json
+                       FROM resource_tickets
+                      WHERE seq = ?1",
+                    params![seq],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                            r.get(8)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((
+                state,
+                pid,
+                pid_start_ticks,
+                fenced_job_id,
+                fence_reason,
+                enclosing_gate_seq,
+                owner,
+                resources_json,
+                granted_resources_json,
+            )) = row
+            else {
+                bail!("resource ticket #{seq} not found");
+            };
+            if state != "held" {
+                bail!("cannot drop locks from ticket #{seq}: state is '{state}', expected 'held'");
+            }
+            if is_ticket_fenced(fenced_job_id, fence_reason.as_deref()) {
+                let job_part = fenced_job_id
+                    .map(|jid| format!(" to job #{jid}"))
+                    .unwrap_or_default();
+                let reason_part = fence_reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default();
+                bail!(
+                    "refusing partial release on fenced ticket #{seq}{job_part}{reason_part}; verify cleanup and use 'peerswarm resource release {seq} --force' if operator recovery is authorized"
+                );
+            }
+            let authorized_by =
+                authorize_drop_caller(seq, pid, pid_start_ticks, opts.ready_file, opts.force)?;
+
+            let existing_res: Option<(String, i64, i64, String)> = tx
+                .query_row(
+                    "SELECT token, caller_pid, caller_pid_start_ticks, started_at
+                       FROM resource_partial_releases
+                      WHERE ticket_seq = ?1",
+                    params![seq],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            if let Some((_, caller_pid, caller_ticks, started_at)) = existing_res {
+                if is_process_alive(caller_pid, caller_ticks) {
+                    bail!(
+                        "partial release already in progress for ticket #{seq} (caller PID {caller_pid}, started {started_at})"
+                    );
+                }
+                if !opts.force {
+                    bail!(
+                        "stale partial release reservation exists for ticket #{seq} from dead caller PID {caller_pid} (started {started_at}); verify teardown and retry with --force"
+                    );
+                }
+                tx.execute(
+                    "DELETE FROM resource_partial_releases WHERE ticket_seq = ?1",
+                    params![seq],
+                )?;
+            }
+
+            let snap_allocs = load_ticket_allocations_map_in_tx(&tx, seq)?;
+            if snap_allocs.is_empty() {
+                if let Some(gate_seq) = enclosing_gate_seq {
+                    bail!(
+                        "cannot partially release nested pass-through ticket #{seq}: it owns no allocations (drop from owning ticket #{gate_seq})"
+                    );
+                }
+                bail!("ticket #{seq} holds no resource allocations to drop");
+            }
+
+            let orig_tokens: Vec<String> =
+                serde_json::from_str::<Vec<String>>(&resources_json).unwrap_or_default();
+            let granted_tokens: Vec<String> = granted_resources_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                .unwrap_or_default();
+            for r in &requested {
+                let is_defined = ws.config.resources.definitions.is_empty()
+                    || ws.config.resources.definitions.contains_key(r)
+                    || ws.config.resources.order.iter().any(|o| o == r);
+                if !is_defined && !snap_allocs.contains_key(r) {
+                    bail!("unknown or invalid resource '{r}' in resource drop for ticket #{seq}");
+                }
+                if !snap_allocs.contains_key(r) {
+                    if orig_tokens.iter().any(|o| o == r)
+                        || granted_tokens.iter().any(|g| g == r)
+                    {
+                        bail!(
+                            "resource '{r}' is not currently held on ticket #{seq} (already freed or never granted)"
+                        );
+                    }
+                    bail!("resource '{r}' is not held on ticket #{seq}");
+                }
+            }
+
+            // Atomic member + companion closure; refuse partial-slot and companion-only drops.
+            let mut drop_set: BTreeSet<String> = BTreeSet::new();
+            for r in &requested {
+                if let Some((_, pool)) = ws.pool_for_member(r) {
+                    let cap = ws.resource_capacity(r);
+                    let expected_slots: Vec<i64> = (0..cap as i64).collect();
+                    let held_slots = snap_allocs.get(r).expect("validated held");
+                    if held_slots != &expected_slots {
+                        bail!(
+                            "refusing partial-slot drop of pool member '{r}' on ticket #{seq}: holds {held_slots:?}, expected all {cap} slot(s) (0..{cap})"
+                        );
+                    }
+                    drop_set.insert(r.clone());
+                    if let Some(comps) = pool.member_companions.get(r) {
+                        for c in comps {
+                            let c_cap = ws.resource_capacity(c);
+                            let c_expected: Vec<i64> = (0..c_cap as i64).collect();
+                            let Some(c_held) = snap_allocs.get(c) else {
+                                bail!(
+                                    "refusing drop of pool member '{r}' on ticket #{seq}: required companion '{c}' is missing from ticket allocations"
+                                );
+                            };
+                            if c_held != &c_expected {
+                                bail!(
+                                    "refusing drop of pool member '{r}' on ticket #{seq}: companion '{c}' holds {c_held:?}, expected all {c_cap} slot(s) (0..{c_cap})"
+                                );
+                            }
+                            drop_set.insert(c.clone());
+                        }
+                    }
+                } else if let Some((_, _, owner_member)) = ws.pool_member_for_companion(r) {
+                    if snap_allocs.contains_key(owner_member)
+                        && !requested_set.contains(owner_member)
+                    {
+                        bail!(
+                            "refusing companion-only drop of '{r}' on ticket #{seq} while pool member '{owner_member}' remains held; drop '{owner_member}' instead (drops member and companion atomically)"
+                        );
+                    }
+                    drop_set.insert(r.clone());
+                } else {
+                    drop_set.insert(r.clone());
+                }
+            }
+
+            let mut dropped_locks: Vec<String> = drop_set.iter().cloned().collect();
+            ws.sort_concrete_resources(&mut dropped_locks);
+            let mut remaining_locks: Vec<String> = snap_allocs
+                .keys()
+                .filter(|k| !drop_set.contains(*k))
+                .cloned()
+                .collect();
+            ws.sort_concrete_resources(&mut remaining_locks);
+            if remaining_locks.is_empty() {
+                bail!(
+                    "cannot drop all remaining locks [{}] from ticket #{seq}; use 'peerswarm resource release {seq}' for full release",
+                    dropped_locks.join(", ")
+                );
+            }
+
+            let db_fail_closed = load_db_fail_closed_policy(&tx);
+            let mut remote_container_hosts_set: BTreeSet<String> = BTreeSet::new();
+            let mut remote_fail_closed_hosts_set: BTreeSet<String> = BTreeSet::new();
+            let mut local_has_container_target = false;
+            let mut local_fail_closed = false;
+            let mut dropped_slots: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+            for r in &dropped_locks {
+                if let Some(slots) = snap_allocs.get(r) {
+                    dropped_slots.insert(r.clone(), slots.clone());
+                }
+                let is_fc = resource_requires_fail_closed_teardown_with_policy(
+                    ws,
+                    &db_fail_closed,
+                    r,
+                );
+                if let Some(host) = resource_owner_host(ws, r) {
+                    remote_container_hosts_set.insert(host.clone());
+                    if is_fc {
+                        remote_fail_closed_hosts_set.insert(host);
+                    }
+                } else {
+                    local_has_container_target = true;
+                    if is_fc {
+                        local_fail_closed = true;
+                    }
+                }
+            }
+            let local_fail_closed_remains = remaining_locks.iter().any(|r| {
+                resource_owner_host(ws, r).is_none()
+                    && resource_requires_fail_closed_teardown_with_policy(ws, &db_fail_closed, r)
+            });
+            let local_gpu_indices = owned_local_gpu_indices(ws, &dropped_slots);
+            let needs_teardown_check = opts.container.is_some()
+                || local_fail_closed
+                || !remote_fail_closed_hosts_set.is_empty();
+
+            let token = if needs_teardown_check {
+                let tok = uuid::Uuid::new_v4().to_string();
+                let (caller_pid, caller_ticks) = current_pid_and_ticks();
+                let dropping_json = serde_json::to_string(&dropped_locks)?;
+                tx.execute(
+                    "INSERT INTO resource_partial_releases
+                        (ticket_seq, token, dropping_resources_json, caller_pid, caller_pid_start_ticks, started_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![seq, tok, dropping_json, caller_pid, caller_ticks, now_iso()],
+                )?;
+                Some(tok)
+            } else {
+                // Pure CPU-only drop with no `--container`: commit atomically in one transaction.
+                commit_partial_release_tx(
+                    ws,
+                    &tx,
+                    seq,
+                    &dropped_locks,
+                    &remaining_locks,
+                    None,
+                    &owner,
+                    authorized_by,
+                    opts.force,
+                    opts.container,
+                    false,
+                )?;
+                None
+            };
+
+            let job_identity = if needs_teardown_check {
+                resolve_job_container_identity(&tx, seq)
+            } else {
+                None
+            };
+            tx.commit()?;
+            Ok(Phase1Snapshot {
+                pid,
+                pid_start_ticks,
+                owner,
+                authorized_by: authorized_by.to_string(),
+                token,
+                snap_allocs,
+                dropped_locks,
+                dropped_slots,
+                remaining_locks,
+                remote_container_hosts: remote_container_hosts_set.into_iter().collect(),
+                remote_fail_closed_hosts: remote_fail_closed_hosts_set.into_iter().collect(),
+                local_has_container_target,
+                local_fail_closed,
+                local_fail_closed_remains,
+                local_gpu_indices,
+                job_identity,
+                needs_teardown_check,
+            })
+        },
+    )?;
+
+    let Some(token) = snap.token else {
+        return Ok(DropResult {
+            ticket_seq: seq,
+            dropped_locks: snap.dropped_locks,
+            remaining_locks: snap.remaining_locks,
+            authorized_by: snap.authorized_by,
+            teardown_checked: false,
+        });
+    };
+
+    // SQLite writer lock is released before running remote/local teardown verification.
+    let ws_id = crate::ephemeral::workspace_id(ws);
+    let ctx = DropTeardownContext {
+        ticket_seq: seq,
+        owner_pid: snap.pid,
+        dropped_resources: &snap.dropped_locks,
+        dropped_slots: &snap.dropped_slots,
+        remaining_resources: &snap.remaining_locks,
+        container: opts.container,
+        remote_container_hosts: &snap.remote_container_hosts,
+        remote_fail_closed_hosts: &snap.remote_fail_closed_hosts,
+        local_has_container_target: snap.local_has_container_target,
+        local_fail_closed: snap.local_fail_closed,
+        local_fail_closed_remains: snap.local_fail_closed_remains,
+        local_gpu_indices: &snap.local_gpu_indices,
+        ws_id: &ws_id,
+        job_identity: snap.job_identity.as_ref(),
+        verify_deadline: Instant::now() + opts.verify_budget,
+    };
+    if let Err(reason) = verify_teardown(ws, conn, &ctx) {
+        if let Err(clear_err) = clear_partial_release_reservation(conn, seq, &token) {
+            eprintln!(
+                "peerswarm resource: warning: failed clearing partial release reservation on ticket #{seq}: {clear_err:#}"
+            );
+        }
+        bail!(
+            "partial release of [{}] from ticket #{seq} aborted (locks remain held): {reason}",
+            snap.dropped_locks.join(", ")
+        );
+    }
+
+    // Phase 2: re-enter IMMEDIATE tx, revalidate ownership/state/non-fenced/token/allocations,
+    // then commit the drop or clear only our reservation fail-closed.
+    let phase2_deadline = Instant::now() + RELEASE_BUSY_MAX_WAIT;
+    let drop_set: BTreeSet<String> = snap.dropped_locks.iter().cloned().collect();
+    let final_remaining: Vec<String> = crate::db::retry_sqlite_busy_bounded_with_sleep(
+        RELEASE_BUSY_MAX_RETRIES,
+        RELEASE_BUSY_MAX_WAIT,
+        crate::db::SQLITE_BUSY_RETRY_BASE,
+        crate::db::SQLITE_BUSY_RETRY_MAX,
+        make_resource_retry_sleep(),
+        || {
+            let remaining = phase2_deadline.saturating_duration_since(Instant::now());
+            let mut guard = crate::db::BusyTimeoutGuard::clamp(conn, remaining);
+            let tx = guard
+                .conn()
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let row: Option<(String, i64, i64, Option<i64>, Option<String>)> = tx
+                .query_row(
+                    "SELECT state, pid, pid_start_ticks, fenced_job_id, fence_reason
+                       FROM resource_tickets
+                      WHERE seq = ?1",
+                    params![seq],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            let cur_token: Option<String> = tx
+                .query_row(
+                    "SELECT token FROM resource_partial_releases WHERE ticket_seq = ?1",
+                    params![seq],
+                    |r| r.get(0),
+                )
+                .optional()?;
+
+            let abort = |tx: rusqlite::Transaction<'_>, msg: String| -> Result<Vec<String>> {
+                tx.execute(
+                    "DELETE FROM resource_partial_releases WHERE ticket_seq = ?1 AND token = ?2",
+                    params![seq, token],
+                )?;
+                tx.commit()?;
+                bail!("{msg}");
+            };
+
+            let Some((state, pid, pid_start_ticks, fenced_job_id, fence_reason)) = row else {
+                return abort(
+                    tx,
+                    format!("partial release aborted: ticket #{seq} disappeared during teardown verification"),
+                );
+            };
+            if state != "held" {
+                return abort(
+                    tx,
+                    format!("partial release aborted: ticket #{seq} is no longer held (state='{state}')"),
+                );
+            }
+            if pid != snap.pid || pid_start_ticks != snap.pid_start_ticks {
+                return abort(
+                    tx,
+                    format!("partial release aborted: ticket #{seq} ownership changed during teardown verification"),
+                );
+            }
+            if is_ticket_fenced(fenced_job_id, fence_reason.as_deref()) {
+                return abort(
+                    tx,
+                    format!("partial release aborted: ticket #{seq} became fenced during teardown verification (locks remain held)"),
+                );
+            }
+            if cur_token.as_deref() != Some(token.as_str()) {
+                return abort(
+                    tx,
+                    format!("partial release aborted: reservation for ticket #{seq} was cleared or replaced during teardown verification"),
+                );
+            }
+            let now_allocs = load_ticket_allocations_map_in_tx(&tx, seq)?;
+            if now_allocs != snap.snap_allocs {
+                return abort(
+                    tx,
+                    format!("partial release aborted: allocations on ticket #{seq} changed during teardown verification"),
+                );
+            }
+            let mut remaining_locks: Vec<String> = now_allocs
+                .keys()
+                .filter(|k| !drop_set.contains(*k))
+                .cloned()
+                .collect();
+            ws.sort_concrete_resources(&mut remaining_locks);
+            if remaining_locks.is_empty() {
+                return abort(
+                    tx,
+                    format!("partial release aborted: no locks would remain on ticket #{seq}"),
+                );
+            }
+            commit_partial_release_tx(
+                ws,
+                &tx,
+                seq,
+                &snap.dropped_locks,
+                &remaining_locks,
+                Some(&token),
+                &snap.owner,
+                &snap.authorized_by,
+                opts.force,
+                opts.container,
+                snap.needs_teardown_check,
+            )?;
+            tx.commit()?;
+            Ok(remaining_locks)
+        },
+    )?;
+
+    Ok(DropResult {
+        ticket_seq: seq,
+        dropped_locks: snap.dropped_locks,
+        remaining_locks: final_remaining,
+        authorized_by: snap.authorized_by,
+        teardown_checked: snap.needs_teardown_check,
+    })
 }
 
 fn merge_held_env(var: &str, added: &[String]) -> String {

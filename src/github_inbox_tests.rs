@@ -4219,7 +4219,7 @@ mod review_5854_probes {
         let bad: i64 = c
             .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(db::get_meta(&c, "version").as_deref(), Some("32"));
+        assert_eq!(db::get_meta(&c, "version").as_deref(), Some(db::SCHEMA_VERSION));
         assert_eq!(bad, 0);
     }
 
