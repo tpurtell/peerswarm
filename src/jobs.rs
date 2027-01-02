@@ -1612,7 +1612,14 @@ exit "$STATUS"
                 unit_base.clone(),
                 "--collect".into(),
                 "--expand-environment=no".into(),
-                "--property=KillMode=control-group".into(),
+                // Use `KillMode=mixed` (Item #1797): `runner_full` traps TERM/INT/HUP and forwards
+                // SIGTERM strictly to its direct child (`CHILD_PID`), waiting for teardown to finish.
+                // Signaling only MainPID first lets a job's EXIT/TERM cleanup handler stop remote
+                // containers and run `peerswarm resource drop` BEFORE its `peerswarm resource hold`
+                // helper (or `resource exec` / `_remote-exec` child) is terminated; once MainPID
+                // exits or `TimeoutStopSec=90s` elapses, systemd sends SIGKILL to every remaining
+                // process in the unit's control group.
+                "--property=KillMode=mixed".into(),
                 "--property=TimeoutStopSec=90s".into(),
                 format!("--setenv=PATH={path_env}"),
                 format!("--setenv=HOME={home_env}"),
@@ -2258,6 +2265,11 @@ pub(crate) fn build_remote_unit_command(
             extra_setenv.push_str(&shell_quote(&format!("--setenv=CARGO_BUILD_JOBS={bj}")));
         }
     }
+    // Remote worker units intentionally keep `KillMode=control-group`: the remote `bash -lc`
+    // main process runs the payload in a subshell/pipeline with no signal-forwarding trap, so
+    // `KillMode=mixed` would SIGKILL the payload as soon as `bash -lc` dies on SIGTERM without
+    // delivering graceful SIGTERM to the payload. Coordinator leases are held inside the
+    // coordinator's local supervisor unit (`KillMode=mixed`), never on worker hosts.
     let launch_part = format!(
         "cd {wd} && systemd-run --user --unit={unit} --collect {wait_flags}--expand-environment=no --property=KillMode=control-group --property=TimeoutStopSec={stop_to}s {cleanup_property}--setenv=PATH=\"$PATH\" --setenv=HOME=\"$HOME\" {rlog_env} {rexit_env}{extra_setenv} --working-directory=\"$PWD\" -- /usr/bin/env bash -lc {body}",
         wd = shell_quote(workdir),
@@ -2830,7 +2842,7 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
     install_remote_signal_handlers();
     // Record our parent (`peerswarm resource exec`) PID so if the local supervisor is SIGKILLed
     // in non-systemd (`setsid`) environments, this child does not linger orphaned and race with
-    // `reconcile_fenced_remote_job` (matching systemd `KillMode=control-group` crash semantics).
+    // `reconcile_fenced_remote_job` (matching systemd `KillMode=mixed`/`control-group` crash semantics).
     let initial_ppid = unsafe { libc::getppid() };
 
     let conn = match open_remote_exec_db(ws) {
@@ -3144,8 +3156,9 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
     loop {
         if unsafe { libc::getppid() } != initial_ppid {
             // Parent `peerswarm resource exec` died abruptly (SIGKILL/OOM); mirror systemd
-            // `KillMode=control-group` by terminating our local ssh client and exiting without
-            // unfencing so `reconcile_fenced_remote_job` owns crash recovery deterministically.
+            // `KillMode=mixed`/`control-group` cgroup SIGKILL semantics by terminating our local
+            // ssh client and exiting without unfencing so `reconcile_fenced_remote_job` owns crash
+            // recovery deterministically.
             signal_process_group(ssh_pgid, libc::SIGKILL);
             let _ = child.kill();
             let _ = child.wait();
@@ -3201,9 +3214,10 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
 
             match status.code() {
                 None => {
-                    // Local ssh was terminated by a signal (e.g. systemd KillMode=control-group
-                    // delivered SIGTERM to ssh microseconds before our handler ran). Wait briefly
-                    // for our signal to settle; launch child is already reaped, now stop & verify.
+                    // Local ssh was terminated by a signal (e.g. legacy systemd
+                    // KillMode=control-group or an external signal delivered SIGTERM to ssh
+                    // microseconds before our handler ran). Wait briefly for our signal to settle;
+                    // launch child is already reaped, now stop & verify.
                     thread::sleep(Duration::from_millis(50));
                     let sig_eff = {
                         let s = REMOTE_RECEIVED_SIGNAL.load(Ordering::SeqCst);
@@ -5591,9 +5605,10 @@ fn check_local_supervisor_state(
             LocalUnitState::Failed { .. }
             | LocalUnitState::Inactive { .. }
             | LocalUnitState::NotFound => {
-                // With KillMode=control-group, systemd reporting NotFound/Inactive/Failed means the
-                // unit cgroup has exited. Only treat `job.pid` as Alive if we have a matching
-                // positive `pid_start_ticks` (preventing PID-reuse lockups after reboot/recycling).
+                // With KillMode=mixed (or legacy KillMode=control-group), systemd reporting
+                // NotFound/Inactive/Failed means the unit cgroup has exited. Only treat `job.pid`
+                // as Alive if we have a matching positive `pid_start_ticks` (preventing PID-reuse
+                // lockups after reboot/recycling).
                 if verified_live_pid(job.pid, job.pid_start_ticks).is_some() {
                     return LocalSupervisorState::Alive;
                 }
@@ -11112,5 +11127,77 @@ model = "claude-opus-5-6"
         assert_eq!(w.container_until, finished_ts + 5);
         assert!(w.container_since > w.query_since);
         assert!(oomd_query_windows("not-a-timestamp", finished).is_none());
+    }
+
+    #[test]
+    fn remote_unit_command_keeps_control_group_kill_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("peerswarm.toml"),
+            "[project]\nname=\"fixture\"\nmaster=\"agy\"\n[peers.agy]\ncli=\"agy\"\nvendor=\"google\"\nmodel=\"m\"\n",
+        )
+        .unwrap();
+        let ws = Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        let layout = RemoteLayout {
+            remote_units_dir: "/tmp/remote-units".into(),
+            remote_repo_root: None,
+            remote_state_dir: None,
+        };
+        let lease = RemoteLeaseEnv {
+            locks_csv: "maxq-build",
+            fence_id: "17:3",
+            remote_host: "maxq",
+            claim_dir: "/tmp/remote-units/u1.claim",
+            parent_alloc_slots_json: "{\"maxq-build\":[0]}",
+            parent_exclusive: false,
+            parent_release_by_epoch: None,
+            compat_prefix: None,
+            default_build_jobs: None,
+        };
+        let supervised = build_remote_unit_command(
+            &ws,
+            "maxq",
+            WorkerCompatPolicy::Legacy,
+            &layout,
+            "/tmp/wd",
+            "u1-r1-0123456789abcdef0123456789abcdef",
+            "sleep 10",
+            true,
+            60,
+            Some(&lease),
+            17,
+            None,
+        );
+        assert!(
+            supervised.contains("--property=KillMode=control-group"),
+            "remote supervised worker unit must keep KillMode=control-group: {supervised}"
+        );
+        assert!(
+            !supervised.contains("--property=KillMode=mixed"),
+            "remote supervised worker unit must not use KillMode=mixed: {supervised}"
+        );
+
+        let direct = build_remote_unit_command(
+            &ws,
+            "maxq",
+            WorkerCompatPolicy::Legacy,
+            &layout,
+            "/tmp/wd",
+            "u2-r1-0123456789abcdef0123456789abcdef",
+            "sleep 10",
+            false,
+            60,
+            None,
+            18,
+            None,
+        );
+        assert!(
+            direct.contains("--property=KillMode=control-group"),
+            "remote direct worker unit must keep KillMode=control-group: {direct}"
+        );
+        assert!(
+            !direct.contains("--property=KillMode=mixed"),
+            "remote direct worker unit must not use KillMode=mixed: {direct}"
+        );
     }
 }
