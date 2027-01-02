@@ -1414,8 +1414,11 @@ pub(crate) fn run_job_with_slots(
         // - Routes 100% of job stdout/stderr directly to `{log_file}` (zero `tee` pipe buffer
         //   loss or SIGPIPE risk on stop/crash; FD 3 closed in child)
         // - Quotes all diagnostic fields safely via printf
-        // - Traps TERM/INT/HUP so `peerswarm resource exec` / `_remote-exec` / `_supervise`
-        //   completes cleanup
+        // - Traps TERM/INT/HUP, launches the child in its own process group (`set -m`), forwards
+        //   SIGTERM to `-$CHILD_PID`, and drains `-$CHILD_PID` (bounded below TimeoutStopSec) so
+        //   both direct supervisors (`resource exec` / `_remote-exec` / `_supervise`) and inner
+        //   scripts under `bash -c` / `timeout` complete cleanup while `setsid` lock holders stay
+        //   isolated in separate sessions
         let item_export = args
             .item_id
             .map(|iid| format!("export PEERSWARM_ITEM_ID={iid}"))
@@ -1480,14 +1483,21 @@ printf '%s\n' "$_START_LINE"
 printf '%s\n' "$_START_LINE" >&3 2>/dev/null || true
 CHILD_PID=""
 SIGNALED=0
-on_signal() {{
-    SIGNALED=1
+STOP_REQUESTED=0
+CHILD_SIGNALED=0
+signal_child_group() {{
     if [ -n "$CHILD_PID" ]; then
-        kill -TERM "$CHILD_PID" 2>/dev/null || true
+        CHILD_SIGNALED=1
+        kill -TERM -- "-$CHILD_PID" 2>/dev/null || kill -TERM "$CHILD_PID" 2>/dev/null || true
     fi
 }}
+on_signal() {{
+    SIGNALED=1
+    STOP_REQUESTED=1
+    signal_child_group
+}}
 trap 'on_signal' TERM INT HUP
-if [ "$SIGNALED" -eq 1 ]; then
+if [ "$STOP_REQUESTED" -eq 1 ]; then
     STATUS=143
     _STOP_LINE="$(printf '[peerswarm-job #%s %s] stopped before launch %s exit=%s' {job_id} {unit_q} "$(date -Is)" "$STATUS")"
     printf '%s\n' "$_STOP_LINE"
@@ -1500,10 +1510,12 @@ if [ "$SIGNALED" -eq 1 ]; then
     exit "$STATUS"
 fi
 set +e
-{exec_line} 3>&- &
+set -m
+{exec_line} </dev/null 3>&- &
 CHILD_PID=$!
-if [ "$SIGNALED" -eq 1 ]; then
-    kill -TERM "$CHILD_PID" 2>/dev/null || true
+set +m
+if [ "$STOP_REQUESTED" -eq 1 ] && [ "$CHILD_SIGNALED" -eq 0 ]; then
+    signal_child_group
 fi
 STATUS=0
 while true; do
@@ -1516,6 +1528,15 @@ while true; do
     STATUS=$RC
     break
 done
+if [ "$STOP_REQUESTED" -eq 1 ]; then
+    _DRAIN_DEADLINE=$((SECONDS + 80))
+    while [ "$SECONDS" -lt "$_DRAIN_DEADLINE" ] && kill -0 -- "-$CHILD_PID" 2>/dev/null; do
+        sleep 0.1
+    done
+    if kill -0 -- "-$CHILD_PID" 2>/dev/null; then
+        kill -KILL -- "-$CHILD_PID" 2>/dev/null || true
+    fi
+fi
 set -e
 if ! ( printf '%s\n' "$STATUS" > {exit_file}.tmp && mv -f {exit_file}.tmp {exit_file} ); then
     printf '[peerswarm-job #%s %s] ERROR: failed publishing exit file %s\n' {job_id} {unit_q} {exit_file} >&3 2>/dev/null || true
@@ -1612,13 +1633,14 @@ exit "$STATUS"
                 unit_base.clone(),
                 "--collect".into(),
                 "--expand-environment=no".into(),
-                // Use `KillMode=mixed` (Item #1797): `runner_full` traps TERM/INT/HUP and forwards
-                // SIGTERM strictly to its direct child (`CHILD_PID`), waiting for teardown to finish.
-                // Signaling only MainPID first lets a job's EXIT/TERM cleanup handler stop remote
-                // containers and run `peerswarm resource drop` BEFORE its `peerswarm resource hold`
-                // helper (or `resource exec` / `_remote-exec` child) is terminated; once MainPID
-                // exits or `TimeoutStopSec=90s` elapses, systemd sends SIGKILL to every remaining
-                // process in the unit's control group.
+                // Use `KillMode=mixed` (Item #1797): `runner_full` launches its direct child in its
+                // own process group (`set -m`), traps TERM/INT/HUP, forwards SIGTERM to `-$CHILD_PID`,
+                // and drains `-$CHILD_PID` (up to 80s, safely below `TimeoutStopSec=90s`) before
+                // exiting. Signaling MainPID first lets direct scripts and inner scripts under
+                // `bash -c` / `timeout` run EXIT/TERM cleanup (stop remote containers, `resource drop`)
+                // while `setsid` lock holders (`peerswarm resource hold`) stay isolated in separate
+                // sessions; once MainPID exits or `TimeoutStopSec=90s` elapses, systemd SIGKILLs every
+                // remaining process in the unit's control group.
                 "--property=KillMode=mixed".into(),
                 "--property=TimeoutStopSec=90s".into(),
                 format!("--setenv=PATH={path_env}"),

@@ -44840,981 +44840,351 @@ capacity = 2
     assert_eq!(still_held, 1, "ostrich must remain allocated");
 }
 
-#[test]
-fn test_item1797_systemd_run_kill_mode_local_and_remote() {
+fn item1797_write_exe(path: &Path, body: &str) {
     use std::os::unix::fs::PermissionsExt;
-
-    let bin = bin_path();
-    let (_tmp, root) = setup_temp_repo();
-    let cfg_path = root.join("peerswarm.toml");
-    let mut cfg = std::fs::read_to_string(&cfg_path).unwrap();
-    let cut = cfg.find("[resources]").unwrap();
-    cfg.truncate(cut);
-    cfg.push_str(
-        r#"[resources]
-order = ["build", "worker1-build"]
-
-[resources.definitions.build]
-capacity = 2
-
-[resources.definitions.worker1-build]
-capacity = 1
-ssh_host = "worker1"
-
-[[remote_hosts]]
-host = "worker1"
-worker_compat = "legacy"
-"#,
-    );
-    std::fs::write(&cfg_path, cfg).unwrap();
-
-    let ws = Workspace::discover(Some(&root)).unwrap();
-    state::init_workspace(&ws, true).unwrap();
-
-    let mock = root.join("mock-killmode-argv");
-    std::fs::create_dir_all(&mock).unwrap();
-    let srun_capture = root.join("srun-argv.txt");
-    let ssh_capture = root.join("ssh-cmds.txt");
-    let write_exe = |path: &Path, contents: &str| {
-        std::fs::write(path, contents).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    };
-    write_exe(
-        &mock.join("systemctl"),
-        "#!/bin/sh\ncase \"$2\" in is-system-running) echo running;; show) echo 0;; *) exit 1;; esac\n",
-    );
-    write_exe(
-        &mock.join("systemd-run"),
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$MOCK_SRUN_CAPTURE\"\n",
-    );
-    write_exe(&mock.join("setsid"), "#!/bin/sh\nexit 99\n");
-    write_exe(
-        &mock.join("ssh"),
-        &format!(
-            r#"#!/usr/bin/env bash
-set -uo pipefail
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-        -n|-T|-t|-q|-v|-f|-N) shift ;;
-        -o|-p|-i|-l|-F|-W|-J) shift 2 ;;
-        --) shift; break ;;
-        -*) shift ;;
-        *) break ;;
-    esac
-done
-shift || true
-CMD="$*"
-if [[ "$CMD" == *"PEERSWARM_LAYOUT_PROBE"* ]]; then
-    printf 'REMOTE_UNITS_DIR=/tmp/mock-remote-units\n'
-    exit 0
-fi
-printf '%s\n' "$CMD" >> {}
-exit 0
-"#,
-            tmux::shell_quote(ssh_capture.to_str().unwrap())
-        ),
-    );
-
-    let path_env = format!("{}:/usr/bin:/bin", mock.display());
-    let run_job_cli = |extra: &[&str]| {
-        let _ = std::fs::remove_file(&srun_capture);
-        let mut args = vec![
-            "--root",
-            root.to_str().unwrap(),
-            "job",
-            "run",
-            "--peer",
-            "agy",
-            "--workdir",
-            root.to_str().unwrap(),
-        ];
-        args.extend_from_slice(extra);
-        args.extend_from_slice(&["--", "true"]);
-        let out = Command::new(&bin)
-            .current_dir(&root)
-            .env("PATH", &path_env)
-            .env("PEERSWARM_BIN", &bin)
-            .env("MOCK_SRUN_CAPTURE", &srun_capture)
-            .args(&args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "job run {extra:?} failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-
-    // 1. Local lockless job (e.g. build.sh / wip.sh): local supervisor unit MUST use KillMode=mixed.
-    run_job_cli(&["--name", "local-raw-km"]);
-    let argv_raw = std::fs::read_to_string(&srun_capture).unwrap();
-    let lines_raw: Vec<&str> = argv_raw.lines().collect();
-    assert!(
-        lines_raw.contains(&"--property=KillMode=mixed"),
-        "local lockless job must use KillMode=mixed, got:\n{argv_raw}"
-    );
-    assert!(
-        lines_raw.contains(&"--property=TimeoutStopSec=90s"),
-        "local lockless job must keep TimeoutStopSec=90s, got:\n{argv_raw}"
-    );
-    assert!(
-        !argv_raw.contains("KillMode=control-group"),
-        "local lockless job must not use KillMode=control-group, got:\n{argv_raw}"
-    );
-
-    // 2. Local locked job (`--locks build`): local supervisor unit MUST use KillMode=mixed.
-    run_job_cli(&["--name", "local-locked-km", "--locks", "build"]);
-    let argv_locked = std::fs::read_to_string(&srun_capture).unwrap();
-    assert!(
-        argv_locked.lines().any(|l| l == "--property=KillMode=mixed"),
-        "local locked job must use KillMode=mixed, got:\n{argv_locked}"
-    );
-    assert!(
-        !argv_locked.contains("KillMode=control-group"),
-        "local locked job must not use KillMode=control-group, got:\n{argv_locked}"
-    );
-
-    // 3. Remote supervised job (`--host worker1 --locks worker1-build`):
-    //    Coordinator-side local supervisor unit MUST use KillMode=mixed.
-    run_job_cli(&[
-        "--name",
-        "remote-sup-km",
-        "--host",
-        "worker1",
-        "--locks",
-        "worker1-build",
-    ]);
-    let argv_rsup = std::fs::read_to_string(&srun_capture).unwrap();
-    assert!(
-        argv_rsup.lines().any(|l| l == "--property=KillMode=mixed"),
-        "remote_supervised local supervisor unit must use KillMode=mixed, got:\n{argv_rsup}"
-    );
-    assert!(
-        !argv_rsup.contains("KillMode=control-group"),
-        "remote_supervised local supervisor unit must not use KillMode=control-group, got:\n{argv_rsup}"
-    );
-
-    // 4. Remote direct job (`--host worker1` without locks):
-    //    Remote worker unit command MUST keep KillMode=control-group so payload gets SIGTERM.
-    run_job_cli(&["--name", "remote-direct-km", "--host", "worker1"]);
-    assert!(
-        !srun_capture.exists(),
-        "remote_direct must not invoke local systemd-run"
-    );
-    let ssh_cmds = std::fs::read_to_string(&ssh_capture).unwrap();
-    assert!(
-        ssh_cmds.contains("--property=KillMode=control-group"),
-        "remote_direct worker unit must keep KillMode=control-group, got:\n{ssh_cmds}"
-    );
-    assert!(
-        !ssh_cmds.contains("--property=KillMode=mixed"),
-        "remote_direct worker unit must not use KillMode=mixed, got:\n{ssh_cmds}"
-    );
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 #[test]
-fn test_item1797_job_stop_killmode_mixed_preserves_lock_during_cleanup_and_handles_timeout() {
-    use std::os::unix::fs::PermissionsExt;
-
+fn test_item1797_systemd_run_kill_mode_local_and_remote() {
     let bin = bin_path();
     let (_tmp, root) = setup_temp_repo();
     let cfg_path = root.join("peerswarm.toml");
     let mut cfg = std::fs::read_to_string(&cfg_path).unwrap();
-    let cut = cfg.find("[resources]").unwrap();
-    cfg.truncate(cut);
+    cfg.truncate(cfg.find("[resources]").unwrap());
     cfg.push_str(
-        r#"[resources]
-order = ["release-build", "build", "moa"]
-
-[resources.definitions.release-build]
-capacity = 1
-
-[resources.definitions.build]
-capacity = 2
-
-[resources.definitions.moa]
-capacity = 1
-ssh_host = "moa"
-fail_closed_teardown = true
-"#,
+        "[resources]\norder = [\"build\", \"worker1-build\"]\n\
+         [resources.definitions.build]\ncapacity = 2\n\
+         [resources.definitions.worker1-build]\ncapacity = 1\nssh_host = \"worker1\"\n\
+         [[remote_hosts]]\nhost = \"worker1\"\nworker_compat = \"legacy\"\n",
     );
     std::fs::write(&cfg_path, cfg).unwrap();
+    state::init_workspace(&Workspace::discover(Some(&root)).unwrap(), true).unwrap();
 
+    let mock = root.join("mock-km");
+    std::fs::create_dir_all(&mock).unwrap();
+    let srun_cap = root.join("srun-argv.txt");
+    let ssh_cap = root.join("ssh-cmds.txt");
+    item1797_write_exe(&mock.join("systemctl"), "#!/bin/sh\ncase \"$2\" in is-system-running) echo running;; show) echo 0;; *) exit 1;; esac\n");
+    item1797_write_exe(&mock.join("systemd-run"), "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$MOCK_SRUN_CAP\"\n");
+    item1797_write_exe(&mock.join("setsid"), "#!/bin/sh\nexit 99\n");
+    item1797_write_exe(
+        &mock.join("ssh"),
+        &format!(
+            "#!/usr/bin/env bash\nwhile [ \"$#\" -gt 0 ]; do case \"$1\" in -n|-T|-t|-q|-v|-f|-N) shift;; -o|-p|-i|-l|-F|-W|-J) shift 2;; --) shift; break;; -*) shift;; *) break;; esac; done\nshift || true\n[[ \"$*\" == *PEERSWARM_LAYOUT_PROBE* ]] && {{ echo REMOTE_UNITS_DIR=/tmp/mock-remote-units; exit 0; }}\nprintf '%s\\n' \"$*\" >> {}\n",
+            tmux::shell_quote(ssh_cap.to_str().unwrap())
+        ),
+    );
+    let path_env = format!("{}:/usr/bin:/bin", mock.display());
+    let run_cli = |extra: &[&str]| {
+        let _ = std::fs::remove_file(&srun_cap);
+        let mut args = vec!["--root", root.to_str().unwrap(), "job", "run", "--peer", "agy", "--workdir", root.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["--", "true"]);
+        let out = Command::new(&bin).current_dir(&root).env("PATH", &path_env).env("PEERSWARM_BIN", &bin).env("MOCK_SRUN_CAP", &srun_cap).args(&args).output().unwrap();
+        assert!(out.status.success(), "job run {extra:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+    };
+
+    for extra in [
+        &["--name", "local-raw-km"][..],
+        &["--name", "local-locked-km", "--locks", "build"][..],
+        &["--name", "remote-sup-km", "--host", "worker1", "--locks", "worker1-build"][..],
+    ] {
+        run_cli(extra);
+        let argv = std::fs::read_to_string(&srun_cap).unwrap();
+        assert!(argv.lines().any(|l| l == "--property=KillMode=mixed"), "{extra:?}:\n{argv}");
+        assert!(argv.lines().any(|l| l == "--property=TimeoutStopSec=90s"), "{extra:?}:\n{argv}");
+        assert!(!argv.contains("KillMode=control-group"), "{extra:?}:\n{argv}");
+        let runner = std::fs::read_to_string(argv.lines().last().unwrap()).unwrap();
+        assert!(runner.contains("set -m\n") && runner.contains("set +m\n"), "missing set -m/+m:\n{runner}");
+        assert!(runner.contains("kill -TERM -- \"-$CHILD_PID\"") && runner.contains("kill -0 -- \"-$CHILD_PID\""), "missing pgrp TERM/drain:\n{runner}");
+    }
+
+    run_cli(&["--name", "remote-direct-km", "--host", "worker1"]);
+    assert!(!srun_cap.exists(), "remote_direct must not invoke local systemd-run");
+    let ssh_cmds = std::fs::read_to_string(&ssh_cap).unwrap();
+    assert!(ssh_cmds.contains("--property=KillMode=control-group") && !ssh_cmds.contains("--property=KillMode=mixed"), "{ssh_cmds}");
+}
+
+#[test]
+fn test_item1797_job_stop_killmode_mixed_and_pgrp_drain() {
+    let bin = bin_path();
+    let (_tmp, root) = setup_temp_repo();
+    let cfg_path = root.join("peerswarm.toml");
+    let mut cfg = std::fs::read_to_string(&cfg_path).unwrap();
+    cfg.truncate(cfg.find("[resources]").unwrap());
+    cfg.push_str(
+        "[resources]\norder = [\"release-build\", \"build\", \"moa\"]\n\
+         [resources.definitions.release-build]\ncapacity = 1\n\
+         [resources.definitions.build]\ncapacity = 2\n\
+         [resources.definitions.moa]\ncapacity = 1\nssh_host = \"moa\"\nfail_closed_teardown = true\n",
+    );
+    std::fs::write(&cfg_path, cfg).unwrap();
     let ws = Workspace::discover(Some(&root)).unwrap();
     state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
 
-    let mock_dir = root.join("mock-systemd-mixed");
-    let mock_bin = mock_dir.join("bin");
-    let mock_state = mock_dir.join("state");
+    let (mock_bin, mock_state) = (root.join("mock-sd/bin"), root.join("mock-sd/state"));
     std::fs::create_dir_all(&mock_bin).unwrap();
     std::fs::create_dir_all(&mock_state).unwrap();
 
-    // Ensure no mock cgroup helper survives even if a test assertion panics.
-    struct MockCgroupCleanup(String);
-    impl Drop for MockCgroupCleanup {
+    struct MockCgroupGuard(Vec<u8>);
+    impl Drop for MockCgroupGuard {
         fn drop(&mut self) {
-            let _ = Command::new("python3")
-                .args([
-                    "-c",
-                    r#"
-import os, signal, sys
-prefix = ("PEERSWARM_MOCK_CGROUP_PREFIX=" + sys.argv[1]).encode()
-me = os.getpid()
-for entry in os.listdir("/proc"):
-    if not entry.isdigit():
-        continue
-    pid = int(entry)
-    if pid == me:
-        continue
-    try:
-        env = open(f"/proc/{pid}/environ", "rb").read().split(b"\0")
-    except OSError:
-        continue
-    if prefix in env:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
-"#,
-                    &self.0,
-                ])
-                .status();
+            let me = std::process::id() as i32;
+            if let Ok(rd) = std::fs::read_dir("/proc") {
+                for pid in rd.flatten().filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok()) {
+                    if pid != me && std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|b| b.split(|&c| c == 0).any(|kv| kv == self.0.as_slice())) {
+                        unsafe { libc::kill(pid, libc::SIGKILL); }
+                    }
+                }
+            }
         }
     }
     let test_prefix = format!("item1797-{}", std::process::id());
-    let _guard = MockCgroupCleanup(test_prefix.clone());
+    let _guard = MockCgroupGuard(format!("PEERSWARM_MOCK_CGROUP_PREFIX={test_prefix}").into_bytes());
 
-    let write_exe = |path: &Path, contents: &str| {
-        std::fs::write(path, contents).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    };
-
-    // Faithful mock `systemd-run`: parses `--property=KillMode=...` and `--property=TimeoutStopSec=...`
-    // verbatim from peerswarm's argv, tags the unit process tree with `PEERSWARM_MOCK_CGROUP=<unit>`
-    // (surviving `setsid`), and spawns the generated runner script detached.
-    let mock_srun = format!(
-        r#"#!/usr/bin/env bash
-set -uo pipefail
-STATE_DIR={state_dir}
-TEST_PREFIX={test_prefix}
-UNIT=""
-KILL_MODE="control-group"
-TIMEOUT_STOP="90"
-WORKDIR=""
-ENV_ARGS=()
-RAW_ARGS=("$@")
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-        --user|--collect|--expand-environment=no) shift ;;
-        --unit) UNIT="$2"; shift 2 ;;
-        --unit=*) UNIT="${{1#--unit=}}"; shift ;;
-        --working-directory) WORKDIR="$2"; shift 2 ;;
-        --working-directory=*) WORKDIR="${{1#--working-directory=}}"; shift ;;
-        --description) shift 2 ;;
-        --description=*) shift ;;
-        --property=KillMode=*) KILL_MODE="${{1#--property=KillMode=}}"; shift ;;
-        --property=TimeoutStopSec=*)
-            RAW_TO="${{1#--property=TimeoutStopSec=}}"
-            TIMEOUT_STOP="${{RAW_TO%s}}"
-            shift
-            ;;
-        --property=*) shift ;;
-        --property) shift 2 ;;
-        --setenv=*) ENV_ARGS+=("${{1#--setenv=}}"); shift ;;
-        --) shift; break ;;
-        -*) shift ;;
-        *) break ;;
-    esac
-done
-UNIT_SVC="${{UNIT%.service}}.service"
-printf '%s\n' "${{RAW_ARGS[@]}}" > "$STATE_DIR/$UNIT_SVC.argv"
-printf '%s\n' "$KILL_MODE" > "$STATE_DIR/$UNIT_SVC.kill_mode"
-printf '%s\n' "$TIMEOUT_STOP" > "$STATE_DIR/$UNIT_SVC.timeout_stop"
-[ -n "$WORKDIR" ] && cd "$WORKDIR"
-setsid env "${{ENV_ARGS[@]}}" \
-    "PEERSWARM_MOCK_CGROUP=$UNIT_SVC" \
-    "PEERSWARM_MOCK_CGROUP_PREFIX=$TEST_PREFIX" \
-    "$@" </dev/null >/dev/null 2>&1 &
-MAIN_PID=$!
-printf '%s\n' "$MAIN_PID" > "$STATE_DIR/$UNIT_SVC.main_pid"
-exit 0
-"#,
-        state_dir = tmux::shell_quote(mock_state.to_str().unwrap()),
-        test_prefix = tmux::shell_quote(&test_prefix),
+    // Faithful mock systemd-run + systemctl implementing systemd.kill(5) KillMode=mixed/control-group.
+    item1797_write_exe(
+        &mock_bin.join("systemd-run"),
+        &format!(
+            "#!/usr/bin/env bash\nset -uo pipefail\nS={state}; KM=control-group; TO=90; U=''; WD=''; ENV=()\n\
+             while [ \"$#\" -gt 0 ]; do case \"$1\" in\n\
+               --user|--collect|--expand-environment=no) shift;;\n\
+               --unit) U=\"$2\"; shift 2;; --unit=*) U=\"${{1#--unit=}}\"; shift;;\n\
+               --working-directory) WD=\"$2\"; shift 2;; --working-directory=*) WD=\"${{1#--working-directory=}}\"; shift;;\n\
+               --description) shift 2;; --description=*) shift;;\n\
+               --property=KillMode=*) KM=\"${{1#--property=KillMode=}}\"; shift;;\n\
+               --property=TimeoutStopSec=*) TO=\"${{1#--property=TimeoutStopSec=}}\"; TO=\"${{TO%s}}\"; shift;;\n\
+               --property) shift 2;; --property=*) shift;;\n\
+               --setenv=*) ENV+=(\"${{1#--setenv=}}\"); shift;;\n\
+               --) shift; break;; -*) shift;; *) break;;\n\
+             esac; done\nSVC=\"${{U%.service}}.service\"\n\
+             echo \"$KM\" > \"$S/$SVC.km\"; echo \"$TO\" > \"$S/$SVC.to\"; [ -n \"$WD\" ] && cd \"$WD\"\n\
+             setsid env \"${{ENV[@]}}\" \"PEERSWARM_MOCK_CGROUP=$SVC\" \"PEERSWARM_MOCK_CGROUP_PREFIX={prefix}\" \"$@\" </dev/null >/dev/null 2>&1 &\n\
+             echo \"$!\" > \"$S/$SVC.pid\"\n",
+            state = tmux::shell_quote(mock_state.to_str().unwrap()),
+            prefix = tmux::shell_quote(&test_prefix),
+        ),
     );
-    write_exe(&mock_bin.join("systemd-run"), &mock_srun);
-
-    // Faithful mock `systemctl`: enforces systemd.kill(5) semantics for the EXACT KillMode
-    // recorded by mock `systemd-run`:
-    // - `KillMode=mixed`: SIGTERM ONLY to MainPID; wait until MainPID exits OR TimeoutStopSec
-    //   elapses; then SIGKILL all remaining cgroup members (including `setsid` children).
-    // - `KillMode=control-group`: SIGTERM to ALL cgroup members immediately; wait up to
-    //   TimeoutStopSec; then SIGKILL any survivors.
-    let mock_systemctl = format!(
-        r#"#!/usr/bin/env python3
+    item1797_write_exe(
+        &mock_bin.join("systemctl"),
+        &format!(
+            r#"#!/usr/bin/env python3
 import os, signal, sys, time
-
-state_dir = {state_dir}
-args = sys.argv[1:]
-if len(args) >= 2 and args[0] == "--user" and args[1] == "is-system-running":
-    print("running")
-    sys.exit(0)
-
-def pid_alive(pid: int) -> bool:
-    if pid <= 1:
-        return False
-    try:
-        with open(f"/proc/{{pid}}/status", "r", encoding="utf-8", errors="ignore") as fh:
-            for line in fh:
-                if line.startswith("State:"):
-                    return not line.split(":", 1)[1].strip().startswith("Z")
-    except OSError:
-        return False
-    return False
-
-def cgroup_pids(unit: str):
-    needle = ("PEERSWARM_MOCK_CGROUP=" + unit).encode()
-    me = os.getpid()
-    pids = []
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
-        pid = int(entry)
-        if pid == me:
-            continue
-        if not pid_alive(pid):
-            continue
-        try:
-            with open(f"/proc/{{pid}}/environ", "rb") as fh:
-                env = fh.read().split(b"\0")
-        except OSError:
-            continue
-        if needle in env:
-            pids.append(pid)
-    return sorted(pids)
-
-def read_int(path: str, default: int = 0) -> int:
-    try:
-        return int(open(path, "r", encoding="utf-8").read().strip())
-    except Exception:
-        return default
-
-def read_str(path: str, default: str) -> str:
-    try:
-        return open(path, "r", encoding="utf-8").read().strip() or default
-    except Exception:
-        return default
-
-if len(args) >= 3 and args[0] == "--user" and args[1] == "show":
-    unit = args[-1]
-    if "--property=MainPID" in args:
-        mp = read_int(os.path.join(state_dir, f"{{unit}}.main_pid"), 0)
-        print(mp if pid_alive(mp) else 0)
-        sys.exit(0)
-    mp = read_int(os.path.join(state_dir, f"{{unit}}.main_pid"), 0)
-    alive = pid_alive(mp) or bool(cgroup_pids(unit))
-    if alive:
-        print("LoadState=loaded")
-        print("ActiveState=active")
-        print("SubState=running")
-    else:
-        print("LoadState=not-found")
-        print("ActiveState=inactive")
-        print("SubState=dead")
-    sys.exit(0)
-
-if len(args) >= 3 and args[0] == "--user" and args[1] == "stop":
-    unit = args[-1]
-    kill_mode = read_str(os.path.join(state_dir, f"{{unit}}.kill_mode"), "control-group")
-    timeout_s = float(
-        os.environ.get(
-            "MOCK_TIMEOUT_STOP_SECS",
-            read_str(os.path.join(state_dir, f"{{unit}}.timeout_stop"), "90"),
-        )
-    )
-    main_pid = read_int(os.path.join(state_dir, f"{{unit}}.main_pid"), 0)
-    trace = [f"kill_mode={{kill_mode}}"]
-    deadline = time.monotonic() + timeout_s
-    timed_out = False
-
-    if kill_mode == "mixed":
-        if pid_alive(main_pid):
-            trace.append(f"term_main={{main_pid}}")
-            try:
-                os.kill(main_pid, signal.SIGTERM)
-            except OSError:
-                pass
-        while pid_alive(main_pid):
-            if time.monotonic() >= deadline:
-                timed_out = True
-                break
-            time.sleep(0.02)
-        rem = cgroup_pids(unit)
-        trace.append(f"timed_out={{int(timed_out)}}")
-        trace.append("sigkill_after=" + ",".join(str(p) for p in rem))
-        kill_dl = time.monotonic() + 3.0
-        while rem and time.monotonic() < kill_dl:
-            for p in rem:
-                try:
-                    os.kill(p, signal.SIGKILL)
-                except OSError:
-                    pass
-            time.sleep(0.025)
-            rem = cgroup_pids(unit)
-    else:
-        initial = cgroup_pids(unit)
-        trace.append("term_all=" + ",".join(str(p) for p in initial))
-        for p in initial:
-            try:
-                os.kill(p, signal.SIGTERM)
-            except OSError:
-                pass
-        while cgroup_pids(unit):
-            if time.monotonic() >= deadline:
-                timed_out = True
-                break
-            time.sleep(0.02)
-        rem = cgroup_pids(unit)
-        trace.append(f"timed_out={{int(timed_out)}}")
-        trace.append("sigkill_after=" + ",".join(str(p) for p in rem))
-        kill_dl = time.monotonic() + 3.0
-        while rem and time.monotonic() < kill_dl:
-            for p in rem:
-                try:
-                    os.kill(p, signal.SIGKILL)
-                except OSError:
-                    pass
-            time.sleep(0.025)
-            rem = cgroup_pids(unit)
-
-    with open(os.path.join(state_dir, f"{{unit}}.stop_trace"), "w", encoding="utf-8") as fh:
-        fh.write("\n".join(trace) + "\n")
-    sys.exit(0)
-
-sys.exit(0)
+S, a = {state}, sys.argv[1:]
+if a[:2] == ["--user", "is-system-running"]: print("running"); sys.exit(0)
+def alive(p):
+    try: return any(l.startswith("State:") and not l.split(":",1)[1].strip().startswith("Z") for l in open(f"/proc/{{p}}/status"))
+    except OSError: return False
+def env_has(p, n):
+    try: return n in open(f"/proc/{{p}}/environ","rb").read().split(b"\0")
+    except OSError: return False
+def cg(u):
+    n, me = ("PEERSWARM_MOCK_CGROUP="+u).encode(), os.getpid()
+    return sorted(int(e) for e in os.listdir("/proc") if e.isdigit() and int(e)!=me and alive(int(e)) and env_has(e, n))
+def rd(f, d):
+    try: return open(os.path.join(S, f)).read().strip() or d
+    except OSError: return d
+if a[:2] == ["--user", "show"]:
+    u = a[-1]; mp = int(rd(f"{{u}}.pid", "0"))
+    if "--property=MainPID" in a: print(mp if alive(mp) else 0)
+    elif alive(mp) or cg(u): print("LoadState=loaded\nActiveState=active\nSubState=running")
+    else: print("LoadState=not-found\nActiveState=inactive\nSubState=dead")
+elif a[:2] == ["--user", "stop"]:
+    u = a[-1]; km = rd(f"{{u}}.km", "control-group"); mp = int(rd(f"{{u}}.pid", "0"))
+    dl = time.monotonic() + float(os.environ.get("MOCK_TIMEOUT_STOP_SECS", rd(f"{{u}}.to", "90")))
+    for p in (([mp] if alive(mp) else []) if km == "mixed" else cg(u)):
+        try: os.kill(p, signal.SIGTERM)
+        except OSError: pass
+    to = 0
+    while (alive(mp) if km == "mixed" else bool(cg(u))):
+        if time.monotonic() >= dl: to = 1; break
+        time.sleep(0.02)
+    rem, kdl = cg(u), time.monotonic() + 3.0
+    while rem and time.monotonic() < kdl:
+        for p in rem:
+            try: os.kill(p, signal.SIGKILL)
+            except OSError: pass
+        time.sleep(0.025); rem = cg(u)
+    open(os.path.join(S, f"{{u}}.trace"), "w").write(f"kill_mode={{km}}\ntimed_out={{to}}\n")
 "#,
-        state_dir = serde_json::to_string(mock_state.to_str().unwrap()).unwrap(),
+            state = serde_json::to_string(mock_state.to_str().unwrap()).unwrap(),
+        ),
     );
-    write_exe(&mock_bin.join("systemctl"), &mock_systemctl);
 
-    let orig_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
-    let mock_path = format!("{}:{orig_path}", mock_bin.display());
-
-    let wait_file = |p: &Path, timeout_secs: u64| {
-        let dl = Instant::now() + Duration::from_secs(timeout_secs);
+    let mock_path = format!("{}:{}", mock_bin.display(), std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()));
+    let wait_file = |p: &Path| {
+        let dl = Instant::now() + Duration::from_secs(10);
         while Instant::now() < dl {
-            if p.exists() && std::fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(30));
+            if std::fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false) { return std::fs::read_to_string(p).unwrap(); }
+            std::thread::sleep(Duration::from_millis(25));
         }
         panic!("timed out waiting for {}", p.display());
     };
-
-    let run_job_json = |name: &str, locks: Option<&str>, cmd: &[&str]| -> serde_json::Value {
-        let mut args = vec![
-            "--root",
-            root.to_str().unwrap(),
-            "--json",
-            "job",
-            "run",
-            "--name",
-            name,
-            "--peer",
-            "agy",
-            "--workdir",
-            root.to_str().unwrap(),
-        ];
-        if let Some(l) = locks {
-            args.extend_from_slice(&["--locks", l]);
-        }
-        args.push("--");
-        args.extend_from_slice(cmd);
-        let out = Command::new(&bin)
-            .current_dir(&root)
-            .env("PATH", &mock_path)
-            .env("PEERSWARM_BIN", &bin)
-            .args(&args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "job run {name} failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+    let proc_alive = |pid: i64| -> bool {
+        pid > 1 && std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .is_ok_and(|s| s.lines().find(|l| l.starts_with("State:")).is_some_and(|l| !l.split_once(':').unwrap().1.trim().starts_with('Z')))
+    };
+    let run_job_json = |name: &str, extra: &[&str], cmd: &[&str]| -> serde_json::Value {
+        let mut args = vec!["--root", root.to_str().unwrap(), "--json", "job", "run", "--name", name, "--peer", "agy", "--workdir", root.to_str().unwrap()];
+        args.extend_from_slice(extra); args.push("--"); args.extend_from_slice(cmd);
+        let out = Command::new(&bin).current_dir(&root).env("PATH", &mock_path).env("PEERSWARM_BIN", &bin).args(&args).output().unwrap();
+        assert!(out.status.success(), "job run {name} failed: {}", String::from_utf8_lossy(&out.stderr));
         serde_json::from_slice(&out.stdout).unwrap()
     };
-
-    let stop_job_cli = |job_id: i64, timeout_override: Option<&str>| {
-        let mut cmd = Command::new(&bin);
-        cmd.current_dir(&root)
-            .env("PATH", &mock_path)
-            .env("PEERSWARM_BIN", &bin)
-            .args([
-                "--root",
-                root.to_str().unwrap(),
-                "--json",
-                "job",
-                "stop",
-                &job_id.to_string(),
-            ]);
-        if let Some(to) = timeout_override {
-            cmd.env("MOCK_TIMEOUT_STOP_SECS", to);
-        }
-        let out = cmd.output().unwrap();
-        assert!(
-            out.status.success(),
-            "job stop #{job_id} failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    let stop_job_cli = |job_id: i64, to: Option<&str>| -> serde_json::Value {
+        let mut c = Command::new(&bin);
+        c.current_dir(&root).env("PATH", &mock_path).env("PEERSWARM_BIN", &bin)
+            .args(["--root", root.to_str().unwrap(), "--json", "job", "stop", &job_id.to_string()]);
+        if let Some(t) = to { c.env("MOCK_TIMEOUT_STOP_SECS", t); }
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "job stop #{job_id} failed: {}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
     };
+    let reap_status = || assert!(Command::new(&bin).current_dir(&root).args(["--root", root.to_str().unwrap(), "--json", "resource", "status"]).output().unwrap().status.success());
+    let alloc_count = || -> i64 { conn.query_row("SELECT COUNT(*) FROM resource_allocations", [], |r| r.get(0)).unwrap() };
 
-    let proc_alive = |pid: i64| -> bool {
-        if pid <= 1 {
-            return false;
-        }
-        std::fs::read_to_string(format!("/proc/{pid}/status"))
-            .map(|s| {
-                s.lines()
-                    .find(|l| l.starts_with("State:"))
-                    .map(|l| !l.split_once(':').unwrap().1.trim().starts_with('Z'))
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false)
-    };
-
-    // --- Scenario 1 (Repro of Review #6309 [IMPORTANT #4]):
-    // Local script acquires `setsid peerswarm resource hold --locks release-build,build`, simulates
-    // a remote container, and on `job stop` runs an EXIT/TERM trap that stops the simulated remote
-    // container and calls `peerswarm resource drop` BEFORE terminating the lock holder.
-    let s1_dir = root.join("scenario1");
-    std::fs::create_dir_all(&s1_dir).unwrap();
-    let s1_ready = s1_dir.join("ready");
-    let s1_report = s1_dir.join("cleanup-report.txt");
-    let s1_container = s1_dir.join("remote-container.running");
-    let s1_script = s1_dir.join("build-like.sh");
-    write_exe(
-        &s1_script,
+    // Reusable cleanup script: holds locks in a `setsid` session (optionally via `setpriv --pdeathsig TERM`
+    // and/or unlinked from PEERSWARM_JOB_ID), verifies holder + locks stay alive through 0.4s cleanup,
+    // stops simulated remote container, optionally runs `resource drop`, then releases holder.
+    let cleanup_script = root.join("cleanup-workload.sh");
+    item1797_write_exe(
+        &cleanup_script,
         &format!(
             r#"#!/usr/bin/env bash
 set -uo pipefail
-PS_BIN={ps_bin}
-ROOT={root}
-GRANT={grant}
-READY={ready}
-REPORT={report}
-CTR={ctr}
-HOLD_PID=""
-TICKET_SEQ=""
-
+PS_BIN={ps_bin}; ROOT={root}; DIR="$1"; LOCKS="$2"; DROP_LOCK="$3"; UNLINK="$4"; PDEATH="$5"
+GRANT="$DIR/grant.json"; READY="$DIR/ready"; REPORT="$DIR/report"; CTR="$DIR/ctr.run"; HOLD_PID=""; SEQ=""
+check_locks() {{
+    "$PS_BIN" --root "$ROOT" --json resource status | python3 -c '
+import json, sys
+seq, want, absent = int(sys.argv[1]), [x for x in sys.argv[2].split(",") if x], [x for x in sys.argv[3].split(",") if x]
+res = {{r["name"]: r for r in json.load(sys.stdin).get("resources", [])}}
+raise SystemExit(0 if all(any(h.get("seq")==seq for h in res.get(k,{{}}).get("holders",[])) for k in want)
+                 and all(not any(h.get("seq")==seq for h in res.get(k,{{}}).get("holders",[])) for k in absent) else 1)' "$SEQ" "$1" "$2"
+}}
 cleanup() {{
-    local rc=$?
-    trap - EXIT TERM INT
-    # Simulate slow remote stop + resource status check (where KillMode=control-group
-    # already killed `resource hold` and freed the lock before container stop finished).
-    sleep 0.5
-    local hold_alive=0
-    if [ -n "$HOLD_PID" ] && kill -0 "$HOLD_PID" 2>/dev/null; then
-        hold_alive=1
+    local rc=$?; trap - EXIT TERM INT; sleep 0.4
+    local ha=0 held=0 dr=0 post=1
+    kill -0 "$HOLD_PID" 2>/dev/null && ha=1; check_locks "$LOCKS" "" && held=1
+    [ "$ha" -eq 1 ] && [ "$held" -eq 1 ] && rm -f "$CTR"
+    if [ -n "$DROP_LOCK" ]; then
+        "$PS_BIN" --root "$ROOT" resource drop "$SEQ" --locks "$DROP_LOCK" --ready-file "$GRANT" >/dev/null 2>&1; dr=$?
+        local rem="${{LOCKS//,$DROP_LOCK/}}"; rem="${{rem//$DROP_LOCK,/}}"
+        check_locks "$rem" "$DROP_LOCK" || post=0
     fi
-    local both_held=0
-    if "$PS_BIN" --root "$ROOT" --json resource status | python3 -c '
-import json, sys
-seq = int(sys.argv[1])
-data = json.load(sys.stdin)
-res = {{r["name"]: r for r in data.get("resources", [])}}
-for name in ("release-build", "build"):
-    holders = res.get(name, {{}}).get("holders", [])
-    if not any(h.get("seq") == seq for h in holders):
-        raise SystemExit(1)
-' "$TICKET_SEQ"; then
-        both_held=1
-    fi
-    # Stop simulated remote container only while lease is confirmed held.
-    if [ "$hold_alive" -eq 1 ] && [ "$both_held" -eq 1 ]; then
-        rm -f "$CTR"
-    fi
-    local drop_rc=99
-    "$PS_BIN" --root "$ROOT" resource drop "$TICKET_SEQ" --locks build --ready-file "$GRANT" >/dev/null 2>&1
-    drop_rc=$?
-    local after_drop_ok=0
-    if "$PS_BIN" --root "$ROOT" --json resource status | python3 -c '
-import json, sys
-seq = int(sys.argv[1])
-data = json.load(sys.stdin)
-res = {{r["name"]: r for r in data.get("resources", [])}}
-rb_held = any(h.get("seq") == seq for h in res.get("release-build", {{}}).get("holders", []))
-b_held = any(h.get("seq") == seq for h in res.get("build", {{}}).get("holders", []))
-raise SystemExit(0 if (rb_held and not b_held) else 1)
-' "$TICKET_SEQ"; then
-        after_drop_ok=1
-    fi
-    printf 'hold_alive=%s\nboth_held=%s\ndrop_rc=%s\nafter_drop_ok=%s\nhold_pid=%s\n' \
-        "$hold_alive" "$both_held" "$drop_rc" "$after_drop_ok" "$HOLD_PID" > "$REPORT"
-    if [ -n "$HOLD_PID" ]; then
-        kill -TERM "$HOLD_PID" 2>/dev/null || true
-        wait "$HOLD_PID" 2>/dev/null || true
-    fi
+    printf 'hold_alive=%s held=%s drop_rc=%s post_ok=%s\n' "$ha" "$held" "$dr" "$post" > "$REPORT"
+    [ -n "$HOLD_PID" ] && {{ kill -TERM "$HOLD_PID" 2>/dev/null || true; wait "$HOLD_PID" 2>/dev/null || true; }}
     exit "$rc"
 }}
-trap cleanup EXIT
-trap 'exit 143' TERM
-trap 'exit 130' INT
-
-setsid "$PS_BIN" --root "$ROOT" resource hold \
-    --locks release-build,build --wait 10 --owner agy --ready-file "$GRANT" &
-HOLD_PID=$!
-while [ ! -s "$GRANT" ]; do
-    sleep 0.05
-done
-TICKET_SEQ="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["ticket_seq"])' "$GRANT")"
-printf 'running\n' > "$CTR"
-printf '%s\n' "$HOLD_PID" > "$READY"
-while true; do
-    sleep 0.1
-done
+trap cleanup EXIT; trap 'exit 143' TERM; trap 'exit 130' INT
+CMD=("$PS_BIN" --root "$ROOT" resource hold --locks "$LOCKS" --wait 10 --owner agy --ready-file "$GRANT")
+[ "$PDEATH" = "1" ] && command -v setpriv >/dev/null 2>&1 && CMD=(setpriv --pdeathsig TERM "${{CMD[@]}}")
+if [ "$UNLINK" = "1" ]; then env -u PEERSWARM_JOB_ID -u PEERSWARM_JOB_UNIT setsid "${{CMD[@]}}" & else setsid "${{CMD[@]}}" & fi
+HOLD_PID=$!; while [ ! -s "$GRANT" ]; do sleep 0.04; done
+SEQ="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["ticket_seq"])' "$GRANT")"
+echo running > "$CTR"; echo "$HOLD_PID" > "$READY"
+while true; do sleep 0.1; done
 "#,
             ps_bin = tmux::shell_quote(bin.to_str().unwrap()),
             root = tmux::shell_quote(root.to_str().unwrap()),
-            grant = tmux::shell_quote(s1_dir.join("granted.json").to_str().unwrap()),
-            ready = tmux::shell_quote(s1_ready.to_str().unwrap()),
-            report = tmux::shell_quote(s1_report.to_str().unwrap()),
-            ctr = tmux::shell_quote(s1_container.to_str().unwrap()),
         ),
     );
+    let cs = cleanup_script.to_str().unwrap();
 
-    let j1 = run_job_json("mixed-s1-drop", None, &[s1_script.to_str().unwrap()]);
-    let j1_id = j1["id"].as_i64().unwrap();
-    let j1_unit = j1["unit_name"].as_str().unwrap().to_string();
-    wait_file(&s1_ready, 10);
-    let s1_hold_pid: i64 = std::fs::read_to_string(&s1_ready).unwrap().trim().parse().unwrap();
-
-    let stopped1 = stop_job_cli(j1_id, None);
-    assert_eq!(stopped1["status"], "stopped");
-    let report1 = std::fs::read_to_string(&s1_report).unwrap();
-    assert!(
-        report1.contains("hold_alive=1")
-            && report1.contains("both_held=1")
-            && report1.contains("drop_rc=0")
-            && report1.contains("after_drop_ok=1"),
-        "cleanup trap must run while resource hold is still alive & drop cleanly before releasing:\n{report1}"
-    );
-    assert!(
-        !s1_container.exists(),
-        "simulated remote container must have been stopped while locks were held"
-    );
-    assert!(!proc_alive(s1_hold_pid), "resource hold process must have exited");
-    let trace1 = std::fs::read_to_string(mock_state.join(format!("{j1_unit}.stop_trace"))).unwrap();
-    assert!(
-        trace1.contains("kill_mode=mixed") && trace1.contains("timed_out=0"),
-        "unexpected stop trace for scenario 1:\n{trace1}"
-    );
-
-    let conn = open_workspace_db(&ws).unwrap();
-    let active_allocs: i64 = conn
-        .query_row("SELECT COUNT(*) FROM resource_allocations", [], |r| r.get(0))
-        .unwrap();
-    let partial_rows: i64 = conn
-        .query_row("SELECT COUNT(*) FROM resource_partial_releases", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(active_allocs, 0, "all locks must be cleanly released after scenario 1");
-    assert_eq!(partial_rows, 0, "no stale partial release reservation may remain");
-
-    // --- Scenario 2: Unlinked Spark lock (`moa`) held via `env -u PEERSWARM_JOB_ID setsid resource hold`
-    // Proves KillMode=mixed ALONE (without retain_local_hardware_on_stop fencing) keeps the Spark
-    // lock held until the cleanup trap finishes stopping the simulated remote container!
-    let s2_dir = root.join("scenario2");
-    std::fs::create_dir_all(&s2_dir).unwrap();
-    let s2_ready = s2_dir.join("ready");
-    let s2_report = s2_dir.join("cleanup-report.txt");
-    let s2_script = s2_dir.join("spark-hold.sh");
-    write_exe(
-        &s2_script,
-        &format!(
-            r#"#!/usr/bin/env bash
-set -uo pipefail
-PS_BIN={ps_bin}
-ROOT={root}
-GRANT={grant}
-READY={ready}
-REPORT={report}
-HOLD_PID=""
-TICKET_SEQ=""
-
-cleanup() {{
-    local rc=$?
-    trap - EXIT TERM INT
-    sleep 0.5
-    local moa_held=0
-    if kill -0 "$HOLD_PID" 2>/dev/null && "$PS_BIN" --root "$ROOT" --json resource status | python3 -c '
-import json, sys
-seq = int(sys.argv[1])
-data = json.load(sys.stdin)
-res = {{r["name"]: r for r in data.get("resources", [])}}
-raise SystemExit(0 if any(h.get("seq") == seq for h in res.get("moa", {{}}).get("holders", [])) else 1)
-' "$TICKET_SEQ"; then
-        moa_held=1
-    fi
-    printf 'moa_held_during_remote_stop=%s\n' "$moa_held" > "$REPORT"
-    kill -TERM "$HOLD_PID" 2>/dev/null || true
-    wait "$HOLD_PID" 2>/dev/null || true
-    exit "$rc"
-}}
-trap cleanup EXIT
-trap 'exit 143' TERM
-
-env -u PEERSWARM_JOB_ID -u PEERSWARM_JOB_UNIT setsid "$PS_BIN" --root "$ROOT" resource hold \
-    --locks moa --wait 10 --owner agy --ready-file "$GRANT" &
-HOLD_PID=$!
-while [ ! -s "$GRANT" ]; do
-    sleep 0.05
-done
-TICKET_SEQ="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["ticket_seq"])' "$GRANT")"
-printf '%s\n' "$HOLD_PID" > "$READY"
-while true; do
-    sleep 0.1
-done
-"#,
-            ps_bin = tmux::shell_quote(bin.to_str().unwrap()),
-            root = tmux::shell_quote(root.to_str().unwrap()),
-            grant = tmux::shell_quote(s2_dir.join("granted.json").to_str().unwrap()),
-            ready = tmux::shell_quote(s2_ready.to_str().unwrap()),
-            report = tmux::shell_quote(s2_report.to_str().unwrap()),
-        ),
-    );
-
-    let j2 = run_job_json("mixed-s2-spark", None, &[s2_script.to_str().unwrap()]);
-    let j2_id = j2["id"].as_i64().unwrap();
-    wait_file(&s2_ready, 10);
-    let stopped2 = stop_job_cli(j2_id, None);
-    assert_eq!(stopped2["status"], "stopped");
-    let report2 = std::fs::read_to_string(&s2_report).unwrap();
-    assert!(
-        report2.contains("moa_held_during_remote_stop=1"),
-        "Spark lock moa must remain held until remote stop finishes:\n{report2}"
-    );
-    let active_allocs_s2: i64 = conn
-        .query_row("SELECT COUNT(*) FROM resource_allocations", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(active_allocs_s2, 0, "moa must be released once cleanup terminates holder");
-
-    // --- Scenario 3: Local locked job (`peerswarm job run --locks build`) + leaked `setsid` stray
-    // Verifies `resource exec` receives SIGTERM cleanly from `runner.sh`, holds `build` through
-    // workload cleanup, releases `build`, AND systemd KillMode=mixed SIGKILLs any leaked `setsid` child.
-    let s3_dir = root.join("scenario3");
-    std::fs::create_dir_all(&s3_dir).unwrap();
-    let s3_ready = s3_dir.join("ready");
-    let s3_report = s3_dir.join("cleanup-report.txt");
-    let s3_script = s3_dir.join("locked-with-stray.sh");
-    write_exe(
-        &s3_script,
-        &format!(
-            r#"#!/usr/bin/env bash
-set -uo pipefail
-PS_BIN={ps_bin}
-ROOT={root}
-READY={ready}
-REPORT={report}
-
-on_term() {{
-    sleep 0.3
-    local build_held=0
-    if "$PS_BIN" --root "$ROOT" --json resource status | python3 -c '
-import json, os, sys
-seq = int(os.environ["PEERSWARM_RESOURCE_TICKET"])
-data = json.load(sys.stdin)
-res = {{r["name"]: r for r in data.get("resources", [])}}
-raise SystemExit(0 if any(h.get("seq") == seq for h in res.get("build", {{}}).get("holders", [])) else 1)
-'; then
-        build_held=1
-    fi
-    printf 'build_held_during_cleanup=%s\n' "$build_held" > "$REPORT"
-    exit 143
-}}
-trap on_term TERM
-
-setsid sleep 300 </dev/null >/dev/null 2>&1 &
-STRAY_PID=$!
-printf '%s\n' "$STRAY_PID" > "$READY"
-while true; do
-    sleep 0.1
-done
-"#,
-            ps_bin = tmux::shell_quote(bin.to_str().unwrap()),
-            root = tmux::shell_quote(root.to_str().unwrap()),
-            ready = tmux::shell_quote(s3_ready.to_str().unwrap()),
-            report = tmux::shell_quote(s3_report.to_str().unwrap()),
-        ),
-    );
-
-    let j3 = run_job_json("mixed-s3-locked", Some("build"), &[s3_script.to_str().unwrap()]);
-    let j3_id = j3["id"].as_i64().unwrap();
-    wait_file(&s3_ready, 10);
-    let s3_stray_pid: i64 = std::fs::read_to_string(&s3_ready).unwrap().trim().parse().unwrap();
-    let stopped3 = stop_job_cli(j3_id, None);
-    assert_eq!(stopped3["status"], "stopped");
-    let report3 = std::fs::read_to_string(&s3_report).unwrap();
-    assert!(
-        report3.contains("build_held_during_cleanup=1"),
-        "resource exec must keep build held during workload TERM cleanup:\n{report3}"
-    );
-    assert!(
-        !proc_alive(s3_stray_pid),
-        "KillMode=mixed must SIGKILL stray setsid child PID {s3_stray_pid} once MainPID exits"
-    );
-    let active_allocs_s3: i64 = conn
-        .query_row("SELECT COUNT(*) FROM resource_allocations", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(active_allocs_s3, 0, "build lock must be released after scenario 3");
-
-    // --- Scenario 4a (Timeout fallback, non-fail-closed `build`):
-    // Hung main process ignores SIGTERM; TimeoutStopSec expires and KillMode=mixed SIGKILLs the
-    // entire cgroup (runner + hung script + `setsid resource hold` + `setsid sleep 300`), and
-    // `reap_dead_tickets` reaps the dead non-fail-closed `build` lock cleanly.
-    let s4a_dir = root.join("scenario4a");
-    std::fs::create_dir_all(&s4a_dir).unwrap();
-    let s4a_ready = s4a_dir.join("ready");
-    let s4a_script = s4a_dir.join("hung-build.sh");
-    write_exe(
-        &s4a_script,
-        &format!(
-            r#"#!/usr/bin/env bash
-set -uo pipefail
-trap '' TERM INT
-setsid {ps_bin} --root {root} resource hold \
-    --locks build --wait 10 --owner agy --ready-file {grant} &
-HOLD_PID=$!
-while [ ! -s {grant} ]; do
-    sleep 0.05
-done
-setsid sleep 300 </dev/null >/dev/null 2>&1 &
-STRAY_PID=$!
-printf '%s %s %s\n' "$$" "$HOLD_PID" "$STRAY_PID" > {ready}
-while true; do
-    sleep 0.2
-done
-"#,
-            ps_bin = tmux::shell_quote(bin.to_str().unwrap()),
-            root = tmux::shell_quote(root.to_str().unwrap()),
-            grant = tmux::shell_quote(s4a_dir.join("granted.json").to_str().unwrap()),
-            ready = tmux::shell_quote(s4a_ready.to_str().unwrap()),
-        ),
-    );
-
-    let j4a = run_job_json("mixed-s4a-hung", None, &[s4a_script.to_str().unwrap()]);
-    let j4a_id = j4a["id"].as_i64().unwrap();
-    let j4a_unit = j4a["unit_name"].as_str().unwrap().to_string();
-    wait_file(&s4a_ready, 10);
-    let pids_4a: Vec<i64> = std::fs::read_to_string(&s4a_ready)
-        .unwrap()
-        .split_whitespace()
-        .map(|s| s.parse::<i64>().unwrap())
-        .collect();
-    assert_eq!(pids_4a.len(), 3);
-
-    let stopped4a = stop_job_cli(j4a_id, Some("1"));
-    assert_eq!(stopped4a["status"], "stopped");
-    let trace4a =
-        std::fs::read_to_string(mock_state.join(format!("{j4a_unit}.stop_trace"))).unwrap();
-    assert!(
-        trace4a.contains("kill_mode=mixed") && trace4a.contains("timed_out=1"),
-        "expected TimeoutStopSec escalation in trace:\n{trace4a}"
-    );
-    for pid in &pids_4a {
-        assert!(
-            !proc_alive(*pid),
-            "hung cgroup member PID {pid} must be SIGKILLed on TimeoutStopSec"
-        );
+    // Cases 1-3: direct script (`setpriv --pdeathsig TERM` + `resource drop`), compound
+    // `bash -c "true; script; true"` (unlinked Spark `moa`), `timeout 60 bash -c`, and `--max-run 60`.
+    let (c1, c2, c3a, c3b) = (root.join("c1"), root.join("c2"), root.join("c3a"), root.join("c3b"));
+    for d in [&c1, &c2, &c3a, &c3b] { std::fs::create_dir_all(d).unwrap(); }
+    let c2_cmd = format!("true; {} {} moa '' 1 0; true", tmux::shell_quote(cs), tmux::shell_quote(c2.to_str().unwrap()));
+    let c3a_cmd = format!("true; {} {} build '' 0 1; true", tmux::shell_quote(cs), tmux::shell_quote(c3a.to_str().unwrap()));
+    let c3b_cmd = format!("true; {} {} build '' 0 1; true", tmux::shell_quote(cs), tmux::shell_quote(c3b.to_str().unwrap()));
+    let cases: [(&str, &Path, &[&str], Vec<&str>); 4] = [
+        ("c1-direct", &c1, &[], vec![cs, c1.to_str().unwrap(), "release-build,build", "build", "0", "1"]),
+        ("c2-compound", &c2, &[], vec!["bash", "-c", &c2_cmd]),
+        ("c3a-timeout", &c3a, &[], vec!["timeout", "60", "bash", "-c", &c3a_cmd]),
+        ("c3b-max-run", &c3b, &["--max-run", "60"], vec!["bash", "-c", &c3b_cmd]),
+    ];
+    for (name, dir, extra, cmd) in cases {
+        let j = run_job_json(name, extra, &cmd);
+        let hold_pid: i64 = wait_file(&dir.join("ready")).trim().parse().unwrap();
+        assert_eq!(stop_job_cli(j["id"].as_i64().unwrap(), None)["status"], "stopped");
+        assert_eq!(std::fs::read_to_string(dir.join("report")).unwrap().trim(), "hold_alive=1 held=1 drop_rc=0 post_ok=1", "{name}");
+        assert!(!dir.join("ctr.run").exists() && !proc_alive(hold_pid), "{name}");
+        let tr = std::fs::read_to_string(mock_state.join(format!("{}.trace", j["unit_name"].as_str().unwrap()))).unwrap();
+        assert!(tr.contains("kill_mode=mixed") && tr.contains("timed_out=0"), "{name}:\n{tr}");
+        assert_eq!(alloc_count(), 0, "{name}: leaked allocations");
+        let pr: i64 = conn.query_row("SELECT COUNT(*) FROM resource_partial_releases", [], |r| r.get(0)).unwrap();
+        assert_eq!(pr, 0, "{name}: leaked partial releases");
     }
-    // Trigger reap via `resource status` and verify non-fail-closed `build` lock is free.
-    let status_out = Command::new(&bin)
-        .current_dir(&root)
-        .args(["--root", root.to_str().unwrap(), "--json", "resource", "status"])
-        .output()
-        .unwrap();
-    assert!(status_out.status.success());
-    let active_allocs_4a: i64 = conn
-        .query_row("SELECT COUNT(*) FROM resource_allocations", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(
-        active_allocs_4a, 0,
-        "non-fail-closed build lock must be reaped free after TimeoutStopSec SIGKILL"
-    );
 
-    // --- Scenario 4b (Timeout fallback, fail-closed Spark `moa` inheriting PEERSWARM_JOB_ID):
-    // Hung script holding `moa` hits TimeoutStopSec SIGKILL: all processes die, AND `moa` stays
-    // durably fenced to `j4b_id` even after `reap_dead_tickets`!
-    let s4b_dir = root.join("scenario4b");
-    std::fs::create_dir_all(&s4b_dir).unwrap();
-    let s4b_ready = s4b_dir.join("ready");
-    let s4b_script = s4b_dir.join("hung-spark.sh");
-    write_exe(
-        &s4b_script,
+    // Case 4: local locked job (`--locks build` via `resource exec`) + compound `bash -c` + leaked `setsid` stray.
+    let c4 = root.join("c4"); std::fs::create_dir_all(&c4).unwrap();
+    let c4_script = c4.join("locked.sh");
+    item1797_write_exe(
+        &c4_script,
         &format!(
-            r#"#!/usr/bin/env bash
-set -uo pipefail
-trap '' TERM INT
-setsid {ps_bin} --root {root} resource hold \
-    --locks moa --wait 10 --owner agy --ready-file {grant} &
-HOLD_PID=$!
-while [ ! -s {grant} ]; do
-    sleep 0.05
-done
-printf '%s %s\n' "$$" "$HOLD_PID" > {ready}
-while true; do
-    sleep 0.2
-done
-"#,
+            "#!/usr/bin/env bash\nset -uo pipefail\n\
+             on_term() {{ sleep 0.3; {ps_bin} --root {root} --json resource status | python3 -c '\n\
+             import json, os, sys; seq = int(os.environ[\"PEERSWARM_RESOURCE_TICKET\"])\n\
+             res = {{r[\"name\"]: r for r in json.load(sys.stdin).get(\"resources\", [])}}\n\
+             raise SystemExit(0 if any(h.get(\"seq\")==seq for h in res.get(\"build\",{{}}).get(\"holders\",[])) else 1)' \
+             && echo held=1 > {rep} || echo held=0 > {rep}; exit 143; }}\n\
+             trap on_term TERM; setsid sleep 300 </dev/null >/dev/null 2>&1 & echo \"$!\" > {ready}\n\
+             while true; do sleep 0.1; done\n",
             ps_bin = tmux::shell_quote(bin.to_str().unwrap()),
             root = tmux::shell_quote(root.to_str().unwrap()),
-            grant = tmux::shell_quote(s4b_dir.join("granted.json").to_str().unwrap()),
-            ready = tmux::shell_quote(s4b_ready.to_str().unwrap()),
+            rep = tmux::shell_quote(c4.join("report").to_str().unwrap()),
+            ready = tmux::shell_quote(c4.join("ready").to_str().unwrap()),
         ),
     );
+    let c4_cmd = format!("true; {}; true", tmux::shell_quote(c4_script.to_str().unwrap()));
+    let j4 = run_job_json("c4-locked-stray", &["--locks", "build"], &["bash", "-c", &c4_cmd]);
+    let stray_pid: i64 = wait_file(&c4.join("ready")).trim().parse().unwrap();
+    assert_eq!(stop_job_cli(j4["id"].as_i64().unwrap(), None)["status"], "stopped");
+    assert_eq!(std::fs::read_to_string(c4.join("report")).unwrap().trim(), "held=1");
+    assert!(!proc_alive(stray_pid), "KillMode=mixed must SIGKILL leaked setsid stray {stray_pid}");
+    assert_eq!(alloc_count(), 0, "c4: build lock must be released");
 
-    let j4b = run_job_json("mixed-s4b-hung-spark", None, &[s4b_script.to_str().unwrap()]);
-    let j4b_id = j4b["id"].as_i64().unwrap();
-    wait_file(&s4b_ready, 10);
-    let pids_4b: Vec<i64> = std::fs::read_to_string(&s4b_ready)
-        .unwrap()
-        .split_whitespace()
-        .map(|s| s.parse::<i64>().unwrap())
-        .collect();
-    assert_eq!(pids_4b.len(), 2);
-
-    let stopped4b = stop_job_cli(j4b_id, Some("1"));
-    assert_eq!(stopped4b["status"], "stopped");
-    for pid in &pids_4b {
-        assert!(
-            !proc_alive(*pid),
-            "hung fail-closed job cgroup member PID {pid} must be SIGKILLed on TimeoutStopSec"
-        );
-    }
-    let status_out_4b = Command::new(&bin)
-        .current_dir(&root)
-        .args(["--root", root.to_str().unwrap(), "--json", "resource", "status"])
-        .output()
-        .unwrap();
-    assert!(status_out_4b.status.success());
-    let fenced_moa: (String, Option<i64>) = conn
-        .query_row(
-            "SELECT t.state, t.fenced_job_id
-               FROM resource_tickets t
-               JOIN resource_allocations a ON a.ticket_seq = t.seq
-              WHERE a.resource = 'moa'
-              ORDER BY t.seq DESC LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(
-        fenced_moa,
-        ("held".to_string(), Some(j4b_id)),
-        "fail-closed Spark lock moa must remain durably fenced after hung-cleanup TimeoutStopSec SIGKILL"
+    // Case 5: hung cleanup hitting timeout fallback — (5a) compound `bash -c` + non-fail-closed `build`
+    // reaped free; (5b) direct script + fail-closed `moa` remains durably fenced after SIGKILL.
+    let hung_script = root.join("hung.sh");
+    item1797_write_exe(
+        &hung_script,
+        &format!(
+            "#!/usr/bin/env bash\nset -uo pipefail\ntrap '' TERM INT\n\
+             setsid {ps_bin} --root {root} resource hold --locks \"$2\" --wait 10 --owner agy --ready-file \"$1/grant\" &\n\
+             H=$!; while [ ! -s \"$1/grant\" ]; do sleep 0.04; done\n\
+             setsid sleep 300 </dev/null >/dev/null 2>&1 & printf '%s %s %s\\n' \"$$\" \"$H\" \"$!\" > \"$1/ready\"\n\
+             while true; do sleep 0.2; done\n",
+            ps_bin = tmux::shell_quote(bin.to_str().unwrap()),
+            root = tmux::shell_quote(root.to_str().unwrap()),
+        ),
     );
+    let hs = hung_script.to_str().unwrap();
+    let (c5a, c5b) = (root.join("c5a"), root.join("c5b"));
+    std::fs::create_dir_all(&c5a).unwrap(); std::fs::create_dir_all(&c5b).unwrap();
+    let c5a_cmd = format!("true; {} {} build; true", tmux::shell_quote(hs), tmux::shell_quote(c5a.to_str().unwrap()));
+    let j5a = run_job_json("c5a-hung-build", &[], &["bash", "-c", &c5a_cmd]);
+    let p5a: Vec<i64> = wait_file(&c5a.join("ready")).split_whitespace().map(|s| s.parse().unwrap()).collect();
+    assert_eq!(stop_job_cli(j5a["id"].as_i64().unwrap(), Some("1"))["status"], "stopped");
+    let tr5a = std::fs::read_to_string(mock_state.join(format!("{}.trace", j5a["unit_name"].as_str().unwrap()))).unwrap();
+    assert!(tr5a.contains("kill_mode=mixed") && tr5a.contains("timed_out=1"), "c5a:\n{tr5a}");
+    assert!(p5a.iter().all(|p| !proc_alive(*p)), "c5a: hung cgroup members must be SIGKILLed: {p5a:?}");
+    reap_status();
+    assert_eq!(alloc_count(), 0, "c5a: non-fail-closed build must be reaped free");
+
+    let j5b = run_job_json("c5b-hung-moa", &[], &[hs, c5b.to_str().unwrap(), "moa"]);
+    let j5b_id = j5b["id"].as_i64().unwrap();
+    let p5b: Vec<i64> = wait_file(&c5b.join("ready")).split_whitespace().map(|s| s.parse().unwrap()).collect();
+    assert_eq!(stop_job_cli(j5b_id, Some("1"))["status"], "stopped");
+    assert!(p5b.iter().all(|p| !proc_alive(*p)), "c5b: hung fail-closed cgroup members must be SIGKILLed: {p5b:?}");
+    reap_status();
+    let fenced: (String, Option<i64>) = conn
+        .query_row("SELECT t.state, t.fenced_job_id FROM resource_tickets t JOIN resource_allocations a ON a.ticket_seq = t.seq WHERE a.resource = 'moa' ORDER BY t.seq DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!(fenced, ("held".to_string(), Some(j5b_id)), "c5b: fail-closed moa must stay fenced");
 }
 
