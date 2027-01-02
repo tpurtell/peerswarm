@@ -6192,17 +6192,18 @@ fn pool_surplus_ok_at_time(
     }
 }
 
-/// Check whether a counted pool ticket `t` (`n_t > 0`, explicit pins `pinned_t`, optional
-/// allowlist `t_allow`) attempting a backfill shortcut at `cand_t` with duration `dur` clears
-/// every active older pool predecessor in `ahead` when `pool_surplus_ok_at_time` returned `false`.
+/// Check whether a counted pool ticket `t` (`n_t > 0`, explicit pins `pinned_t`, preferences
+/// `t_prefer`, optional allowlist `t_allow`) attempting a backfill shortcut at `cand_t` with
+/// duration `dur` clears every active older pool predecessor in `ahead` when
+/// `pool_surplus_ok_at_time` returned `false`.
 ///
 /// Matches `evaluate_grant_eligibility_core` + `active_older_pool_waiters_for_with_used`:
 /// - Every active counted predecessor (`pn > 0`) must satisfy `cand_t + dur <= starts[prev]`.
-/// - Any active concrete-pin predecessor `O` (`pn == 0`) with `cand_t + dur > starts[O]` forbids
-///   `t` from touching `O`'s pinned members (`forbidden_pins`), and if `O` itself has active
-///   older pool waiters at `cand_t` whose matching can reach `O`'s pins, `t` must still be able
-///   to take `n_t` members from `free_at \ pinned_t \ forbidden_pins` without reducing `O`'s
-///   older-waiter surplus.
+/// - All active concrete-pin predecessors `O` (`pn == 0`) with `cand_t + dur > starts[O]` forbid
+///   `t` from touching their pinned members (`forbidden_pins`), and there must exist **one single
+///   shared allocation `T_t`** of `n_t` distinct members from `free_at \ pinned_t \ forbidden_pins`
+///   allowed by `t_allow` whose simultaneous removal (alongside `pinned_t`) preserves every such
+///   predecessor's `allows_surplus` condition against its own active older pool waiters at `cand_t`.
 #[allow(clippy::too_many_arguments)]
 fn counted_pool_backfill_clears_ahead(
     ws: &Workspace,
@@ -6219,12 +6220,26 @@ fn counted_pool_backfill_clears_ahead(
     dur: f64,
     n_t: usize,
     pinned_t: &BTreeSet<String>,
+    t_prefer: &[String],
     t_allow: Option<&[String]>,
 ) -> bool {
     let mut forbidden_pins: BTreeSet<&str> = BTreeSet::new();
+    let mut nonblocking_pins: BTreeSet<&str> = BTreeSet::new();
     let mut blocking_pins: Vec<(&ResourceTicket, &BTreeSet<String>)> = Vec::new();
     for &&(prev, ref pins, pn, _, _) in ahead {
         if cand_t + dur <= starts[&prev.seq] {
+            for pm in pins {
+                nonblocking_pins.insert(pm.as_str());
+            }
+            if pn > 0 {
+                if let Some(o_allow) = prev.pool_allow.get(pool_name) {
+                    if o_allow.len() == pins.len().saturating_add(pn) {
+                        for am in o_allow {
+                            nonblocking_pins.insert(am.as_str());
+                        }
+                    }
+                }
+            }
             continue;
         }
         if pn > 0 {
@@ -6241,22 +6256,29 @@ fn counted_pool_backfill_clears_ahead(
     {
         return false;
     }
-    let free_allowed_avoiding_pins = free_at
+    let cand_members: Vec<&str> = free_at
         .iter()
+        .copied()
         .filter(|m| {
-            !pinned_t.contains(**m)
-                && !forbidden_pins.contains(**m)
-                && t_allow.is_none_or(|allow| allow.iter().any(|a| a == **m))
+            !pinned_t.contains(*m)
+                && !forbidden_pins.contains(*m)
+                && t_allow.is_none_or(|allow| allow.iter().any(|a| a == *m))
         })
-        .count();
-    if free_allowed_avoiding_pins < n_t {
+        .collect();
+    if cand_members.len() < n_t {
         return false;
     }
     if blocking_pins.is_empty() {
         return true;
     }
-    let mut t_forbidden_and_pinned: BTreeSet<String> = pinned_t.clone();
-    t_forbidden_and_pinned.extend(forbidden_pins.iter().map(|s| (*s).to_string()));
+
+    struct PinSurplusConstraint<'a> {
+        avail_o: Vec<&'a str>,
+        o_pins_elig: Vec<&'a str>,
+        contention: PoolOlderContention<'a>,
+    }
+
+    let mut constraints: Vec<PinSurplusConstraint<'_>> = Vec::new();
     for (prev, o_pins) in blocking_pins {
         let older_than_o: Vec<&ResourceTicket> = prev_feasible_slice
             .iter()
@@ -6285,10 +6307,15 @@ fn counted_pool_backfill_clears_ahead(
         {
             return false;
         }
+        let o_pins_elig: Vec<&str> = elig_names
+            .iter()
+            .map(String::as_str)
+            .filter(|m| o_pins.contains(*m))
+            .collect();
         let o_demands = o_contention.demands();
         let o_pins_reachable = o_demands.iter().any(|d| {
-            o_pins.iter().any(|pm| {
-                !d.pins.contains(pm) && d.allow.is_none_or(|a| a.iter().any(|x| x == pm))
+            o_pins_elig.iter().any(|pm| {
+                !d.pins.contains(*pm) && d.allow.is_none_or(|a| a.iter().any(|x| x == *pm))
             })
         });
         if !o_pins_reachable {
@@ -6309,35 +6336,170 @@ fn counted_pool_backfill_clears_ahead(
                 !p_older_of_o.contains(m) && !o_pins.contains(*m) && !pinned_t.contains(*m)
             })
             .collect();
-        let mut avail_o_plus_pins: Vec<&str> = avail_o.clone();
-        avail_o_plus_pins.extend(o_pins.iter().map(String::as_str));
-        let o_target = max_older_pool_demand_served(&avail_o_plus_pins, &o_demands);
-        let extra_t = free_at
-            .iter()
-            .filter(|m| {
-                p_older_of_o.contains(**m)
-                    && !o_pins.contains(**m)
-                    && !pinned_t.contains(**m)
-                    && !forbidden_pins.contains(**m)
-                    && t_allow.is_none_or(|allow| allow.iter().any(|a| a == **m))
-            })
-            .count();
-        let need_from_avail_o = n_t.saturating_sub(extra_t);
-        let mut joint_demands = o_demands;
-        if need_from_avail_o > 0 {
-            joint_demands.push(PoolDemand {
-                pins: &t_forbidden_and_pinned,
-                allow: t_allow,
-                count: need_from_avail_o,
-            });
-        }
-        if max_older_pool_demand_served(&avail_o, &joint_demands)
-            < o_target.saturating_add(need_from_avail_o)
+        // Base check with empty removal: by transversal-matroid submodularity,
+        // `M((S \ T) ∪ o_pins) - M(S \ T)` is non-decreasing in `T`, so if `T = ∅`
+        // already violates this predecessor's surplus, no allocation `T_t` can satisfy it.
+        let mut avail_before = Vec::with_capacity(avail_o.len() + o_pins_elig.len());
+        avail_before.extend_from_slice(&avail_o);
+        avail_before.extend_from_slice(&o_pins_elig);
+        if max_older_pool_demand_served(&avail_o, &o_demands)
+            < max_older_pool_demand_served(&avail_before, &o_demands)
         {
             return false;
         }
+        constraints.push(PinSurplusConstraint {
+            avail_o,
+            o_pins_elig,
+            contention: o_contention,
+        });
     }
-    true
+
+    if constraints.is_empty() {
+        return true;
+    }
+
+    let constraint_demands: Vec<Vec<PoolDemand<'_>>> = constraints
+        .iter()
+        .map(|c| c.contention.demands())
+        .collect();
+
+    let constraint_ok = |ci: usize, removed: &[&str]| -> bool {
+        let c = &constraints[ci];
+        let avail_after: Vec<&str> = c
+            .avail_o
+            .iter()
+            .copied()
+            .filter(|m| !removed.contains(m))
+            .collect();
+        let mut avail_before = Vec::with_capacity(avail_after.len() + c.o_pins_elig.len());
+        avail_before.extend_from_slice(&avail_after);
+        avail_before.extend_from_slice(&c.o_pins_elig);
+        max_older_pool_demand_served(&avail_after, &constraint_demands[ci])
+            >= max_older_pool_demand_served(&avail_before, &constraint_demands[ci])
+    };
+
+    // Partition candidate members into:
+    // - `free_choice`: members absent from every constraint's `avail_o` (taking them leaves
+    //   every predecessor's surplus unchanged, so including them greedily is exact by
+    //   submodularity / downward closure), and
+    // - `relevant_cands`: members appearing in at least one constraint's `avail_o`.
+    let mut free_choice_count = 0usize;
+    let mut relevant_cands: Vec<(&str, Vec<usize>)> = Vec::new();
+    for &m in &cand_members {
+        let affected: Vec<usize> = constraints
+            .iter()
+            .enumerate()
+            .filter_map(|(ci, c)| c.avail_o.contains(&m).then_some(ci))
+            .collect();
+        if affected.is_empty() {
+            free_choice_count += 1;
+        } else {
+            relevant_cands.push((m, affected));
+        }
+    }
+    if free_choice_count >= n_t {
+        return true;
+    }
+    let need = n_t - free_choice_count;
+
+    // Exact single-member downward-closure filter: any member that alone breaks a predecessor's
+    // surplus can never appear in any valid shared allocation `T_t`.
+    let mut feasible_cands: Vec<(&str, Vec<usize>)> = Vec::with_capacity(relevant_cands.len());
+    for (m, affected) in relevant_cands {
+        if affected.iter().all(|&ci| constraint_ok(ci, &[m])) {
+            if need == 1 {
+                return true;
+            }
+            feasible_cands.push((m, affected));
+        }
+    }
+    if feasible_cands.len() < need {
+        return false;
+    }
+    if feasible_cands.len() == need {
+        let all_chosen: Vec<&str> = feasible_cands.iter().map(|&(m, _)| m).collect();
+        return (0..constraints.len()).all(|ci| constraint_ok(ci, &all_chosen));
+    }
+
+    // Check admission's deterministic priority order first so even on oversized synthetic pools
+    // the exact Step 1b pick is tested on visit #1.
+    let pref_rank = |m: &str| -> usize {
+        t_prefer
+            .iter()
+            .position(|p| p == m)
+            .unwrap_or(usize::MAX)
+    };
+    let member_idx = |m: &str| -> usize {
+        pool.members
+            .iter()
+            .position(|pm| pm == m)
+            .unwrap_or(usize::MAX)
+    };
+    feasible_cands.sort_by_key(|&(m, _)| {
+        (nonblocking_pins.contains(m), pref_rank(m), member_idx(m))
+    });
+    let first_pick: Vec<&str> = feasible_cands.iter().take(need).map(|&(m, _)| m).collect();
+    if (0..constraints.len()).all(|ci| constraint_ok(ci, &first_pick)) {
+        return true;
+    }
+
+    // Search for any single shared `need`-subset of `feasible_cands` satisfying all predecessor
+    // constraints simultaneously, pruning immediately whenever a partial subset breaks any
+    // newly-touched constraint (exact by downward closure).
+    feasible_cands.sort_by_key(|(m, affected)| {
+        (
+            affected.len(),
+            nonblocking_pins.contains(*m),
+            pref_rank(m),
+            member_idx(m),
+        )
+    });
+
+    const MAX_DFS_VISITS: usize = 4096;
+    let mut chosen: Vec<&str> = Vec::with_capacity(need);
+    let mut visits = 0usize;
+
+    fn dfs<'a, F>(
+        start: usize,
+        rem: usize,
+        cands: &[(&'a str, Vec<usize>)],
+        chosen: &mut Vec<&'a str>,
+        visits: &mut usize,
+        constraint_ok: &F,
+    ) -> bool
+    where
+        F: Fn(usize, &[&str]) -> bool,
+    {
+        if rem == 0 {
+            return true;
+        }
+        if cands.len() - start < rem {
+            return false;
+        }
+        for idx in start..=(cands.len() - rem) {
+            if *visits >= MAX_DFS_VISITS {
+                return false;
+            }
+            *visits += 1;
+            let (m, ref affected) = cands[idx];
+            chosen.push(m);
+            let ok = chosen.len() == 1 || affected.iter().all(|&ci| constraint_ok(ci, chosen));
+            if ok && dfs(idx + 1, rem - 1, cands, chosen, visits, constraint_ok) {
+                return true;
+            }
+            chosen.pop();
+        }
+        false
+    }
+
+    dfs(
+        0,
+        need,
+        &feasible_cands,
+        &mut chosen,
+        &mut visits,
+        &constraint_ok,
+    )
 }
 
 impl PoolOlderContention<'_> {
@@ -8499,6 +8661,7 @@ fn compute_blocking_deadlines_core(
                                 dur,
                                 pp.n_t,
                                 &pp.pinned_t,
+                                &t.pool_prefer,
                                 t_allow,
                             )
                         } else {
