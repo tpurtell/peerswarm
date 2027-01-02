@@ -1414,11 +1414,13 @@ pub(crate) fn run_job_with_slots(
         // - Routes 100% of job stdout/stderr directly to `{log_file}` (zero `tee` pipe buffer
         //   loss or SIGPIPE risk on stop/crash; FD 3 closed in child)
         // - Quotes all diagnostic fields safely via printf
-        // - Traps TERM/INT/HUP, launches the child in its own process group (`set -m`), forwards
-        //   SIGTERM to `-$CHILD_PID`, and drains `-$CHILD_PID` (bounded below TimeoutStopSec) so
-        //   both direct supervisors (`resource exec` / `_remote-exec` / `_supervise`) and inner
-        //   scripts under `bash -c` / `timeout` complete cleanup while `setsid` lock holders stay
-        //   isolated in separate sessions
+        // - Traps TERM/INT/HUP, captures the 80s stop deadline at signal time (safely below
+        //   TimeoutStopSec=90s), launches the child in its own process group (`set -m`), forwards
+        //   SIGTERM to every non-runner process group in session `$$` (`ps -o pid=,pgid=,stat= -s $$`),
+        //   and drains session `$$` until no other process group remains (SIGKILLing stragglers at
+        //   the deadline). This lets direct supervisors (`resource exec` / `_remote-exec` /
+        //   `_supervise`), `bash -c` chains, and inner `timeout` / `set -m` groups complete cleanup
+        //   while `setsid` lock holders stay isolated in separate sessions.
         let item_export = args
             .item_id
             .map(|iid| format!("export PEERSWARM_ITEM_ID={iid}"))
@@ -1481,20 +1483,60 @@ exec >>{log_file} 2>&1
 _START_LINE="$(printf '[peerswarm-job #%s %s] started %s host=%s workdir=%s%s%s' {job_id} {unit_q} "$(date -Is)" {host_q} {wd_q} {compat_start_tag_q} {lease_wait_start_tag_q})"
 printf '%s\n' "$_START_LINE"
 printf '%s\n' "$_START_LINE" >&3 2>/dev/null || true
+RUNNER_SID=""
+RUNNER_PGID=""
+IFS=$' \t\n' read -r RUNNER_SID RUNNER_PGID <<< "$(ps -o sid=,pgid= -p $$ 2>/dev/null || true)" || true
+[ -n "$RUNNER_PGID" ] || RUNNER_PGID=$$
 CHILD_PID=""
+CHILD_REAPED=0
 SIGNALED=0
 STOP_REQUESTED=0
 CHILD_SIGNALED=0
-signal_child_group() {{
-    if [ -n "$CHILD_PID" ]; then
+STOP_DEADLINE=""
+session_job_pgids() {{
+    local _ps_out _p _g _st _seen=" " _pgids=""
+    if [ "$RUNNER_SID" = "$$" ] && _ps_out="$(ps -o pid=,pgid=,stat= -s "$$" 2>/dev/null)"; then
+        while IFS=$' \t' read -r _p _g _st; do
+            [ -n "${{_p:-}}" ] || continue
+            [ "$_p" != "$$" ] || continue
+            [ -n "${{_g:-}}" ] && [ "$_g" != "$RUNNER_PGID" ] || continue
+            case "${{_st:-}}" in Z*) continue ;; esac
+            case "$_seen" in
+                *" $_g "*) ;;
+                *)
+                    _seen="${{_seen}}${{_g}} "
+                    _pgids="${{_pgids:+$_pgids }}$_g"
+                    ;;
+            esac
+        done <<< "$_ps_out"
+    elif [ -n "$CHILD_PID" ] && kill -0 -- "-$CHILD_PID" 2>/dev/null; then
+        _pgids="$CHILD_PID"
+    fi
+    printf '%s' "$_pgids"
+}}
+signal_job_session() {{
+    local _sig="$1" _pgids _pg
+    [ -n "$CHILD_PID" ] || return 0
+    set +m
+    if [ "$_sig" = "TERM" ]; then
         CHILD_SIGNALED=1
-        kill -TERM -- "-$CHILD_PID" 2>/dev/null || kill -TERM "$CHILD_PID" 2>/dev/null || true
+    fi
+    _pgids="$(session_job_pgids)"
+    if [ -n "$_pgids" ]; then
+        for _pg in $_pgids; do
+            kill "-$_sig" -- "-$_pg" 2>/dev/null || true
+        done
+    elif [ "$RUNNER_SID" != "$$" ] && [ "$CHILD_REAPED" -eq 0 ]; then
+        kill "-$_sig" "$CHILD_PID" 2>/dev/null || true
     fi
 }}
 on_signal() {{
     SIGNALED=1
     STOP_REQUESTED=1
-    signal_child_group
+    if [ -z "$STOP_DEADLINE" ]; then
+        STOP_DEADLINE=$((SECONDS + 80))
+    fi
+    signal_job_session TERM
 }}
 trap 'on_signal' TERM INT HUP
 if [ "$STOP_REQUESTED" -eq 1 ]; then
@@ -1515,7 +1557,7 @@ set -m
 CHILD_PID=$!
 set +m
 if [ "$STOP_REQUESTED" -eq 1 ] && [ "$CHILD_SIGNALED" -eq 0 ]; then
-    signal_child_group
+    signal_job_session TERM
 fi
 STATUS=0
 while true; do
@@ -1528,15 +1570,19 @@ while true; do
     STATUS=$RC
     break
 done
+CHILD_REAPED=1
 if [ "$STOP_REQUESTED" -eq 1 ]; then
-    _DRAIN_DEADLINE=$((SECONDS + 80))
-    while [ "$SECONDS" -lt "$_DRAIN_DEADLINE" ] && kill -0 -- "-$CHILD_PID" 2>/dev/null; do
+    if [ -z "$STOP_DEADLINE" ]; then
+        STOP_DEADLINE=$((SECONDS + 80))
+    fi
+    while [ "$SECONDS" -lt "$STOP_DEADLINE" ] && [ -n "$(session_job_pgids)" ]; do
         sleep 0.1
     done
-    if kill -0 -- "-$CHILD_PID" 2>/dev/null; then
-        kill -KILL -- "-$CHILD_PID" 2>/dev/null || true
+    if [ -n "$(session_job_pgids)" ]; then
+        signal_job_session KILL
     fi
 fi
+CHILD_PID=""
 set -e
 if ! ( printf '%s\n' "$STATUS" > {exit_file}.tmp && mv -f {exit_file}.tmp {exit_file} ); then
     printf '[peerswarm-job #%s %s] ERROR: failed publishing exit file %s\n' {job_id} {unit_q} {exit_file} >&3 2>/dev/null || true
@@ -1633,14 +1679,16 @@ exit "$STATUS"
                 unit_base.clone(),
                 "--collect".into(),
                 "--expand-environment=no".into(),
-                // Use `KillMode=mixed` (Item #1797): `runner_full` launches its direct child in its
-                // own process group (`set -m`), traps TERM/INT/HUP, forwards SIGTERM to `-$CHILD_PID`,
-                // and drains `-$CHILD_PID` (up to 80s, safely below `TimeoutStopSec=90s`) before
-                // exiting. Signaling MainPID first lets direct scripts and inner scripts under
-                // `bash -c` / `timeout` run EXIT/TERM cleanup (stop remote containers, `resource drop`)
-                // while `setsid` lock holders (`peerswarm resource hold`) stay isolated in separate
-                // sessions; once MainPID exits or `TimeoutStopSec=90s` elapses, systemd SIGKILLs every
-                // remaining process in the unit's control group.
+                // Use `KillMode=mixed` (Item #1797): `runner_full` runs as session leader (`sid == $$`),
+                // launches its direct child in a separate process group (`set -m`), traps TERM/INT/HUP,
+                // anchors an 80s stop deadline at signal time (below `TimeoutStopSec=90s`), forwards
+                // SIGTERM to every non-runner process group in session `$$`, and drains session `$$`
+                // (SIGKILLing any remaining session groups at the deadline) before running `_finish`.
+                // This lets direct scripts, `bash -c` chains, and inner `timeout` / `set -m` groups run
+                // EXIT/TERM cleanup (stop remote containers, `resource drop`) while `setsid` lock
+                // holders (`peerswarm resource hold`) stay isolated in separate sessions; once MainPID
+                // exits or `TimeoutStopSec=90s` elapses, systemd SIGKILLs every remaining process in
+                // the unit's control group.
                 "--property=KillMode=mixed".into(),
                 "--property=TimeoutStopSec=90s".into(),
                 format!("--setenv=PATH={path_env}"),
@@ -3236,10 +3284,10 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
 
             match status.code() {
                 None => {
-                    // Local ssh was terminated by a signal (e.g. legacy systemd
-                    // KillMode=control-group or an external signal delivered SIGTERM to ssh
-                    // microseconds before our handler ran). Wait briefly for our signal to settle;
-                    // launch child is already reaped, now stop & verify.
+                    // Local ssh was terminated by a signal (e.g. session-wide SIGTERM from
+                    // runner_full, legacy systemd KillMode=control-group, or an external signal
+                    // delivered SIGTERM to ssh microseconds before our handler ran). Wait briefly
+                    // for our signal to settle; launch child is already reaped, now stop & verify.
                     thread::sleep(Duration::from_millis(50));
                     let sig_eff = {
                         let s = REMOTE_RECEIVED_SIGNAL.load(Ordering::SeqCst);

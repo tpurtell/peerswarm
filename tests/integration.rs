@@ -44898,7 +44898,10 @@ fn test_item1797_systemd_run_kill_mode_local_and_remote() {
         assert!(!argv.contains("KillMode=control-group"), "{extra:?}:\n{argv}");
         let runner = std::fs::read_to_string(argv.lines().last().unwrap()).unwrap();
         assert!(runner.contains("set -m\n") && runner.contains("set +m\n"), "missing set -m/+m:\n{runner}");
-        assert!(runner.contains("kill -TERM -- \"-$CHILD_PID\"") && runner.contains("kill -0 -- \"-$CHILD_PID\""), "missing pgrp TERM/drain:\n{runner}");
+        assert!(runner.contains("ps -o pid=,pgid=,stat= -s \"$$\""), "missing session-scoped ps:\n{runner}");
+        assert!(runner.contains("signal_job_session TERM") && runner.contains("signal_job_session KILL"), "missing session TERM/KILL:\n{runner}");
+        let on_sig = runner.split("on_signal() {").nth(1).and_then(|s| s.split("\n}\n").next()).unwrap_or("");
+        assert!(on_sig.contains("STOP_DEADLINE=$((SECONDS + 80))"), "STOP_DEADLINE must be captured in on_signal:\n{runner}");
     }
 
     run_cli(&["--name", "remote-direct-km", "--host", "worker1"]);
@@ -44908,7 +44911,7 @@ fn test_item1797_systemd_run_kill_mode_local_and_remote() {
 }
 
 #[test]
-fn test_item1797_job_stop_killmode_mixed_and_pgrp_drain() {
+fn test_item1797_job_stop_killmode_mixed_and_session_drain() {
     let bin = bin_path();
     let (_tmp, root) = setup_temp_repo();
     let cfg_path = root.join("peerswarm.toml");
@@ -44962,6 +44965,10 @@ fn test_item1797_job_stop_killmode_mixed_and_pgrp_drain() {
                --) shift; break;; -*) shift;; *) break;;\n\
              esac; done\nSVC=\"${{U%.service}}.service\"\n\
              echo \"$KM\" > \"$S/$SVC.km\"; echo \"$TO\" > \"$S/$SVC.to\"; [ -n \"$WD\" ] && cd \"$WD\"\n\
+             if [ -n \"${{MOCK_PATCH_DRAIN_SECS:-}}\" ]; then\n\
+               grep -q 'SECONDS + 80' \"${{@: -1}}\" || exit 97\n\
+               sed -i \"s/SECONDS + 80/SECONDS + $MOCK_PATCH_DRAIN_SECS/g\" \"${{@: -1}}\"\n\
+             fi\n\
              setsid env \"${{ENV[@]}}\" \"PEERSWARM_MOCK_CGROUP=$SVC\" \"PEERSWARM_MOCK_CGROUP_PREFIX={prefix}\" \"$@\" </dev/null >/dev/null 2>&1 &\n\
              echo \"$!\" > \"$S/$SVC.pid\"\n",
             state = tmux::shell_quote(mock_state.to_str().unwrap()),
@@ -45095,15 +45102,27 @@ while true; do sleep 0.1; done
     let cs = cleanup_script.to_str().unwrap();
 
     // Cases 1-3: direct script (`setpriv --pdeathsig TERM` + `resource drop`), compound
-    // `bash -c "true; script; true"` (unlinked Spark `moa`), `timeout 60 bash -c`, and `--max-run 60`.
-    let (c1, c2, c3a, c3b) = (root.join("c1"), root.join("c2"), root.join("c3a"), root.join("c3b"));
-    for d in [&c1, &c2, &c3a, &c3b] { std::fs::create_dir_all(d).unwrap(); }
+    // `bash -c "true; script; true"` (unlinked Spark `moa`), compound chains with `timeout` inside
+    // (both `setpriv` + `resource drop` and unlinked `moa`), direct `timeout 60 bash -c`, and `--max-run 60`.
+    let (c1, c2, c2b, c2c, c3a, c3b) = (
+        root.join("c1"),
+        root.join("c2"),
+        root.join("c2b"),
+        root.join("c2c"),
+        root.join("c3a"),
+        root.join("c3b"),
+    );
+    for d in [&c1, &c2, &c2b, &c2c, &c3a, &c3b] { std::fs::create_dir_all(d).unwrap(); }
     let c2_cmd = format!("true; {} {} moa '' 1 0; true", tmux::shell_quote(cs), tmux::shell_quote(c2.to_str().unwrap()));
+    let c2b_cmd = format!("true; timeout 60 {} {} release-build,build build 0 1; true", tmux::shell_quote(cs), tmux::shell_quote(c2b.to_str().unwrap()));
+    let c2c_cmd = format!("true; timeout 60 {} {} moa '' 1 0; true", tmux::shell_quote(cs), tmux::shell_quote(c2c.to_str().unwrap()));
     let c3a_cmd = format!("true; {} {} build '' 0 1; true", tmux::shell_quote(cs), tmux::shell_quote(c3a.to_str().unwrap()));
     let c3b_cmd = format!("true; {} {} build '' 0 1; true", tmux::shell_quote(cs), tmux::shell_quote(c3b.to_str().unwrap()));
-    let cases: [(&str, &Path, &[&str], Vec<&str>); 4] = [
+    let cases: [(&str, &Path, &[&str], Vec<&str>); 6] = [
         ("c1-direct", &c1, &[], vec![cs, c1.to_str().unwrap(), "release-build,build", "build", "0", "1"]),
         ("c2-compound", &c2, &[], vec!["bash", "-c", &c2_cmd]),
+        ("c2b-compound-timeout", &c2b, &[], vec!["bash", "-c", &c2b_cmd]),
+        ("c2c-compound-timeout-unlinked", &c2c, &[], vec!["bash", "-c", &c2c_cmd]),
         ("c3a-timeout", &c3a, &[], vec!["timeout", "60", "bash", "-c", &c3a_cmd]),
         ("c3b-max-run", &c3b, &["--max-run", "60"], vec!["bash", "-c", &c3b_cmd]),
     ];
@@ -45186,5 +45205,52 @@ while true; do sleep 0.1; done
         .query_row("SELECT t.state, t.fenced_job_id FROM resource_tickets t JOIN resource_allocations a ON a.ticket_seq = t.seq WHERE a.resource = 'moa' ORDER BY t.seq DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap();
     assert_eq!(fenced, ("held".to_string(), Some(j5b_id)), "c5b: fail-closed moa must stay fenced");
+
+    // Case 6: stop deadline is anchored at `on_signal` (not child exit) and SIGKILLs hung
+    // separate-pgrp session stragglers before TimeoutStopSec so exit_file + `_finish` still run.
+    let c6 = root.join("c6");
+    std::fs::create_dir_all(&c6).unwrap();
+    let c6_script = c6.join("slow-child-hung-gc.sh");
+    item1797_write_exe(
+        &c6_script,
+        &format!(
+            "#!/usr/bin/env bash\nset -uo pipefail\n\
+             trap 'sleep 2.2; exit 143' TERM INT\n\
+             timeout 60 bash -c \"trap '' TERM INT; echo \\$\\$ > {gc_pid}; while true; do sleep 0.2; done\" </dev/null >/dev/null 2>&1 &\n\
+             while [ ! -s {gc_pid} ]; do sleep 0.04; done\n\
+             echo ready > {ready}\n\
+             while true; do sleep 0.1; done\n",
+            gc_pid = tmux::shell_quote(c6.join("gc.pid").to_str().unwrap()),
+            ready = tmux::shell_quote(c6.join("ready").to_str().unwrap()),
+        ),
+    );
+    let out6 = Command::new(&bin)
+        .current_dir(&root)
+        .env("PATH", &mock_path)
+        .env("PEERSWARM_BIN", &bin)
+        .env("MOCK_PATCH_DRAIN_SECS", "3")
+        .args([
+            "--root", root.to_str().unwrap(), "--json", "job", "run",
+            "--name", "c6-deadline-signal", "--peer", "agy", "--workdir", root.to_str().unwrap(),
+            "--", c6_script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out6.status.success(), "c6 job run failed: {}", String::from_utf8_lossy(&out6.stderr));
+    let j6: serde_json::Value = serde_json::from_slice(&out6.stdout).unwrap();
+    let _ = wait_file(&c6.join("ready"));
+    let gc_pid: i64 = wait_file(&c6.join("gc.pid")).trim().parse().unwrap();
+    assert!(proc_alive(gc_pid), "c6: hanging grandchild {gc_pid} should be alive before stop");
+    assert_eq!(stop_job_cli(j6["id"].as_i64().unwrap(), Some("4"))["status"], "stopped");
+    let tr6 = std::fs::read_to_string(mock_state.join(format!("{}.trace", j6["unit_name"].as_str().unwrap()))).unwrap();
+    assert!(
+        tr6.contains("kill_mode=mixed") && tr6.contains("timed_out=0"),
+        "c6: runner must finish before TimeoutStopSec=4s using signal-anchored 3s deadline:\n{tr6}"
+    );
+    assert!(!proc_alive(gc_pid), "c6: runner must SIGKILL hanging separate-pgrp grandchild {gc_pid} at deadline");
+    let exit6 = ws.work_dir.join(j6["exit_file"].as_str().unwrap());
+    assert_eq!(std::fs::read_to_string(&exit6).unwrap().trim(), "143", "c6: runner must publish exit_file before exiting");
+    let log6 = std::fs::read_to_string(ws.work_dir.join(j6["log_path"].as_str().unwrap())).unwrap();
+    assert!(log6.contains("finished "), "c6: runner must log finished / run _finish:\n{log6}");
 }
 
