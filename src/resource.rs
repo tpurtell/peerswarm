@@ -6192,6 +6192,105 @@ fn pool_surplus_ok_at_time(
     }
 }
 
+/// Outcome of searching for a single shared pool allocation `T_t` satisfying all blocking
+/// concrete-pin predecessor surplus constraints simultaneously.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SharedSubsetSearch {
+    /// Found a valid shared allocation (or no blocking constraints exist).
+    Found,
+    /// Exhaustively proved that no shared allocation exists.
+    ExhaustedNone,
+    /// DFS visit budget was exhausted before finding a valid subset or completing the search.
+    BudgetExceeded,
+}
+
+const SHARED_SUBSET_MAX_DFS_VISITS: usize = 4096;
+
+/// Search for any `need`-subset of `cands` satisfying every constraint index listed in each
+/// candidate's `affected` slice, pruning immediately whenever a partial subset violates a newly
+/// touched constraint (exact by transversal-matroid downward closure).
+///
+/// Never collapses visit-budget exhaustion into `SharedSubsetSearch::ExhaustedNone`: if any
+/// branch hits `max_visits` without finding a valid subset, propagates
+/// `SharedSubsetSearch::BudgetExceeded`.
+fn find_shared_subset_with_budget<'a, F>(
+    cands: &[(&'a str, Vec<usize>)],
+    need: usize,
+    max_visits: usize,
+    constraint_ok: &F,
+) -> SharedSubsetSearch
+where
+    F: Fn(usize, &[&str]) -> bool,
+{
+    if need == 0 {
+        return SharedSubsetSearch::Found;
+    }
+    if cands.len() < need {
+        return SharedSubsetSearch::ExhaustedNone;
+    }
+    let mut chosen: Vec<&str> = Vec::with_capacity(need);
+    let mut visits = 0usize;
+
+    fn dfs<'a, F>(
+        start: usize,
+        rem: usize,
+        cands: &[(&'a str, Vec<usize>)],
+        chosen: &mut Vec<&'a str>,
+        visits: &mut usize,
+        max_visits: usize,
+        constraint_ok: &F,
+    ) -> SharedSubsetSearch
+    where
+        F: Fn(usize, &[&str]) -> bool,
+    {
+        if rem == 0 {
+            return SharedSubsetSearch::Found;
+        }
+        if cands.len() - start < rem {
+            return SharedSubsetSearch::ExhaustedNone;
+        }
+        for idx in start..=(cands.len() - rem) {
+            if *visits >= max_visits {
+                return SharedSubsetSearch::BudgetExceeded;
+            }
+            *visits += 1;
+            let (m, ref affected) = cands[idx];
+            chosen.push(m);
+            let ok = affected.iter().all(|&ci| constraint_ok(ci, chosen));
+            if ok {
+                match dfs(
+                    idx + 1,
+                    rem - 1,
+                    cands,
+                    chosen,
+                    visits,
+                    max_visits,
+                    constraint_ok,
+                ) {
+                    SharedSubsetSearch::Found => return SharedSubsetSearch::Found,
+                    SharedSubsetSearch::BudgetExceeded => {
+                        chosen.pop();
+                        return SharedSubsetSearch::BudgetExceeded;
+                    }
+                    SharedSubsetSearch::ExhaustedNone => {}
+                }
+            }
+            chosen.pop();
+        }
+        SharedSubsetSearch::ExhaustedNone
+    }
+
+    dfs(
+        0,
+        need,
+        cands,
+        &mut chosen,
+        &mut visits,
+        max_visits,
+        constraint_ok,
+    )
+}
+
 /// Check whether a counted pool ticket `t` (`n_t > 0`, explicit pins `pinned_t`, preferences
 /// `t_prefer`, optional allowlist `t_allow`) attempting a backfill shortcut at `cand_t` with
 /// duration `dur` clears every active older pool predecessor in `ahead` when
@@ -6204,6 +6303,9 @@ fn pool_surplus_ok_at_time(
 ///   shared allocation `T_t`** of `n_t` distinct members from `free_at \ pinned_t \ forbidden_pins`
 ///   allowed by `t_allow` whose simultaneous removal (alongside `pinned_t`) preserves every such
 ///   predecessor's `allows_surplus` condition against its own active older pool waiters at `cand_t`.
+///
+/// Returns a 3-state `SharedSubsetSearch` so callers distinguish an exhaustive negative proof
+/// (`ExhaustedNone`) from a visit-budget cutoff (`BudgetExceeded`).
 #[allow(clippy::too_many_arguments)]
 fn counted_pool_backfill_clears_ahead(
     ws: &Workspace,
@@ -6222,7 +6324,48 @@ fn counted_pool_backfill_clears_ahead(
     pinned_t: &BTreeSet<String>,
     t_prefer: &[String],
     t_allow: Option<&[String]>,
-) -> bool {
+) -> SharedSubsetSearch {
+    counted_pool_backfill_clears_ahead_with_budget(
+        ws,
+        pool_name,
+        pool,
+        elig_names,
+        free_at,
+        ahead,
+        prev_feasible_slice,
+        starts,
+        finishes,
+        now_ep,
+        cand_t,
+        dur,
+        n_t,
+        pinned_t,
+        t_prefer,
+        t_allow,
+        SHARED_SUBSET_MAX_DFS_VISITS,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn counted_pool_backfill_clears_ahead_with_budget(
+    ws: &Workspace,
+    pool_name: &str,
+    pool: &ResourcePoolDef,
+    elig_names: &[String],
+    free_at: &[&str],
+    ahead: &[&(&ResourceTicket, BTreeSet<String>, usize, f64, bool)],
+    prev_feasible_slice: &[&ResourceTicket],
+    starts: &HashMap<i64, f64>,
+    finishes: &HashMap<i64, f64>,
+    now_ep: f64,
+    cand_t: f64,
+    dur: f64,
+    n_t: usize,
+    pinned_t: &BTreeSet<String>,
+    t_prefer: &[String],
+    t_allow: Option<&[String]>,
+    max_dfs_visits: usize,
+) -> SharedSubsetSearch {
     let mut forbidden_pins: BTreeSet<&str> = BTreeSet::new();
     let mut nonblocking_pins: BTreeSet<&str> = BTreeSet::new();
     let mut blocking_pins: Vec<(&ResourceTicket, &BTreeSet<String>)> = Vec::new();
@@ -6243,7 +6386,7 @@ fn counted_pool_backfill_clears_ahead(
             continue;
         }
         if pn > 0 {
-            return false;
+            return SharedSubsetSearch::ExhaustedNone;
         }
         for pm in pins {
             forbidden_pins.insert(pm.as_str());
@@ -6254,7 +6397,7 @@ fn counted_pool_backfill_clears_ahead(
         .iter()
         .any(|pm| forbidden_pins.contains(pm.as_str()))
     {
-        return false;
+        return SharedSubsetSearch::ExhaustedNone;
     }
     let cand_members: Vec<&str> = free_at
         .iter()
@@ -6266,10 +6409,10 @@ fn counted_pool_backfill_clears_ahead(
         })
         .collect();
     if cand_members.len() < n_t {
-        return false;
+        return SharedSubsetSearch::ExhaustedNone;
     }
     if blocking_pins.is_empty() {
-        return true;
+        return SharedSubsetSearch::Found;
     }
 
     struct PinSurplusConstraint<'a> {
@@ -6305,7 +6448,7 @@ fn counted_pool_backfill_clears_ahead(
             .iter()
             .any(|pm| o_contention.p_older_hard.contains(pm))
         {
-            return false;
+            return SharedSubsetSearch::ExhaustedNone;
         }
         let o_pins_elig: Vec<&str> = elig_names
             .iter()
@@ -6345,7 +6488,7 @@ fn counted_pool_backfill_clears_ahead(
         if max_older_pool_demand_served(&avail_o, &o_demands)
             < max_older_pool_demand_served(&avail_before, &o_demands)
         {
-            return false;
+            return SharedSubsetSearch::ExhaustedNone;
         }
         constraints.push(PinSurplusConstraint {
             avail_o,
@@ -6355,7 +6498,7 @@ fn counted_pool_backfill_clears_ahead(
     }
 
     if constraints.is_empty() {
-        return true;
+        return SharedSubsetSearch::Found;
     }
 
     let constraint_demands: Vec<Vec<PoolDemand<'_>>> = constraints
@@ -6398,7 +6541,7 @@ fn counted_pool_backfill_clears_ahead(
         }
     }
     if free_choice_count >= n_t {
-        return true;
+        return SharedSubsetSearch::Found;
     }
     let need = n_t - free_choice_count;
 
@@ -6408,17 +6551,21 @@ fn counted_pool_backfill_clears_ahead(
     for (m, affected) in relevant_cands {
         if affected.iter().all(|&ci| constraint_ok(ci, &[m])) {
             if need == 1 {
-                return true;
+                return SharedSubsetSearch::Found;
             }
             feasible_cands.push((m, affected));
         }
     }
     if feasible_cands.len() < need {
-        return false;
+        return SharedSubsetSearch::ExhaustedNone;
     }
     if feasible_cands.len() == need {
         let all_chosen: Vec<&str> = feasible_cands.iter().map(|&(m, _)| m).collect();
-        return (0..constraints.len()).all(|ci| constraint_ok(ci, &all_chosen));
+        return if (0..constraints.len()).all(|ci| constraint_ok(ci, &all_chosen)) {
+            SharedSubsetSearch::Found
+        } else {
+            SharedSubsetSearch::ExhaustedNone
+        };
     }
 
     // Check admission's deterministic priority order first so even on oversized synthetic pools
@@ -6440,7 +6587,7 @@ fn counted_pool_backfill_clears_ahead(
     });
     let first_pick: Vec<&str> = feasible_cands.iter().take(need).map(|&(m, _)| m).collect();
     if (0..constraints.len()).all(|ci| constraint_ok(ci, &first_pick)) {
-        return true;
+        return SharedSubsetSearch::Found;
     }
 
     // Search for any single shared `need`-subset of `feasible_cands` satisfying all predecessor
@@ -6455,51 +6602,7 @@ fn counted_pool_backfill_clears_ahead(
         )
     });
 
-    const MAX_DFS_VISITS: usize = 4096;
-    let mut chosen: Vec<&str> = Vec::with_capacity(need);
-    let mut visits = 0usize;
-
-    fn dfs<'a, F>(
-        start: usize,
-        rem: usize,
-        cands: &[(&'a str, Vec<usize>)],
-        chosen: &mut Vec<&'a str>,
-        visits: &mut usize,
-        constraint_ok: &F,
-    ) -> bool
-    where
-        F: Fn(usize, &[&str]) -> bool,
-    {
-        if rem == 0 {
-            return true;
-        }
-        if cands.len() - start < rem {
-            return false;
-        }
-        for idx in start..=(cands.len() - rem) {
-            if *visits >= MAX_DFS_VISITS {
-                return false;
-            }
-            *visits += 1;
-            let (m, ref affected) = cands[idx];
-            chosen.push(m);
-            let ok = chosen.len() == 1 || affected.iter().all(|&ci| constraint_ok(ci, chosen));
-            if ok && dfs(idx + 1, rem - 1, cands, chosen, visits, constraint_ok) {
-                return true;
-            }
-            chosen.pop();
-        }
-        false
-    }
-
-    dfs(
-        0,
-        need,
-        &feasible_cands,
-        &mut chosen,
-        &mut visits,
-        &constraint_ok,
-    )
+    find_shared_subset_with_budget(&feasible_cands, need, max_dfs_visits, &constraint_ok)
 }
 
 impl PoolOlderContention<'_> {
@@ -8513,6 +8616,7 @@ fn compute_blocking_deadlines_core(
         //    enqueue time does not prove a predecessor behind an unbounded
         //    holder can start, let alone finish, before this shortcut.
         let mut w_val = t_fifo_all;
+        let mut w_val_budget_exceeded = false;
         if t_fifo_all > t_held_all && !t.is_gate && !t.no_backfill {
             if let Some(m) = t.max_run_secs.filter(|&m| m >= 0) {
                 let dur = (m as f64) + (t.stop_grace_secs.max(0) as f64) + 5.0;
@@ -8589,9 +8693,11 @@ fn compute_blocking_deadlines_core(
                     if !concrete_ok {
                         continue;
                     }
-                    let pools_ok = per_pool_prev.iter().all(|pp| {
+                    let mut pools_blocked = false;
+                    let mut pools_budget_exceeded = false;
+                    for pp in &per_pool_prev {
                         let Some(elig_ready) = pool_eligible_ready.get(pp.pool_name) else {
-                            return true;
+                            continue;
                         };
                         let free_at: Vec<&str> = elig_ready
                             .iter()
@@ -8610,7 +8716,8 @@ fn compute_blocking_deadlines_core(
                                 })
                                 .count();
                             if !pins_ready || free_unpinned < pp.n_t {
-                                return false;
+                                pools_blocked = true;
+                                break;
                             }
                         }
                         let ahead: Vec<&(&ResourceTicket, BTreeSet<String>, usize, f64, bool)> = pp
@@ -8621,7 +8728,7 @@ fn compute_blocking_deadlines_core(
                             })
                             .collect();
                         if ahead.is_empty() {
-                            return true;
+                            continue;
                         }
                         let elig_names: Vec<String> =
                             elig_ready.iter().map(|(m, _)| m.clone()).collect();
@@ -8638,13 +8745,18 @@ fn compute_blocking_deadlines_core(
                             false,
                         );
                         if surplus_ok {
-                            return true;
+                            continue;
                         }
-                        if pp.n_t == 0 {
-                            ahead
+                        let pool_outcome = if pp.n_t == 0 {
+                            if ahead
                                 .iter()
                                 .filter(|&&(_, _, _, _, is_soft)| !*is_soft)
                                 .all(|&&(prev, _, _, _, _)| cand_t + dur <= starts[&prev.seq])
+                            {
+                                SharedSubsetSearch::Found
+                            } else {
+                                SharedSubsetSearch::ExhaustedNone
+                            }
                         } else if let Some(pool) = ws.allocatable_pool(pp.pool_name) {
                             counted_pool_backfill_clears_ahead(
                                 ws,
@@ -8665,11 +8777,27 @@ fn compute_blocking_deadlines_core(
                                 t_allow,
                             )
                         } else {
-                            true
+                            SharedSubsetSearch::Found
+                        };
+                        match pool_outcome {
+                            SharedSubsetSearch::Found => {}
+                            SharedSubsetSearch::ExhaustedNone => {
+                                pools_blocked = true;
+                                break;
+                            }
+                            SharedSubsetSearch::BudgetExceeded => {
+                                pools_budget_exceeded = true;
+                            }
                         }
-                    });
-                    if pools_ok {
+                    }
+                    if !pools_blocked {
+                        // On `BudgetExceeded`, a valid shared allocation may exist beyond the DFS
+                        // visit cap. Keeping `w_val = cand_t` fails closed on `W(t)` (earliest
+                        // start lower bound) so younger tickets cannot jump ahead of `t`, while
+                        // `w_val_budget_exceeded` suppresses `#1326` projected-finish occupancy
+                        // below so an unverified shortcut never inflates `finishes[t]` or `caps`.
                         w_val = cand_t;
+                        w_val_budget_exceeded = pools_budget_exceeded;
                         break;
                     }
                 }
@@ -8681,32 +8809,37 @@ fn compute_blocking_deadlines_core(
         // Otherwise early completion followed by alternating backfills on
         // different locks could continually renew a waiter's window.
         const LOOKAHEAD_SECS: f64 = 1800.0;
-        let cap = if w_val == now_ep {
-            chrono::DateTime::parse_from_rfc3339(&t.created_at)
-                .ok()
-                .map(|dt| dt.timestamp() as f64)
-                .filter(|&created| created <= now_ep)
-                .map(|created| created + LOOKAHEAD_SECS)
-                .unwrap_or(now_ep)
-        } else if let Some(&inherited) = caps.get(&w_val.to_bits()) {
-            inherited
-        } else if held_rel.iter().any(|(&seq, &rel)| seq < t.seq && rel == w_val) {
-            w_val + LOOKAHEAD_SECS
-        } else {
+        let finish = if w_val_budget_exceeded {
             w_val
-        };
-        let finish = match t.max_run_secs {
-            Some(m) if m >= 0 && !t.no_backfill && !t.is_gate => {
-                let dur = m as f64 + t.stop_grace_secs.max(0) as f64 + 5.0;
-                (w_val + dur).min(cap).max(w_val)
+        } else {
+            let cap = if w_val == now_ep {
+                chrono::DateTime::parse_from_rfc3339(&t.created_at)
+                    .ok()
+                    .map(|dt| dt.timestamp() as f64)
+                    .filter(|&created| created <= now_ep)
+                    .map(|created| created + LOOKAHEAD_SECS)
+                    .unwrap_or(now_ep)
+            } else if let Some(&inherited) = caps.get(&w_val.to_bits()) {
+                inherited
+            } else if held_rel.iter().any(|(&seq, &rel)| seq < t.seq && rel == w_val) {
+                w_val + LOOKAHEAD_SECS
+            } else {
+                w_val
+            };
+            let f = match t.max_run_secs {
+                Some(m) if m >= 0 && !t.no_backfill && !t.is_gate => {
+                    let dur = m as f64 + t.stop_grace_secs.max(0) as f64 + 5.0;
+                    (w_val + dur).min(cap).max(w_val)
+                }
+                _ => w_val,
+            };
+            if f > w_val {
+                caps.entry(f.to_bits())
+                    .and_modify(|old| *old = old.min(cap))
+                    .or_insert(cap);
             }
-            _ => w_val,
+            f
         };
-        if finish > w_val {
-            caps.entry(finish.to_bits())
-                .and_modify(|old| *old = old.min(cap))
-                .or_insert(cap);
-        }
         finishes.insert(t.seq, finish);
         if w_val > now_ep {
             w.insert(t.seq, Some(w_val));

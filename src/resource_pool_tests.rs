@@ -12128,9 +12128,14 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
                             .all(|(o_pins, oc)| subset_ok_for_pred(subset, o_pins, oc))
                     });
 
+                let expected = if oracle {
+                    SharedSubsetSearch::Found
+                } else {
+                    SharedSubsetSearch::ExhaustedNone
+                };
                 assert_eq!(
-                    actual, oracle,
-                    "case {case}: counted_pool_backfill_clears_ahead ({actual}) != brute-force oracle ({oracle})! free_at={free_at:?}, n_t={n_t}, pinned_t={pinned_t:?}, t_allow={t_allow:?}"
+                    actual, expected,
+                    "case {case}: counted_pool_backfill_clears_ahead ({actual:?}) != brute-force oracle ({expected:?})! free_at={free_at:?}, n_t={n_t}, pinned_t={pinned_t:?}, t_allow={t_allow:?}"
                 );
 
                 if oracle {
@@ -12157,5 +12162,349 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
                 "oracle should exercise multi-predecessor incompatible-subset rejections (Review #6328), got {multi_pred_conflict_rejections}"
             );
         }
+    }
+
+    #[test]
+    fn item_1799_r3_shared_subset_budget_exceeded_is_distinct_and_conservative() {
+        // 1. Direct unit tests for `find_shared_subset_with_budget` 3-state semantics:
+        //    Only `{c, d}` is a valid 2-subset of `[a, b, c, d]` (every singleton passes, all
+        //    pairs involving `a` or `b` fail constraint 0).
+        let cands: Vec<(&str, Vec<usize>)> = vec![
+            ("a", vec![0]),
+            ("b", vec![0]),
+            ("c", vec![0]),
+            ("d", vec![0]),
+        ];
+        let only_cd_valid = |_ci: usize, chosen: &[&str]| -> bool {
+            chosen.len() < 2 || (!chosen.contains(&"a") && !chosen.contains(&"b"))
+        };
+        let none_valid = |_ci: usize, chosen: &[&str]| -> bool { chosen.len() < 2 };
+
+        // Tiny budgets (1..7) cannot reach `{c, d}` (visit #8: a=1, ab=2, ac=3, ad=4, b=5, bc=6,
+        // bd=7, c=8, cd=9 -> visit #9) and MUST return `BudgetExceeded`, NEVER `ExhaustedNone`.
+        for tiny_budget in [0usize, 1, 2, 4, 7, 8] {
+            assert_eq!(
+                find_shared_subset_with_budget(&cands, 2, tiny_budget, &only_cd_valid),
+                SharedSubsetSearch::BudgetExceeded,
+                "budget={tiny_budget} stops before reaching valid subset {{c, d}} and must report BudgetExceeded"
+            );
+        }
+        // Sufficient budget (exact visit #9 and larger) finds `{c, d}`.
+        assert_eq!(
+            find_shared_subset_with_budget(&cands, 2, 9, &only_cd_valid),
+            SharedSubsetSearch::Found,
+            "exact visit budget reaching valid subset {{c, d}} must return Found"
+        );
+        assert_eq!(
+            find_shared_subset_with_budget(&cands, 2, 64, &only_cd_valid),
+            SharedSubsetSearch::Found
+        );
+
+        // When NO valid subset exists:
+        // - hitting budget on the very last branch (`c -> d` at visit #9) still propagates
+        //   `BudgetExceeded` when budget is 8 (unvisited leaf `cd`),
+        // - exact exhaustive visit count (9) and larger return `ExhaustedNone`.
+        assert_eq!(
+            find_shared_subset_with_budget(&cands, 2, 8, &none_valid),
+            SharedSubsetSearch::BudgetExceeded,
+            "budget exhaustion on the final recursive branch must propagate BudgetExceeded, not ExhaustedNone"
+        );
+        assert_eq!(
+            find_shared_subset_with_budget(&cands, 2, 9, &none_valid),
+            SharedSubsetSearch::ExhaustedNone,
+            "exhaustive search finishing on the exact final visit with no unvisited branches must return ExhaustedNone"
+        );
+        assert_eq!(
+            find_shared_subset_with_budget(&cands, 2, 64, &none_valid),
+            SharedSubsetSearch::ExhaustedNone
+        );
+
+        // 2. Real-budget (`SHARED_SUBSET_MAX_DFS_VISITS = 4096`) end-to-end test in
+        //    `counted_pool_backfill_clears_ahead` + `compute_blocking_deadlines_core`:
+        //    Build a synthetic 16-member pool `big` (`m00..m14` free + `p0` held unbounded) plus
+        //    a second pool `zzpool` (alphabetically after `big`, `z0` free + `z1` held unbounded)
+        //    and concrete locks `gpu0` (held until now+10_000) and `aux0` (free).
+        //    - C_a (#10): gpu0 + big:8 allow={m02..m14} (cannot reach p0)
+        //    - C_b (#11): gpu0 + big:2 allow={m00..m14, p0} (can reach p0)
+        //    - O   (#12): p0 (blocking pin, W = None, finishes = now + 615)
+        //      O's surplus holds iff `max(0, |{m02..m14} \ T| - 8) + |{m00, m01} \ T| >= 2`.
+        //    - t   (#13): aux0 + big:6 --max-run 1000 (`t_fifo_all = now + 615 > t_held_all = now`)
+        //      Every 6-subset containing `m00` or `m01` fails O (only at depth 5/6!), while
+        //      `{m02, m03, m04, m05, m06, m07}` succeeds! `first_pick` ({m00..m05}) fails, and the
+        //      DFS visits 5010 failing nodes in the `m00`/`m01` subtrees before finding
+        //      `{m02..m07}` on visit #5011 (> 4096)!
+        let mut toml = String::from(
+            r#"[project]
+name = "pool1799-r3-budget"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-xhigh"
+
+[resources]
+order = ["gpu0", "aux0", "z0", "z1", "p0", "m00", "m01", "m02", "m03", "m04", "m05", "m06", "m07", "m08", "m09", "m10", "m11", "m12", "m13", "m14"]
+compat_env_prefix = "CUTEAFD_HW"
+
+[resources.definitions.gpu0]
+capacity = 1
+
+[resources.definitions.aux0]
+capacity = 1
+
+[resources.definitions.z0]
+capacity = 1
+
+[resources.definitions.z1]
+capacity = 1
+
+[resources.definitions.p0]
+capacity = 1
+"#,
+        );
+        for i in 0..15 {
+            toml.push_str(&format!("\n[resources.definitions.m{i:02}]\ncapacity = 1\n"));
+        }
+        toml.push_str(
+            r#"
+[resources.pools.big]
+allocatable = true
+members = ["m00", "m01", "m02", "m03", "m04", "m05", "m06", "m07", "m08", "m09", "m10", "m11", "m12", "m13", "m14", "p0"]
+export_env = "PEERSWARM_BIG_HOSTS"
+exclusive_members = true
+
+[resources.pools.zzpool]
+allocatable = true
+members = ["z0", "z1"]
+export_env = "PEERSWARM_ZZ_HOSTS"
+exclusive_members = true
+"#,
+        );
+        let (_tmp, ws, _conn) = setup_ws(&toml, true);
+        let now = 1_800_000_000.0;
+        let iso = |t: f64| {
+            chrono::DateTime::<chrono::Utc>::from_timestamp(t as i64, 0)
+                .unwrap()
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        };
+        let q = |seq: i64, resources: &[&str], max_run: Option<i64>| {
+            let mut t = make_pool_ticket(seq, resources, "queued", seq, seq, max_run, None, None, None);
+            t.stop_grace_secs = 10;
+            t.created_at = iso(now);
+            t
+        };
+        let held_t = |seq: i64, resources: &[&str], rel_in: Option<f64>| {
+            let mut t = make_pool_ticket(
+                seq,
+                resources,
+                "held",
+                seq,
+                seq,
+                rel_in.map(|x| x as i64),
+                rel_in.map(|x| now + x),
+                None,
+                None,
+            );
+            t.stop_grace_secs = 10;
+            t
+        };
+        let with_allow = |mut t: ResourceTicket, pool: &str, ms: &[&str]| {
+            t.pool_allow.insert(pool.to_string(), lock_vec(ms));
+            t
+        };
+
+        let mut allocs = HashMap::new();
+        insert_alloc(&mut allocs, 1, "gpu0", vec![0]);
+        insert_alloc(&mut allocs, 2, "p0", vec![0]);
+        insert_alloc(&mut allocs, 3, "z1", vec![0]);
+        let held = vec![
+            held_t(1, &["gpu0"], Some(10_000.0)),
+            held_t(2, &["p0"], None),
+            held_t(3, &["z1"], None),
+        ];
+
+        let ca_allow: Vec<&str> = vec![
+            "m02", "m03", "m04", "m05", "m06", "m07", "m08", "m09", "m10", "m11", "m12", "m13",
+            "m14",
+        ];
+        let cb_allow: Vec<&str> = vec![
+            "m00", "m01", "m02", "m03", "m04", "m05", "m06", "m07", "m08", "m09", "m10", "m11",
+            "m12", "m13", "m14", "p0",
+        ];
+        let c_a = with_allow(q(10, &["gpu0", "big:8"], Some(1000)), "big", &ca_allow);
+        let c_b = with_allow(q(11, &["gpu0", "big:2"], Some(1000)), "big", &cb_allow);
+        let o_pin = q(12, &["p0"], Some(600));
+        let t_big = q(13, &["aux0", "big:6"], Some(1000));
+        // Younger ticket `u` waiting ONLY on `t_big` via concrete lock `aux0`: verifies that
+        // `BudgetExceeded` does NOT fabricate a `#1326` projected finish occupancy (`now + 1015`)
+        // for `t_big`.
+        let mut u_after_t = q(14, &["aux0"], None);
+        u_after_t.no_backfill = true;
+
+        // 2a. Verify directly that `counted_pool_backfill_clears_ahead` hits `BudgetExceeded` at
+        //     the real 4096-visit cutoff (and at 5010), while visit #5011 proves a valid subset!
+        let big_pool = ws.allocatable_pool("big").unwrap();
+        let elig_names = big_pool.members.clone();
+        let free_at: Vec<&str> = big_pool
+            .members
+            .iter()
+            .filter(|m| m.as_str() != "p0")
+            .map(String::as_str)
+            .collect();
+        let prev_refs: Vec<&ResourceTicket> = vec![&c_a, &c_b, &o_pin];
+        let mut starts = HashMap::new();
+        let mut finishes = HashMap::new();
+        starts.insert(10, now + 10_000.0);
+        finishes.insert(10, now + 11_015.0);
+        starts.insert(11, now + 10_000.0);
+        finishes.insert(11, now + 11_015.0);
+        starts.insert(12, now);
+        finishes.insert(12, now + 615.0);
+        let pool_cont = active_older_pool_waiters_for(
+            &ws,
+            "big",
+            big_pool,
+            6,
+            &BTreeSet::new(),
+            &prev_refs,
+            &elig_names,
+        );
+        let mut prev_pool: Vec<(&ResourceTicket, BTreeSet<String>, usize, f64, bool)> = pool_cont
+            .contending
+            .into_iter()
+            .map(|(p, pins, pn)| (p, pins, pn, finishes[&p.seq], false))
+            .collect();
+        for (p, pins) in pool_cont.soft_pin_waiters {
+            prev_pool.push((p, pins, 0, finishes[&p.seq], true));
+        }
+        let ahead_refs: Vec<&(&ResourceTicket, BTreeSet<String>, usize, f64, bool)> =
+            prev_pool.iter().collect();
+
+        assert_eq!(
+            counted_pool_backfill_clears_ahead(
+                &ws,
+                "big",
+                big_pool,
+                &elig_names,
+                &free_at,
+                &ahead_refs,
+                &prev_refs,
+                &starts,
+                &finishes,
+                now,
+                now,
+                1015.0,
+                6,
+                &BTreeSet::new(),
+                &[],
+                None,
+            ),
+            SharedSubsetSearch::BudgetExceeded,
+            "real 4096-visit budget must return BudgetExceeded (not ExhaustedNone) on the 16-member instance"
+        );
+        assert_eq!(
+            counted_pool_backfill_clears_ahead_with_budget(
+                &ws,
+                "big",
+                big_pool,
+                &elig_names,
+                &free_at,
+                &ahead_refs,
+                &prev_refs,
+                &starts,
+                &finishes,
+                now,
+                now,
+                1015.0,
+                6,
+                &BTreeSet::new(),
+                &[],
+                None,
+                5010,
+            ),
+            SharedSubsetSearch::BudgetExceeded,
+            "budget one visit short (5010) must still report BudgetExceeded"
+        );
+        assert_eq!(
+            counted_pool_backfill_clears_ahead_with_budget(
+                &ws,
+                "big",
+                big_pool,
+                &elig_names,
+                &free_at,
+                &ahead_refs,
+                &prev_refs,
+                &starts,
+                &finishes,
+                now,
+                now,
+                1015.0,
+                6,
+                &BTreeSet::new(),
+                &[],
+                None,
+                5011,
+            ),
+            SharedSubsetSearch::Found,
+            "sufficient budget (5011) must prove a valid shared subset {{m02..m07}} exists on the exact same instance"
+        );
+
+        // 2b. Verify `compute_blocking_deadlines_core` handles `BudgetExceeded` conservatively:
+        //     - W(t_big) stays `None` (NOT delayed to `t_fifo_all = Some(now + 615)` despite hitting 4096 visits),
+        //     - W(u_after_t) stays `None` (no fabricated `#1326` projected finish `now + 1015` on `aux0`).
+        let queued = vec![
+            c_a.clone(),
+            c_b.clone(),
+            o_pin.clone(),
+            t_big,
+            u_after_t,
+        ];
+        let w = compute_blocking_deadlines_core(
+            &ws,
+            &held,
+            &queued,
+            &allocs,
+            &BTreeMap::new(),
+            &HashMap::new(),
+            15,
+            now,
+        );
+        assert_eq!(
+            w[&13], None,
+            "Review #6334 regression: BudgetExceeded must NOT push W(t) past a valid backfill at now, got w={w:?}"
+        );
+        assert_eq!(
+            w[&14], None,
+            "BudgetExceeded on t must NOT fabricate a #1326 projected-finish occupancy delaying W(u), got w={w:?}"
+        );
+
+        // 2c. Multi-pool check: `big` is evaluated FIRST (hits `BudgetExceeded`) while `zzpool`
+        //     is evaluated SECOND and proves `cand_t = now` impossible (`ExhaustedNone`).
+        //     `compute_blocking_deadlines_core` must NOT prematurely commit `cand_t = now` on
+        //     `big`'s `BudgetExceeded`; W(t_multi) stays at `t_fifo_all = Some(now + 615.0)`!
+        let c_zz = with_allow(
+            q(15, &["gpu0", "zzpool:1"], Some(1000)),
+            "zzpool",
+            &["z0", "z1"],
+        );
+        let o_zz = q(16, &["z1"], Some(600));
+        let t_multi = q(17, &["big:6", "zzpool:1"], Some(1000));
+        let queued_multi = vec![c_a, c_b, o_pin, c_zz, o_zz, t_multi];
+        let w_multi = compute_blocking_deadlines_core(
+            &ws,
+            &held,
+            &queued_multi,
+            &allocs,
+            &BTreeMap::new(),
+            &HashMap::new(),
+            18,
+            now,
+        );
+        assert_eq!(
+            w_multi[&17],
+            Some(now + 615.0),
+            "when `big` hits BudgetExceeded first but `zzpool` proves cand_t=now ExhaustedNone, W(t) must stay at t_fifo_all = Some(now + 615.0)"
+        );
     }
 }
