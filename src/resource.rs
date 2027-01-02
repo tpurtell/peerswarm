@@ -5910,11 +5910,18 @@ struct PoolOlderContention<'a> {
     contending: Vec<(&'a ResourceTicket, BTreeSet<String>, usize)>,
     /// Hard-reserved pins (`T_K ∩ P_older_hard != ∅` fails surplus).
     p_older_hard: BTreeSet<String>,
-    /// Soft-reserved pins from non-counted older concrete pins when `k_pool_count == 0` and at
-    /// least one counted older waiter is active: these reduce `F_all(P) \ T_K \ P_older` so a
-    /// younger concrete pin (e.g. `gpu1`) cannot consume the last free GPU needed alongside an
-    /// older concrete pin (`gpu0`) + older pool count (`gpu:1`), without falsely triggering
-    /// `touches_older_pin` on shared `cap > 1` build slots (handled by concrete Part B).
+    /// Soft-reserved pins from non-counted older concrete pins:
+    /// - when `k_pool_count == 0` and at least one counted older waiter is active: these reduce
+    ///   `F_all(P) \ T_K \ P_older` so a younger concrete pin (e.g. `gpu1`) cannot consume the
+    ///   last free GPU needed alongside an older concrete pin (`gpu0`) + older pool count
+    ///   (`gpu:1`), without falsely triggering `touches_older_pin` on shared `cap > 1` build
+    ///   slots (handled by concrete Part B);
+    /// - when `k_pool_count > 0` and an older concrete pin waiter `O` is disjoint from `T_K` and
+    ///   unaffected by `K` on `pool_name` (either `O` itself has no active older pool waiters on
+    ///   `pool_name`, or `O`'s surplus against its own older pool waiters still holds after `K`
+    ///   takes `T_K`): `O`'s pins stay in `p_older_hard` (reserving them out of `F_all(P)`) and
+    ///   `O` stays in `active_overlapping_older_seqs` for `#876`, without falsely injecting `O`'s
+    ///   `W(O)` into `contending_older` (Item #1799).
     soft_pin_waiters: Vec<(&'a ResourceTicket, BTreeSet<String>)>,
 }
 
@@ -6185,6 +6192,154 @@ fn pool_surplus_ok_at_time(
     }
 }
 
+/// Check whether a counted pool ticket `t` (`n_t > 0`, explicit pins `pinned_t`, optional
+/// allowlist `t_allow`) attempting a backfill shortcut at `cand_t` with duration `dur` clears
+/// every active older pool predecessor in `ahead` when `pool_surplus_ok_at_time` returned `false`.
+///
+/// Matches `evaluate_grant_eligibility_core` + `active_older_pool_waiters_for_with_used`:
+/// - Every active counted predecessor (`pn > 0`) must satisfy `cand_t + dur <= starts[prev]`.
+/// - Any active concrete-pin predecessor `O` (`pn == 0`) with `cand_t + dur > starts[O]` forbids
+///   `t` from touching `O`'s pinned members (`forbidden_pins`), and if `O` itself has active
+///   older pool waiters at `cand_t` whose matching can reach `O`'s pins, `t` must still be able
+///   to take `n_t` members from `free_at \ pinned_t \ forbidden_pins` without reducing `O`'s
+///   older-waiter surplus.
+#[allow(clippy::too_many_arguments)]
+fn counted_pool_backfill_clears_ahead(
+    ws: &Workspace,
+    pool_name: &str,
+    pool: &ResourcePoolDef,
+    elig_names: &[String],
+    free_at: &[&str],
+    ahead: &[&(&ResourceTicket, BTreeSet<String>, usize, f64, bool)],
+    prev_feasible_slice: &[&ResourceTicket],
+    starts: &HashMap<i64, f64>,
+    finishes: &HashMap<i64, f64>,
+    now_ep: f64,
+    cand_t: f64,
+    dur: f64,
+    n_t: usize,
+    pinned_t: &BTreeSet<String>,
+    t_allow: Option<&[String]>,
+) -> bool {
+    let mut forbidden_pins: BTreeSet<&str> = BTreeSet::new();
+    let mut blocking_pins: Vec<(&ResourceTicket, &BTreeSet<String>)> = Vec::new();
+    for &&(prev, ref pins, pn, _, _) in ahead {
+        if cand_t + dur <= starts[&prev.seq] {
+            continue;
+        }
+        if pn > 0 {
+            return false;
+        }
+        for pm in pins {
+            forbidden_pins.insert(pm.as_str());
+        }
+        blocking_pins.push((prev, pins));
+    }
+    if pinned_t
+        .iter()
+        .any(|pm| forbidden_pins.contains(pm.as_str()))
+    {
+        return false;
+    }
+    let free_allowed_avoiding_pins = free_at
+        .iter()
+        .filter(|m| {
+            !pinned_t.contains(**m)
+                && !forbidden_pins.contains(**m)
+                && t_allow.is_none_or(|allow| allow.iter().any(|a| a == **m))
+        })
+        .count();
+    if free_allowed_avoiding_pins < n_t {
+        return false;
+    }
+    if blocking_pins.is_empty() {
+        return true;
+    }
+    let mut t_forbidden_and_pinned: BTreeSet<String> = pinned_t.clone();
+    t_forbidden_and_pinned.extend(forbidden_pins.iter().map(|s| (*s).to_string()));
+    for (prev, o_pins) in blocking_pins {
+        let older_than_o: Vec<&ResourceTicket> = prev_feasible_slice
+            .iter()
+            .copied()
+            .filter(|p| {
+                p.seq < prev.seq
+                    && prev.enclosing_gate_seq != Some(p.seq)
+                    && (starts[&p.seq] <= now_ep || finishes[&p.seq] > cand_t)
+            })
+            .collect();
+        let o_contention = active_older_pool_waiters_for(
+            ws,
+            pool_name,
+            pool,
+            0,
+            o_pins,
+            &older_than_o,
+            elig_names,
+        );
+        if o_contention.contending.is_empty() {
+            continue;
+        }
+        if o_pins
+            .iter()
+            .any(|pm| o_contention.p_older_hard.contains(pm))
+        {
+            return false;
+        }
+        let o_demands = o_contention.demands();
+        let o_pins_reachable = o_demands.iter().any(|d| {
+            o_pins.iter().any(|pm| {
+                !d.pins.contains(pm) && d.allow.is_none_or(|a| a.iter().any(|x| x == pm))
+            })
+        });
+        if !o_pins_reachable {
+            continue;
+        }
+        let mut p_older_of_o: BTreeSet<&str> = o_contention
+            .p_older_hard
+            .iter()
+            .map(String::as_str)
+            .collect();
+        for (_, sp) in &o_contention.soft_pin_waiters {
+            p_older_of_o.extend(sp.iter().map(String::as_str));
+        }
+        let avail_o: Vec<&str> = free_at
+            .iter()
+            .copied()
+            .filter(|m| {
+                !p_older_of_o.contains(m) && !o_pins.contains(*m) && !pinned_t.contains(*m)
+            })
+            .collect();
+        let mut avail_o_plus_pins: Vec<&str> = avail_o.clone();
+        avail_o_plus_pins.extend(o_pins.iter().map(String::as_str));
+        let o_target = max_older_pool_demand_served(&avail_o_plus_pins, &o_demands);
+        let extra_t = free_at
+            .iter()
+            .filter(|m| {
+                p_older_of_o.contains(**m)
+                    && !o_pins.contains(**m)
+                    && !pinned_t.contains(**m)
+                    && !forbidden_pins.contains(**m)
+                    && t_allow.is_none_or(|allow| allow.iter().any(|a| a == **m))
+            })
+            .count();
+        let need_from_avail_o = n_t.saturating_sub(extra_t);
+        let mut joint_demands = o_demands;
+        if need_from_avail_o > 0 {
+            joint_demands.push(PoolDemand {
+                pins: &t_forbidden_and_pinned,
+                allow: t_allow,
+                count: need_from_avail_o,
+            });
+        }
+        if max_older_pool_demand_served(&avail_o, &joint_demands)
+            < o_target.saturating_add(need_from_avail_o)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 impl PoolOlderContention<'_> {
     fn demands(&self) -> Vec<PoolDemand<'_>> {
         self.contending
@@ -6264,6 +6419,29 @@ fn active_older_pool_waiters_for<'a>(
     touched_members: &BTreeSet<String>,
     older_feasible: &[&'a ResourceTicket],
     eligible_members: &[String],
+) -> PoolOlderContention<'a> {
+    active_older_pool_waiters_for_with_used(
+        ws,
+        pool_name,
+        pool,
+        k_pool_count,
+        touched_members,
+        older_feasible,
+        eligible_members,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn active_older_pool_waiters_for_with_used<'a>(
+    ws: &Workspace,
+    pool_name: &'a str,
+    pool: &ResourcePoolDef,
+    k_pool_count: usize,
+    touched_members: &BTreeSet<String>,
+    older_feasible: &[&'a ResourceTicket],
+    eligible_members: &[String],
+    used_after_k: Option<&HashMap<&str, usize>>,
 ) -> PoolOlderContention<'a> {
     let mut counted_waiters: Vec<(&'a ResourceTicket, BTreeSet<String>, usize)> = Vec::new();
     let mut concrete_pin_waiters: Vec<(&'a ResourceTicket, BTreeSet<String>)> = Vec::new();
@@ -6371,7 +6549,38 @@ fn active_older_pool_waiters_for<'a>(
     if k_pool_count > 0 {
         for (o, o_pins) in concrete_pin_waiters {
             p_older_hard.extend(o_pins.iter().cloned());
-            contending.push((o, o_pins, 0));
+            let touches_pin = touched_members.iter().any(|m| o_pins.contains(m));
+            let unaffected_disjoint = !touches_pin && {
+                let older_than_o: Vec<&ResourceTicket> = older_feasible
+                    .iter()
+                    .copied()
+                    .filter(|t| t.seq < o.seq && o.enclosing_gate_seq != Some(t.seq))
+                    .collect();
+                let o_contention = active_older_pool_waiters_for(
+                    ws,
+                    pool_name,
+                    pool,
+                    0,
+                    &o_pins,
+                    &older_than_o,
+                    eligible_members,
+                );
+                o_contention.contending.is_empty()
+                    || used_after_k.is_some_and(|used_after| {
+                        o_contention.allows_surplus(
+                            ws,
+                            pool,
+                            eligible_members,
+                            &o_pins,
+                            used_after,
+                        )
+                    })
+            };
+            if unaffected_disjoint {
+                soft_pin_waiters.push((o, o_pins));
+            } else {
+                contending.push((o, o_pins, 0));
+            }
         }
     } else if has_active_counted {
         soft_pin_waiters = concrete_pin_waiters;
@@ -6734,6 +6943,10 @@ fn evaluate_grant_eligibility_core(
 
     let mut contending_older: Vec<&ResourceTicket> = Vec::new();
     let mut active_overlapping_older_seqs: HashSet<i64> = HashSet::new();
+    let mut used_after_k: HashMap<&str, usize> = used_count_by_res.clone();
+    for (res, slots) in &chosen_slots {
+        *used_after_k.entry(res.as_str()).or_insert(0) += slots.len();
+    }
 
     // Part A: Allocatable pool contention.
     for (pool_name, pool) in ws.allocatable_pools() {
@@ -6750,7 +6963,7 @@ fn evaluate_grant_eligibility_core(
         }
         let k_pool_n = k_pool_counts.get(pool_name).copied().unwrap_or(0);
         let eligible_members = pool_eligible_members(pool, drains, &dead_fenced);
-        let pool_contention = active_older_pool_waiters_for(
+        let pool_contention = active_older_pool_waiters_for_with_used(
             ws,
             pool_name,
             pool,
@@ -6758,14 +6971,15 @@ fn evaluate_grant_eligibility_core(
             &touched_members,
             &older_feasible,
             &eligible_members,
+            (k_pool_n > 0).then_some(&used_after_k),
         );
+        for &(o, _) in &pool_contention.soft_pin_waiters {
+            active_overlapping_older_seqs.insert(o.seq);
+        }
         if pool_contention.contending.is_empty() {
             continue;
         }
         for &(o, _, _) in &pool_contention.contending {
-            active_overlapping_older_seqs.insert(o.seq);
-        }
-        for &(o, _) in &pool_contention.soft_pin_waiters {
             active_overlapping_older_seqs.insert(o.seq);
         }
 
@@ -8264,10 +8478,32 @@ fn compute_blocking_deadlines_core(
                         if surplus_ok {
                             return true;
                         }
-                        ahead
-                            .iter()
-                            .filter(|&&(_, _, _, _, is_soft)| !*is_soft)
-                            .all(|&&(prev, _, _, _, _)| cand_t + dur <= starts[&prev.seq])
+                        if pp.n_t == 0 {
+                            ahead
+                                .iter()
+                                .filter(|&&(_, _, _, _, is_soft)| !*is_soft)
+                                .all(|&&(prev, _, _, _, _)| cand_t + dur <= starts[&prev.seq])
+                        } else if let Some(pool) = ws.allocatable_pool(pp.pool_name) {
+                            counted_pool_backfill_clears_ahead(
+                                ws,
+                                pp.pool_name,
+                                pool,
+                                &elig_names,
+                                &free_at,
+                                &ahead,
+                                &prev_feasible_slice,
+                                &starts,
+                                &finishes,
+                                now_ep,
+                                cand_t,
+                                dur,
+                                pp.n_t,
+                                &pp.pinned_t,
+                                t_allow,
+                            )
+                        } else {
+                            true
+                        }
                     });
                     if pools_ok {
                         w_val = cand_t;

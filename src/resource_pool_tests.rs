@@ -10750,4 +10750,739 @@ legacy_bare_members = ["ostrich", "dodo", "emu", "kiwi"]
             g6b.0
         );
     }
+
+    #[test]
+    fn item_1799_disjoint_concrete_pin_does_not_veto_sparks_backfill() {
+        let (_tmp, ws, _conn) = setup_ws(ROCE_8SPARK_TOML, true);
+        let now = 1_800_000_000.0;
+        let iso = |t: f64| {
+            chrono::DateTime::<chrono::Utc>::from_timestamp(t as i64, 0)
+                .unwrap()
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        };
+        let q = |seq: i64, resources: &[&str], max_run: Option<i64>| {
+            let mut t = make_pool_ticket(seq, resources, "queued", seq, seq, max_run, None, None, None);
+            t.stop_grace_secs = 10;
+            t.created_at = iso(now - 60.0);
+            t
+        };
+        let held_t = |seq: i64, resources: &[&str], rel_in: Option<f64>| {
+            let mut t = make_pool_ticket(
+                seq,
+                resources,
+                "held",
+                seq,
+                seq,
+                rel_in.map(|x| x as i64),
+                rel_in.map(|x| now + x),
+                None,
+                None,
+            );
+            t.stop_grace_secs = 10;
+            t
+        };
+        let with_allow = |mut t: ResourceTicket, pool: &str, ms: &[&str]| {
+            t.pool_allow.insert(pool.to_string(), lock_vec(ms));
+            t
+        };
+        let eval = |t: &ResourceTicket,
+                    held: &[ResourceTicket],
+                    queued: &[ResourceTicket],
+                    allocs: &HashMap<i64, HashMap<String, Vec<i64>>>| {
+            evaluate_grant_eligibility_core(
+                &ws,
+                t.seq,
+                &t.resources,
+                t.exclusive,
+                t.is_gate,
+                t.max_run_secs.map(|x| x as u64),
+                t.no_backfill,
+                t.stop_grace_secs as u64,
+                false,
+                &HashSet::new(),
+                held,
+                queued,
+                allocs,
+                &BTreeMap::new(),
+                &HashMap::new(),
+                &t.pool_prefer,
+                &t.pool_allow,
+                now,
+                true,
+            )
+            .map(|(c, b, _)| (c.into_keys().collect::<Vec<_>>(), b))
+        };
+
+        // 1. Exact live incident #45407 / #57415:
+        //    gpu0+gpu1 held bounded (rel_in = 10_211s), kakapo held unbounded (3/3 or 1/3),
+        //    cassowary held unbounded, all 6 dedicated Sparks (moa..ostrich) completely free.
+        //    Older queued:
+        //      #57389: gpu:2 + sparks:4 (max_run = 2100)
+        //      #57399: concrete pin on kakapo (o_count == 0, W == None)
+        //      #57414: gpu:1 + sparks:2 (max_run = 4800)
+        //    Younger:
+        //      #57415: sparks:1 (max_run = 5400) -> MUST backfill onto one of moa..ostrich!
+        let fungible: HashSet<&str> = ["moa", "rhea", "kiwi", "emu", "dodo", "ostrich"]
+            .into_iter()
+            .collect();
+        for kakapo_slots in [vec![0, 1, 2], vec![0]] {
+            let mut allocs = HashMap::new();
+            insert_alloc(&mut allocs, 57377, "gpu0", vec![0]);
+            insert_alloc(&mut allocs, 57377, "gpu1", vec![0]);
+            insert_alloc(&mut allocs, 57269, "kakapo", kakapo_slots.clone());
+            insert_alloc(&mut allocs, 57270, "cassowary", vec![0, 1, 2]);
+            let held = vec![
+                held_t(57377, &["gpu0", "gpu1"], Some(10_211.0)),
+                held_t(57269, &["kakapo"], None),
+                held_t(57270, &["cassowary"], None),
+            ];
+            let q57389 = q(57389, &["gpu:2", "sparks:4"], Some(2100));
+            let q57399 = q(57399, &["kakapo"], None);
+            let q57414 = q(57414, &["gpu:1", "sparks:2"], Some(4800));
+            let q57415 = q(57415, &["sparks:1"], Some(5400));
+            let queued = vec![
+                q57389.clone(),
+                q57399.clone(),
+                q57414.clone(),
+                q57415.clone(),
+            ];
+
+            let (granted, bf_ahead) = eval(&q57415, &held, &queued, &allocs).expect(
+                "item #1799: #57415 (sparks:1 --max-run 5400) MUST backfill onto a free fungible Spark despite unrelated kakapo pin #57399",
+            );
+            assert_eq!(granted.len(), 1);
+            assert!(
+                fungible.contains(granted[0].as_str()),
+                "must pick one of moa..ostrich, got: {granted:?}"
+            );
+            assert_eq!(bf_ahead, Some(57389));
+
+            // Unbounded sparks:1 MUST still be blocked (6 free == 4 + 2 needed by #57389 + #57414).
+            let q57415_unb = q(57415, &["sparks:1"], None);
+            let queued_unb = vec![
+                q57389.clone(),
+                q57399.clone(),
+                q57414.clone(),
+                q57415_unb.clone(),
+            ];
+            assert!(
+                eval(&q57415_unb, &held, &queued_unb, &allocs).is_none(),
+                "unbounded sparks:1 must not bypass #57389 + #57414 via surplus"
+            );
+
+            // Bounded sparks:1 exceeding W(#57389) = 10_211s MUST still be blocked.
+            let q57415_long = q(57415, &["sparks:1"], Some(11_000));
+            let queued_long = vec![
+                q57389.clone(),
+                q57399.clone(),
+                q57414.clone(),
+                q57415_long.clone(),
+            ];
+            assert!(
+                eval(&q57415_long, &held, &queued_long, &allocs).is_none(),
+                "sparks:1 exceeding W(#57389) must still be refused"
+            );
+
+            // Verify #57399 (kakapo) grants immediately with zero delay when #57269 releases
+            // kakapo while #57415 is holding its backfilled Spark!
+            let held_after = vec![
+                held_t(57377, &["gpu0", "gpu1"], Some(10_211.0)),
+                held_t(57270, &["cassowary"], None),
+                held_t(57415, &[granted[0].as_str()], Some(5415.0)),
+            ];
+            let mut allocs_after = HashMap::new();
+            insert_alloc(&mut allocs_after, 57377, "gpu0", vec![0]);
+            insert_alloc(&mut allocs_after, 57377, "gpu1", vec![0]);
+            insert_alloc(&mut allocs_after, 57270, "cassowary", vec![0, 1, 2]);
+            insert_alloc(&mut allocs_after, 57415, &granted[0], vec![0]);
+            let queued_after = vec![q57389.clone(), q57399.clone(), q57414.clone()];
+            let (g_kak, bf_kak) = eval(&q57399, &held_after, &queued_after, &allocs_after)
+                .expect("#57399 (kakapo) must grant immediately once #57269 releases kakapo");
+            assert_eq!(g_kak, vec!["kakapo".to_string()]);
+            assert!(bf_kak.is_none());
+        }
+
+        // 1b. Deadline parity in `compute_blocking_deadlines_core`:
+        //     When cassowary is bounded (rel_in = 10_211s) and #57399 (kakapo) has a finite
+        //     max_run=600 (giving finishes[#57399] = now + 615 so t_fifo_all(#57415) > now),
+        //     #57415's backfill shortcut at cand_t = now MUST succeed -> W(#57415) == None!
+        {
+            let mut allocs = HashMap::new();
+            insert_alloc(&mut allocs, 57377, "gpu0", vec![0]);
+            insert_alloc(&mut allocs, 57377, "gpu1", vec![0]);
+            insert_alloc(&mut allocs, 57269, "kakapo", vec![0, 1, 2]);
+            insert_alloc(&mut allocs, 57270, "cassowary", vec![0, 1, 2]);
+            let held = vec![
+                held_t(57377, &["gpu0", "gpu1"], Some(10_211.0)),
+                held_t(57269, &["kakapo"], None),
+                held_t(57270, &["cassowary"], Some(10_211.0)),
+            ];
+            let queued = vec![
+                q(57389, &["gpu:2", "sparks:4"], Some(2100)),
+                q(57399, &["kakapo"], Some(600)),
+                q(57414, &["gpu:1", "sparks:2"], Some(4800)),
+                q(57415, &["sparks:1"], Some(5400)),
+            ];
+            let w = compute_blocking_deadlines_core(
+                &ws,
+                &held,
+                &queued,
+                &allocs,
+                &BTreeMap::new(),
+                &HashMap::new(),
+                57416,
+                now,
+            );
+            assert_eq!(
+                w[&57415], None,
+                "compute_blocking_deadlines_core must see #57415 can backfill at now (W == None)"
+            );
+        }
+
+        // 2. Negative boundary: ONLY free Spark is `moa`, pinned by unbounded O (waiting on
+        //    unbounded gpu0). Younger K (sparks:1 --max-run 5400) MUST BE BLOCKED!
+        {
+            let mut allocs = HashMap::new();
+            insert_alloc(&mut allocs, 1, "gpu0", vec![0]);
+            for host in ["rhea", "kiwi", "emu", "dodo", "ostrich", "kakapo-gpu", "cassowary-gpu"] {
+                insert_alloc(&mut allocs, 2, host, vec![0]);
+            }
+            insert_alloc(&mut allocs, 2, "kakapo", vec![0, 1, 2]);
+            insert_alloc(&mut allocs, 2, "cassowary", vec![0, 1, 2]);
+            let held = vec![
+                held_t(1, &["gpu0"], None),
+                held_t(
+                    2,
+                    &[
+                        "rhea",
+                        "kiwi",
+                        "emu",
+                        "dodo",
+                        "ostrich",
+                        "kakapo",
+                        "kakapo-gpu",
+                        "cassowary",
+                        "cassowary-gpu",
+                    ],
+                    Some(10_000.0),
+                ),
+            ];
+            let o_moa = q(10, &["gpu0", "moa"], None);
+            let k_s1 = q(11, &["sparks:1"], Some(5400));
+            assert!(
+                eval(&k_s1, &held, &[o_moa.clone(), k_s1.clone()], &allocs).is_none(),
+                "must NEVER steal O's pinned Spark moa when moa is the only free Spark and W(O) == None"
+            );
+
+            // Free rhea alongside moa, and add a younger counted waiter C (gpu:2 + sparks:1, W=10_000):
+            // K picks rhea (avoiding moa), O is older than C so O has no older pool waiters,
+            // and K backfills cleanly onto rhea while moa stays untouched for O!
+            let mut allocs2 = allocs.clone();
+            allocs2.get_mut(&2).unwrap().remove("rhea");
+            insert_alloc(&mut allocs2, 2, "gpu1", vec![0]);
+            let mut held2 = held.clone();
+            held2[1].resources = lock_vec(&[
+                "gpu1",
+                "kiwi",
+                "emu",
+                "dodo",
+                "ostrich",
+                "kakapo",
+                "kakapo-gpu",
+                "cassowary",
+                "cassowary-gpu",
+            ]);
+            let c_s1 = q(11, &["gpu:2", "sparks:1"], Some(1000));
+            let k_s1_2 = q(12, &["sparks:1"], Some(5400));
+            let (g2, bf2) = eval(&k_s1_2, &held2, &[o_moa, c_s1, k_s1_2.clone()], &allocs2)
+                .expect("when rhea is also free and O (moa) is older than C, K must backfill onto rhea");
+            assert_eq!(g2, vec!["rhea".to_string()]);
+            assert_eq!(bf2, Some(11));
+        }
+
+        // 3. Negative boundary: O pins kakapo AND C (sparks:7) genuinely needs kakapo!
+        // 3a. C (seq 10, gpu:2+sparks:7, W=10_000) is older than O (seq 11, kakapo, W=None);
+        //     7 non-kakapo Sparks are free, kakapo held unbounded. Taking moa for K would drop
+        //     non-kakapo free Sparks from 7 to 6 < 7, delaying unbounded O once kakapo frees!
+        {
+            let mut allocs = HashMap::new();
+            insert_alloc(&mut allocs, 1, "gpu0", vec![0]);
+            insert_alloc(&mut allocs, 1, "gpu1", vec![0]);
+            insert_alloc(&mut allocs, 2, "kakapo", vec![0, 1, 2]);
+            let held = vec![
+                held_t(1, &["gpu0", "gpu1"], Some(10_000.0)),
+                held_t(2, &["kakapo"], None),
+            ];
+            let c7 = q(10, &["gpu:2", "sparks:7"], Some(2000));
+            let o_kak = q(11, &["kakapo"], None);
+            let k_s1 = q(12, &["sparks:1"], Some(5400));
+            assert!(
+                eval(&k_s1, &held, &[c7.clone(), o_kak.clone(), k_s1.clone()], &allocs).is_none(),
+                "must block K when taking a Spark would break unbounded O (kakapo)'s surplus against older sparks:7"
+            );
+
+            // Deadline parity: when O has max_run=600 (finishes = now + 615), K also cannot shortcut!
+            let o_kak_b = q(11, &["kakapo"], Some(600));
+            let w = compute_blocking_deadlines_core(
+                &ws,
+                &held,
+                &[c7, o_kak_b, k_s1],
+                &allocs,
+                &BTreeMap::new(),
+                &HashMap::new(),
+                99,
+                now,
+            );
+            assert!(
+                w[&12].is_some(),
+                "compute_blocking_deadlines_core must also refuse backfill shortcut when O's surplus against sparks:7 breaks"
+            );
+        }
+
+        // 3b. O (seq 10, kakapo, W=None) and C (seq 11, sparks:7, no GPU lock, cassowary held
+        //     bounded 10_000, kakapo held unbounded -> W(C) == None): K MUST still respect W(C)==None!
+        {
+            let mut allocs = HashMap::new();
+            insert_alloc(&mut allocs, 1, "kakapo", vec![0, 1, 2]);
+            insert_alloc(&mut allocs, 2, "cassowary", vec![0, 1, 2]);
+            let held = vec![
+                held_t(1, &["kakapo"], None),
+                held_t(2, &["cassowary"], Some(10_000.0)),
+            ];
+            let o_kak = q(10, &["kakapo"], None);
+            let c7 = q(11, &["sparks:7"], None);
+            let k_s1 = q(12, &["sparks:1"], Some(5400));
+            assert!(
+                eval(&k_s1, &held, &[o_kak, c7, k_s1.clone()], &allocs).is_none(),
+                "must respect W(sparks:7) == None when sparks:7 is waiting directly on unbounded kakapo"
+            );
+        }
+
+        // 4. Negative boundary: K has `--pool-allow sparks=kakapo`, O pins kakapo (W == None)
+        //    -> K MUST STILL BE BLOCKED, and deadlines must match!
+        {
+            let mut allocs = HashMap::new();
+            insert_alloc(&mut allocs, 1, "export-mem", vec![0]);
+            let held = vec![held_t(1, &["export-mem"], None)];
+            let o_kak = q(10, &["export-mem", "kakapo"], None);
+            let k_allow = with_allow(q(11, &["sparks:1"], Some(5400)), "sparks", &["kakapo"]);
+            assert!(
+                eval(&k_allow, &held, &[o_kak, k_allow.clone()], &allocs).is_none(),
+                "sparks:1 --pool-allow sparks=kakapo must still be blocked by older kakapo pin O"
+            );
+
+            // Deadline parity: export-mem bounded 1000s, O max_run=600 (finishes=1615),
+            // K allow={kakapo} max_run=3000 (> 1000) -> K cannot backfill at now (W == 1615)!
+            let held_b = vec![held_t(1, &["export-mem"], Some(1000.0))];
+            let o_kak_b = q(10, &["export-mem", "kakapo"], Some(600));
+            let k_allow_b = with_allow(q(11, &["sparks:1"], Some(3000)), "sparks", &["kakapo"]);
+            let w = compute_blocking_deadlines_core(
+                &ws,
+                &held_b,
+                &[o_kak_b, k_allow_b],
+                &allocs,
+                &BTreeMap::new(),
+                &HashMap::new(),
+                99,
+                now,
+            );
+            assert_eq!(w[&11], Some(now + 1615.0));
+        }
+
+        // 5. Indirect cap=1 concrete-pin surplus interaction (both unsafe and safe cases):
+        // 5a. Unsafe: only {moa, rhea} free; C (seq 10, gpu:1+sparks:1, W=10_000), O (seq 11,
+        //     moa+export-mem, W=None), K (seq 12, sparks:1 --max-run 1000). Taking rhea would
+        //     block O behind C when export-mem releases -> K MUST BE BLOCKED!
+        {
+            let mut allocs = HashMap::new();
+            insert_alloc(&mut allocs, 1, "gpu0", vec![0]);
+            insert_alloc(&mut allocs, 1, "gpu1", vec![0]);
+            for host in ["kiwi", "emu", "dodo", "ostrich", "kakapo-gpu", "cassowary-gpu"] {
+                insert_alloc(&mut allocs, 1, host, vec![0]);
+            }
+            insert_alloc(&mut allocs, 1, "kakapo", vec![0, 1, 2]);
+            insert_alloc(&mut allocs, 1, "cassowary", vec![0, 1, 2]);
+            insert_alloc(&mut allocs, 2, "export-mem", vec![0]);
+            let held = vec![
+                held_t(
+                    1,
+                    &[
+                        "gpu0",
+                        "gpu1",
+                        "kiwi",
+                        "emu",
+                        "dodo",
+                        "ostrich",
+                        "kakapo",
+                        "kakapo-gpu",
+                        "cassowary",
+                        "cassowary-gpu",
+                    ],
+                    Some(10_000.0),
+                ),
+                held_t(2, &["export-mem"], None),
+            ];
+            let c1 = q(10, &["gpu:1", "sparks:1"], Some(1000));
+            let o_moa = q(11, &["moa", "export-mem"], None);
+            let k_s1 = q(12, &["sparks:1"], Some(1000));
+            assert!(
+                eval(&k_s1, &held, &[c1, o_moa, k_s1.clone()], &allocs).is_none(),
+                "must block K when taking rhea would break O (moa)'s surplus against older C (sparks:1)"
+            );
+        }
+
+        // 5b. Safe: 5 non-moa Sparks free {rhea, kiwi, emu, dodo, ostrich}, moa held unbounded;
+        //     C1 (seq 10, gpu:2+sparks:4, W=10_000), O (seq 11, moa, W=None), C2 (seq 12,
+        //     gpu:1+sparks:2, W=11_800), K (seq 13, sparks:1 --max-run 5400).
+        //     After K takes rhea, 4 free Sparks still saturate C1 (sparks:4), so O (moa) is
+        //     mathematically unaffected -> K backfills onto rhea, and O grants as soon as moa frees!
+        {
+            let mut allocs = HashMap::new();
+            insert_alloc(&mut allocs, 1, "gpu0", vec![0]);
+            insert_alloc(&mut allocs, 1, "gpu1", vec![0]);
+            insert_alloc(&mut allocs, 2, "moa", vec![0]);
+            insert_alloc(&mut allocs, 3, "kakapo", vec![0, 1, 2]);
+            insert_alloc(&mut allocs, 4, "cassowary", vec![0, 1, 2]);
+            let held = vec![
+                held_t(1, &["gpu0", "gpu1"], Some(10_000.0)),
+                held_t(2, &["moa"], None),
+                held_t(3, &["kakapo"], None),
+                held_t(4, &["cassowary"], None),
+            ];
+            let c1 = q(10, &["gpu:2", "sparks:4"], Some(2000));
+            let o_moa = q(11, &["moa"], None);
+            let c2 = q(12, &["gpu:1", "sparks:2"], Some(4000));
+            let k_s1 = q(13, &["sparks:1"], Some(5400));
+            let (g, bf) = eval(&k_s1, &held, &[c1.clone(), o_moa.clone(), c2.clone(), k_s1.clone()], &allocs)
+                .expect("when 4 free Sparks remain for older C1 (sparks:4) after K takes rhea, K must backfill");
+            assert_eq!(g, vec!["rhea".to_string()]);
+            assert_eq!(bf, Some(10));
+
+            // Once moa frees while K still holds rhea, O (moa) MUST grant immediately via surplus!
+            let held_after = vec![
+                held_t(1, &["gpu0", "gpu1"], Some(10_000.0)),
+                held_t(3, &["kakapo"], None),
+                held_t(4, &["cassowary"], None),
+                held_t(13, &["rhea"], Some(5415.0)),
+            ];
+            let mut allocs_after = allocs.clone();
+            allocs_after.remove(&2);
+            insert_alloc(&mut allocs_after, 13, "rhea", vec![0]);
+            let (g_moa, bf_moa) = eval(&o_moa, &held_after, &[c1, o_moa.clone(), c2], &allocs_after)
+                .expect("O (moa) must still grant immediately via surplus while K holds rhea");
+            assert_eq!(g_moa, vec!["moa".to_string()]);
+            assert!(bf_moa.is_none());
+        }
+
+        // 6. Negative boundary: mixed explicit pin + count K (`kakapo, sparks:1`) colliding with
+        //    unbounded O (`kakapo`), AND companion pin O (`kakapo-gpu`), AND concrete Part B overlap
+        //    (`export-mem`).
+        {
+            let mut allocs = HashMap::new();
+            insert_alloc(&mut allocs, 1, "export-mem", vec![0]);
+            let held = vec![held_t(1, &["export-mem"], None)];
+            let o_kak = q(10, &["export-mem", "kakapo"], None);
+            let k_mixed = q(11, &["kakapo", "sparks:1"], Some(5400));
+            assert!(
+                eval(&k_mixed, &held, &[o_kak.clone(), k_mixed.clone()], &allocs).is_none(),
+                "mixed kakapo+sparks:1 touching O's kakapo pin must be blocked"
+            );
+
+            // Concrete Part B overlap on export-mem (free export-mem? wait: hold gpu0 for O so
+            // export-mem is free and Part B must still catch export-mem overlap!).
+            let mut allocs_b = HashMap::new();
+            insert_alloc(&mut allocs_b, 1, "gpu0", vec![0]);
+            let held_b = vec![held_t(1, &["gpu0"], None)];
+            let o_em = q(10, &["gpu0", "export-mem", "kakapo"], None);
+            let k_em = q(11, &["export-mem", "sparks:1"], Some(5400));
+            assert!(
+                eval(&k_em, &held_b, &[o_em, k_em.clone()], &allocs_b).is_none(),
+                "Part B must still block K when K overlaps O on non-pool concrete lock export-mem"
+            );
+
+            // Companion pin O (`kakapo-gpu`, unbounded): K (`sparks:1`) picking moa backfills,
+            // while K (`sparks:1 --pool-allow sparks=kakapo`) is blocked!
+            let mut allocs_c = HashMap::new();
+            insert_alloc(&mut allocs_c, 1, "gpu0", vec![0]);
+            insert_alloc(&mut allocs_c, 1, "gpu1", vec![0]);
+            insert_alloc(&mut allocs_c, 2, "kakapo-gpu", vec![0]);
+            insert_alloc(&mut allocs_c, 3, "cassowary", vec![0, 1, 2]);
+            let held_c = vec![
+                held_t(1, &["gpu0", "gpu1"], Some(10_000.0)),
+                held_t(2, &["kakapo-gpu"], None),
+                held_t(3, &["cassowary"], None),
+            ];
+            let c4 = q(10, &["gpu:2", "sparks:4"], Some(2000));
+            let o_kgpu = q(11, &["kakapo-gpu"], None);
+            let c2 = q(12, &["gpu:1", "sparks:2"], Some(4000));
+            let k_free = q(13, &["sparks:1"], Some(5400));
+            let (gc, bfc) = eval(
+                &k_free,
+                &held_c,
+                &[c4.clone(), o_kgpu.clone(), c2.clone(), k_free.clone()],
+                &allocs_c,
+            )
+            .expect("unrelated companion pin kakapo-gpu must not veto sparks:1 backfill onto moa");
+            assert!(fungible.contains(gc[0].as_str()));
+            assert_eq!(bfc, Some(10));
+
+            let mut allocs_c2 = allocs_c.clone();
+            allocs_c2.remove(&2);
+            insert_alloc(&mut allocs_c2, 2, "export-mem", vec![0]);
+            let held_c2 = vec![
+                held_t(1, &["gpu0", "gpu1"], Some(10_000.0)),
+                held_t(2, &["export-mem"], None),
+                held_t(3, &["cassowary"], None),
+            ];
+            let o_kgpu2 = q(11, &["export-mem", "kakapo-gpu"], None);
+            let k_allow_kak =
+                with_allow(q(13, &["sparks:1"], Some(5400)), "sparks", &["kakapo"]);
+            assert!(
+                eval(
+                    &k_allow_kak,
+                    &held_c2,
+                    &[c4, o_kgpu2, c2, k_allow_kak.clone()],
+                    &allocs_c2
+                )
+                .is_none(),
+                "sparks:1 --pool-allow sparks=kakapo must still be blocked by companion pin kakapo-gpu"
+            );
+        }
+
+        // 7. Deterministic 300-case randomized non-interference oracle test:
+        //    Whenever K (counted sparks:1 / sparks:2 with bounded max_run) is granted via EASY
+        //    backfill, verify that EVERY older feasible concrete-pin waiter O on sparks whose
+        //    W(O) is None or < my_rel(K):
+        //      (a) shares zero touched sparks with K, and
+        //      (b) if O becomes grantable when the held leases holding O's own locks release
+        //          WITHOUT K, then O MUST STILL be grantable WITH K holding its backfilled slots!
+        {
+            let sparks_pool = ws.allocatable_pool("sparks").unwrap();
+            let spark_names = ["moa", "rhea", "kiwi", "emu", "dodo", "ostrich", "cassowary", "kakapo"];
+            let mut rng = 0x1799_CAFE_BABE_1234u64;
+            let mut next = |k: usize| -> usize {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                ((rng.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) % k as u64) as usize
+            };
+            let mut checked_backfills = 0usize;
+            for case in 0..300usize {
+                let mut held: Vec<ResourceTicket> = Vec::new();
+                let mut allocs: HashMap<i64, HashMap<String, Vec<i64>>> = HashMap::new();
+                let mut next_seq = 1i64;
+
+                // Always hold gpu0+gpu1 bounded so counted gpu+sparks waiters queue with finite W.
+                let gpu_rel = 8_000.0 + (next(4) as f64) * 1_000.0;
+                held.push(held_t(next_seq, &["gpu0", "gpu1"], Some(gpu_rel)));
+                insert_alloc(&mut allocs, next_seq, "gpu0", vec![0]);
+                insert_alloc(&mut allocs, next_seq, "gpu1", vec![0]);
+                next_seq += 1;
+
+                // Optionally hold export-mem unbounded or bounded.
+                if next(2) == 0 {
+                    let em_rel = if next(2) == 0 { None } else { Some(500.0 + (next(5) as f64) * 1000.0) };
+                    held.push(held_t(next_seq, &["export-mem"], em_rel));
+                    insert_alloc(&mut allocs, next_seq, "export-mem", vec![0]);
+                    next_seq += 1;
+                }
+
+                // Hold 0..4 sparks randomly (mix of unbounded and bounded, 1/3 or 3/3 on dual-use).
+                let mut held_sparks: HashSet<&str> = HashSet::new();
+                let n_hold = next(5);
+                for _ in 0..n_hold {
+                    let sp = spark_names[next(spark_names.len())];
+                    if !held_sparks.insert(sp) {
+                        continue;
+                    }
+                    let rel = if next(2) == 0 { None } else { Some(4_000.0 + (next(8) as f64) * 1000.0) };
+                    held.push(held_t(next_seq, &[sp], rel));
+                    let slots = if (sp == "kakapo" || sp == "cassowary") && next(2) == 0 {
+                        vec![0]
+                    } else if sp == "kakapo" || sp == "cassowary" {
+                        vec![0, 1, 2]
+                    } else {
+                        vec![0]
+                    };
+                    insert_alloc(&mut allocs, next_seq, sp, slots);
+                    next_seq += 1;
+                }
+
+                // Build 2..5 older queued tickets (mix of counted gpu+sparks and concrete pins).
+                let mut queued: Vec<ResourceTicket> = Vec::new();
+                let n_older = 2 + next(4);
+                for _ in 0..n_older {
+                    let seq = next_seq;
+                    next_seq += 1;
+                    if next(2) == 0 {
+                        // Counted waiter.
+                        let sc = 1 + next(7);
+                        let gc = 1 + next(2);
+                        let mut toks = vec![format!("gpu:{gc}"), format!("sparks:{sc}")];
+                        if next(5) == 0 {
+                            toks.push("export-mem".to_string());
+                        }
+                        let tr: Vec<&str> = toks.iter().map(String::as_str).collect();
+                        let mr = if next(3) == 0 { None } else { Some(1200 + (next(4) as i64) * 600) };
+                        let mut t = q(seq, &tr, mr);
+                        if next(4) == 0 && sc <= 3 {
+                            let start = next(spark_names.len() - sc);
+                            let allow_slice = &spark_names[start..start + sc + next(2).min(spark_names.len() - start - sc)];
+                            t = with_allow(t, "sparks", allow_slice);
+                        }
+                        queued.push(t);
+                    } else {
+                        // Concrete pin waiter on a spark (or companion).
+                        let sp = spark_names[next(spark_names.len())];
+                        let mut toks = vec![if sp == "kakapo" && next(3) == 0 {
+                            "kakapo-gpu"
+                        } else {
+                            sp
+                        }];
+                        if next(2) == 0 {
+                            toks.push("export-mem");
+                        }
+                        let mr = if next(2) == 0 { None } else { Some(600) };
+                        queued.push(q(seq, &toks, mr));
+                    }
+                }
+
+                // Younger candidate K: sparks:1 or sparks:2 with bounded max_run.
+                let k_seq = next_seq;
+                let k_cnt = 1 + next(2);
+                let k_tok = format!("sparks:{k_cnt}");
+                let k_mr = 600 + (next(6) as i64) * 1000;
+                let k_t = q(k_seq, &[k_tok.as_str()], Some(k_mr));
+                queued.push(k_t.clone());
+
+                let Some((k_chosen, k_bf, k_rel)) = evaluate_grant_eligibility_core(
+                    &ws,
+                    k_t.seq,
+                    &k_t.resources,
+                    false,
+                    false,
+                    Some(k_mr as u64),
+                    false,
+                    k_t.stop_grace_secs as u64,
+                    false,
+                    &HashSet::new(),
+                    &held,
+                    &queued,
+                    &allocs,
+                    &BTreeMap::new(),
+                    &HashMap::new(),
+                    &k_t.pool_prefer,
+                    &k_t.pool_allow,
+                    now,
+                    true,
+                ) else {
+                    continue;
+                };
+                let Some(_) = k_bf else {
+                    continue;
+                };
+                checked_backfills += 1;
+                let my_rel = k_rel.expect("bounded backfill must have release_by");
+                let w_map = compute_blocking_deadlines_core(
+                    &ws,
+                    &held,
+                    &queued,
+                    &allocs,
+                    &BTreeMap::new(),
+                    &HashMap::new(),
+                    k_seq,
+                    now,
+                );
+                let mut k_touched_sparks: BTreeSet<String> = BTreeSet::new();
+                for res in k_chosen.keys() {
+                    if let Some((pn, _, owner)) = ws.pool_owning_resource(res) {
+                        if pn == "sparks" {
+                            k_touched_sparks.insert(owner.to_string());
+                        }
+                    }
+                }
+
+                for o in queued.iter().filter(|t| t.seq < k_seq) {
+                    let (o_conc, o_pools) = ws.parse_ticket_tokens(&o.resources);
+                    if o_pools.get("sparks").copied().unwrap_or(0) > 0 {
+                        continue;
+                    }
+                    let o_pins = ticket_pinned_members_in_pool(&o_conc, sparks_pool);
+                    if o_pins.is_empty() {
+                        continue;
+                    }
+                    let o_w = w_map.get(&o.seq).copied().flatten();
+                    if o_w.is_some_and(|dl| my_rel <= dl) {
+                        continue;
+                    }
+                    // (a) K must not touch any of O's pinned sparks.
+                    assert!(
+                        k_touched_sparks.is_disjoint(&o_pins),
+                        "case {case}: K ({k_chosen:?}) touched O #{o_seq}'s pinned sparks {o_pins:?} despite W(O)={o_w:?} < my_rel={my_rel}",
+                        o_seq = o.seq
+                    );
+
+                    // (b) Release all currently-held leases blocking O's own locks (concrete + companions):
+                    //     if O grants immediately WITHOUT K, O MUST STILL grant immediately WITH K!
+                    let mut o_lock_set: HashSet<String> = o_conc.iter().cloned().collect();
+                    for pm in &o_pins {
+                        o_lock_set.insert(pm.clone());
+                        if let Some(comps) = sparks_pool.member_companions.get(pm) {
+                            o_lock_set.extend(comps.iter().cloned());
+                        }
+                    }
+                    let released_seqs: HashSet<i64> = allocs
+                        .iter()
+                        .filter(|(_, rmap)| rmap.keys().any(|r| o_lock_set.contains(r)))
+                        .map(|(&s, _)| s)
+                        .collect();
+                    let held_free_o: Vec<ResourceTicket> = held
+                        .iter()
+                        .filter(|h| !released_seqs.contains(&h.seq))
+                        .cloned()
+                        .collect();
+                    let allocs_free_o: HashMap<i64, HashMap<String, Vec<i64>>> = allocs
+                        .iter()
+                        .filter(|(s, _)| !released_seqs.contains(s))
+                        .map(|(&s, m)| (s, m.clone()))
+                        .collect();
+                    let queued_without_k: Vec<ResourceTicket> = queued
+                        .iter()
+                        .filter(|t| t.seq != k_seq)
+                        .cloned()
+                        .collect();
+
+                    let o_grants_without_k =
+                        eval(o, &held_free_o, &queued_without_k, &allocs_free_o).is_some();
+                    if o_grants_without_k {
+                        let mut held_with_k = held_free_o;
+                        let mut k_held = k_t.clone();
+                        k_held.state = "held".to_string();
+                        k_held.release_by_epoch = Some(my_rel);
+                        k_held.granted_resources = Some(k_chosen.keys().cloned().collect());
+                        held_with_k.push(k_held);
+                        let mut allocs_with_k = allocs_free_o;
+                        allocs_with_k.insert(
+                            k_seq,
+                            k_chosen
+                                .iter()
+                                .map(|(r, s)| (r.clone(), s.clone()))
+                                .collect(),
+                        );
+                        let o_grants_with_k =
+                            eval(o, &held_with_k, &queued_without_k, &allocs_with_k).is_some();
+                        assert!(
+                            o_grants_with_k,
+                            "case {case}: NON-INTERFERENCE VIOLATION! O #{} ({:?}) granted without K, but was blocked when K held {:?} (W(O)={:?}, my_rel={:?})",
+                            o.seq, o.resources, k_chosen, o_w, my_rel
+                        );
+                    }
+                }
+            }
+            assert!(
+                checked_backfills > 20,
+                "randomized non-interference oracle should exercise many backfills, got {checked_backfills}"
+            );
+        }
+    }
 }
