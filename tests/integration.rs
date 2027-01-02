@@ -45254,3 +45254,111 @@ while true; do sleep 0.1; done
     assert!(log6.contains("finished "), "c6: runner must log finished / run _finish:\n{log6}");
 }
 
+/// #1818: the command of a job can trap SIGINT and SIGQUIT, local and remote, whether or not
+/// the caller of `job run` ignores them. Runs the real generated runner and remote command.
+#[test]
+fn test_item1818_job_command_can_trap_int_and_quit() {
+    use std::os::unix::process::CommandExt;
+    let bin = bin_path();
+    let (_tmp, root) = setup_temp_repo();
+    let cfg_path = root.join("peerswarm.toml");
+    let mut cfg = std::fs::read_to_string(&cfg_path).unwrap();
+    cfg.truncate(cfg.find("[resources]").unwrap());
+    cfg.push_str(
+        "[resources]\norder = [\"build\", \"worker1-build\"]\n\
+         [resources.definitions.build]\ncapacity = 2\n\
+         [resources.definitions.worker1-build]\ncapacity = 2\nssh_host = \"worker1\"\n\
+         [[remote_hosts]]\nhost = \"worker1\"\nworker_compat = \"legacy\"\n",
+    );
+    std::fs::write(&cfg_path, cfg).unwrap();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+
+    // No local systemd user manager, so the local runner starts through setsid.
+    let mock = root.join("mock-1818");
+    write_exec(
+        &mock.join("systemctl"),
+        "case \"$2\" in show) printf 'LoadState=not-found\\nActiveState=inactive\\nSubState=dead\\nMainPID=0\\n';; *) exit 1;; esac",
+    );
+    // Runs the remote unit with default INT and QUIT, as systemd does. It waits even without
+    // --wait, because the systemctl above never reports a unit as running.
+    item1797_write_exe(
+        &mock.join("systemd-run"),
+        "#!/usr/bin/env bash\nset -u\nE=()\nW=0\n\
+         while [ $# -gt 0 ]; do case \"$1\" in\n\
+           --wait) W=1; shift;;\n\
+           --setenv=*) E+=(\"${1#--setenv=}\"); shift;;\n\
+           --working-directory=*) cd \"${1#*=}\" || exit 1; shift;;\n\
+           --) shift; break;; -*) shift;; *) break;;\n\
+         esac; done\n\
+         run() { exec env --default-signal=INT,QUIT \"${E[@]}\" \"$@\" 9>&-; }\n\
+         [ $W = 1 ] && run \"$@\"\n(run \"$@\") </dev/null >/dev/null 2>&1\nexit 0\n",
+    );
+    let units = root.join("remote-units");
+    item1797_write_exe(
+        &mock.join("ssh"),
+        &format!(
+            "#!/usr/bin/env bash\n\
+             while [ $# -gt 0 ]; do case \"$1\" in -o) shift 2;; -*) shift;; *) break;; esac; done\n\
+             shift\n\
+             case \"$*\" in\n\
+               *PEERSWARM_LAYOUT_PROBE*) echo REMOTE_UNITS_DIR={units};;\n\
+               *PEERSWARM_DOCKER_TEARDOWN*) echo PEERSWARM_DOCKER_TEARDOWN=CLEAR;;\n\
+               *FENCED_QUIESCENT*) echo FENCED_QUIESCENT;;\n\
+               *) exec bash -c \"$*\";;\n\
+             esac\n",
+            units = units.display()
+        ),
+    );
+    let path_env = format!("{}:{}", mock.display(), std::env::var("PATH").unwrap());
+
+    let mut started = Vec::new();
+    for (caller, disposition) in [("default", libc::SIG_DFL), ("ignored", libc::SIG_IGN)] {
+        for (kind, opts) in [
+            ("plain", &[][..]),
+            ("max-run", &["--max-run", "60"][..]),
+            ("locks", &["--locks", "build"][..]),
+            ("remote-direct", &["--host", "worker1"][..]),
+            ("remote-locks", &["--host", "worker1", "--locks", "worker1-build"][..]),
+        ] {
+            let name = format!("sig-{kind}-{caller}");
+            let got = root.join(format!("{name}.got"));
+            let script = format!(
+                "trap 'echo INT >> {f}' INT; trap 'echo QUIT >> {f}' QUIT; kill -INT $$; kill -QUIT $$; exit 7",
+                f = got.display()
+            );
+            let mut cmd = Command::new(&bin);
+            cmd.env("PATH", &path_env)
+                .env("PEERSWARM_BIN", &bin)
+                .args(["--root", root.to_str().unwrap(), "--json", "job", "run", "--name", &name])
+                .args(["--peer", "agy", "--workdir", root.to_str().unwrap()])
+                .args(opts)
+                .args(["--", "bash", "-c", &script]);
+            unsafe {
+                cmd.pre_exec(move || {
+                    libc::signal(libc::SIGINT, disposition);
+                    libc::signal(libc::SIGQUIT, disposition);
+                    Ok(())
+                });
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+            let job: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            started.push((name, got, job["id"].as_i64().unwrap()));
+        }
+    }
+
+    let mut wrong = Vec::new();
+    for (name, got, id) in started {
+        let done = Command::new(&bin)
+            .env("PATH", &path_env)
+            .args(["--root", root.to_str().unwrap(), "job", "wait", &id.to_string(), "--timeout", "60"])
+            .output()
+            .unwrap();
+        let traps = std::fs::read_to_string(&got).unwrap_or_default();
+        if traps != "INT\nQUIT\n" || done.status.code() != Some(7) {
+            wrong.push(format!("{name}: traps={traps:?} exit={:?}", done.status.code()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

@@ -1552,6 +1552,7 @@ if [ "$STOP_REQUESTED" -eq 1 ]; then
     exit "$STATUS"
 fi
 set +e
+# Own process group; without -m, bash also starts a background command with INT and QUIT ignored.
 set -m
 {exec_line} </dev/null 3>&- &
 CHILD_PID=$!
@@ -1744,6 +1745,15 @@ exit "$STATUS"
             }
             for (k, v) in &test_tmux_env {
                 setsid_cmd.env(k, v);
+            }
+            // systemd starts its units with default signals; do the same here. A caller that
+            // ignores INT or QUIT would otherwise pass that on, and a shell cannot undo it (#1818).
+            unsafe {
+                setsid_cmd.pre_exec(|| {
+                    libc::signal(libc::SIGINT, libc::SIG_DFL);
+                    libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+                    Ok(())
+                });
             }
             let child = match setsid_cmd
                 .stdin(Stdio::null())
